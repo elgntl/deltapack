@@ -1,0 +1,188 @@
+"""Delta methods (SPEC §3.4). Each turns one 2-D tensor update into streams.
+
+grid4    fine-tune quantized on the base grid; result is a plain q4g tensor (patch mode)
+lowrank  Δ ≈ U·V, fp16, rank chosen by energy (adapter mode, unmerged)
+sign1    Δ ≈ α_row · sign(Δ), plus optional exact outliers (unmerged; ~1–1.3 bit/weight)
+auto     per tensor: lowrank if it reaches the energy target and is smaller, else sign1
+
+lowrank and sign1 encode the *true* update Δ = F − B, so they need the original
+base weights at pack time (the base's own quantization error is never shipped, D3).
+"""
+from __future__ import annotations
+
+import hashlib
+import zlib
+from dataclasses import dataclass
+
+import numpy as np
+
+from . import quant as Q
+
+METHODS = ("grid4", "lowrank", "sign1", "auto")
+UNMERGED = ("lowrank", "sign1")
+
+
+@dataclass
+class Options:
+    energy: float = 0.99      # lowrank: fraction of update energy to keep
+    max_rank: int = 64        # lowrank: never above this
+    outliers: float = 0.01    # sign1: fraction of weights stored exactly (0 → pure 1-bit)
+    seed: int = 0             # randomized SVD (encoder only; decode never depends on it)
+
+
+# ------------------------------------------------------------------ lowrank
+
+def top_singular(d: np.ndarray, k: int, seed: int = 0, power: int = 2):
+    """Randomized SVD: top-k (U, s, Vt) of d. Encoder-side only."""
+    m, n = d.shape
+    k = min(k, m, n)
+    rng = np.random.default_rng(seed)
+    y = d @ rng.standard_normal((n, min(k + 10, n))).astype(np.float32)
+    for _ in range(power):
+        y, _ = np.linalg.qr(y)
+        y = d @ (d.T @ y)
+    qm, _ = np.linalg.qr(y)
+    u, s, vt = np.linalg.svd(qm.T @ d, full_matrices=False)
+    return (qm @ u)[:, :k], s[:k], vt[:k]
+
+
+def lowrank_plan(d: np.ndarray, opt: Options):
+    """Smallest rank reaching opt.energy (or None), and the SVD pieces."""
+    total = float(np.sum(d.astype(np.float64) ** 2))
+    if total == 0:
+        return 0, None
+    u, s, vt = top_singular(d, opt.max_rank, opt.seed)
+    cum = np.cumsum(s.astype(np.float64) ** 2) / total
+    hit = np.flatnonzero(cum >= opt.energy)
+    r = int(hit[0]) + 1 if hit.size else None
+    return r, (u, s, vt, cum)
+
+
+def lowrank_encode(d, opt: Options, plan=None):
+    r, parts = plan if plan is not None else lowrank_plan(d, opt)
+    if r is None:
+        r = len(parts[1])  # energy target not reached: use max rank
+    if r == 0:
+        u = np.zeros((d.shape[0], 1), np.float16)
+        v = np.zeros((1, d.shape[1]), np.float16)
+    else:
+        uu, s, vt, _ = parts
+        rs = np.sqrt(s[:r]).astype(np.float32)
+        u = (uu[:, :r] * rs).astype(np.float16)
+        v = (vt[:r] * rs[:, None]).astype(np.float16)
+    return {"U": u.astype("<f2").tobytes(), "V": v.astype("<f2").tobytes()}, {"rank": int(u.shape[1])}
+
+
+def lowrank_decode(streams, shape, meta) -> np.ndarray:
+    m, n = shape
+    r = int(meta["rank"])
+    if len(streams["U"]) != 2 * m * r or len(streams["V"]) != 2 * r * n:
+        raise ValueError("lowrank stream size mismatch")
+    u = np.frombuffer(streams["U"], "<f2").reshape(m, r).astype(np.float32)
+    v = np.frombuffer(streams["V"], "<f2").reshape(r, n).astype(np.float32)
+    return u @ v
+
+
+# -------------------------------------------------------------------- sign1
+
+def sign1_encode(d, opt: Options):
+    m, n = d.shape
+    flat = d.reshape(-1)
+    k = int(round(opt.outliers * flat.size))
+    if k:
+        oidx = np.sort(np.argpartition(np.abs(flat), flat.size - k)[flat.size - k:]).astype(np.int64)
+    else:
+        oidx = np.zeros(0, np.int64)
+    a = np.abs(d)
+    keep = np.ones(flat.size, bool)
+    keep[oidx] = False
+    keep = keep.reshape(m, n)
+    cnt = keep.sum(axis=1)
+    alpha = (np.where(keep, a, 0).sum(axis=1) / np.maximum(cnt, 1)).astype(np.float16)
+    gaps = np.diff(oidx, prepend=0).astype("<u4")
+    return {
+        "signs": np.packbits(flat >= 0).tobytes(),
+        "scale": alpha.astype("<f2").tobytes(),
+        "oidx": zlib.compress(gaps.tobytes(), 9),
+        "oval": flat[oidx].astype("<f2").tobytes(),
+    }, {"outliers": int(k)}
+
+
+def sign1_decode(streams, shape, meta) -> np.ndarray:
+    m, n = shape
+    size = m * n
+    k = int(meta["outliers"])
+    if len(streams["signs"]) != (size + 7) // 8 or len(streams["scale"]) != 2 * m \
+            or len(streams["oval"]) != 2 * k:
+        raise ValueError("sign1 stream size mismatch")
+    bits = np.unpackbits(np.frombuffer(streams["signs"], np.uint8))[:size]
+    sgn = bits.astype(np.float32) * 2 - 1
+    alpha = np.frombuffer(streams["scale"], "<f2").astype(np.float32)
+    d = (sgn.reshape(m, n) * alpha[:, None]).reshape(-1)
+    gaps = np.frombuffer(Q.unz(streams["oidx"], 4 * k), "<u4").astype(np.int64)
+    if gaps.size != k:
+        raise ValueError("sign1 outlier count mismatch")
+    idx = np.cumsum(gaps)
+    if k and (idx[-1] >= size or (k > 1 and np.any(gaps[1:] == 0))):
+        raise ValueError("sign1 outlier index out of range")
+    d[idx] = np.frombuffer(streams["oval"], "<f2").astype(np.float32)
+    return d.reshape(m, n)
+
+
+# ------------------------------------------------------------------ shared
+
+def encode(method: str, d: np.ndarray, opt: Options):
+    """Encode update d (fp32 [m, n]) with an unmerged method. Returns (kind, streams, meta)."""
+    if method == "lowrank":
+        s, meta = lowrank_encode(d, opt)
+        return "lowrank", s, meta
+    if method == "sign1":
+        s, meta = sign1_encode(d, opt)
+        return "sign1", s, meta
+    if method == "auto":
+        m, n = d.shape
+        plan = lowrank_plan(d, opt)
+        k = int(round(opt.outliers * d.size))
+        sign_bytes = d.size / 8 + 2 * m + k * 3.5  # outlier ≈ fp16 + ~1.5 B gap
+        r = plan[0]
+        if r is not None and 2 * max(r, 1) * (m + n) < sign_bytes:
+            s, meta = lowrank_encode(d, opt, plan)
+            return "lowrank", s, meta
+        s, meta = sign1_encode(d, opt)
+        return "sign1", s, meta
+    raise ValueError(f"unknown method {method}")
+
+
+def decode(kind: str, streams, shape, meta) -> np.ndarray:
+    if kind == "lowrank":
+        return lowrank_decode(streams, shape, meta)
+    if kind == "sign1":
+        return sign1_decode(streams, shape, meta)
+    raise ValueError(f"unknown kind {kind}")
+
+
+def materialize(q, s, group, delta: np.ndarray) -> np.ndarray:
+    """deq(base) + Δ̂ in fp32, one rounding to fp16."""
+    return (Q.dequant(q, s, group).astype(np.float32) + delta).astype(np.float16)
+
+
+def stream_hash(streams: dict) -> str:
+    h = hashlib.sha256()
+    for k in sorted(streams):
+        h.update(k.encode() + b"\0" + hashlib.sha256(streams[k]).digest())
+    return h.hexdigest()
+
+
+def digest_unmerged(kind: str, base_digest: str, streams: dict, meta: dict) -> str:
+    h = hashlib.sha256(b"q4g+" + kind.encode() + b"\0")
+    h.update(base_digest.encode())
+    h.update(repr(sorted(meta.items())).encode())
+    h.update(stream_hash(streams).encode())
+    return h.hexdigest()
+
+
+def fidelity(d_true: np.ndarray, d_hat: np.ndarray) -> dict:
+    a, b = d_true.astype(np.float64).ravel(), d_hat.astype(np.float64).ravel()
+    na, nb = np.linalg.norm(a), np.linalg.norm(b)
+    return {"cosine": float(a @ b / (na * nb)) if na and nb else (1.0 if na == nb else 0.0),
+            "rel_err": float(np.linalg.norm(a - b) / na) if na else 0.0}

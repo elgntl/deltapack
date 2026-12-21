@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import numpy as np
 
+from . import methods as M
 from . import quant as Q
 from . import st
 
 
-def tensor_stats(b32: np.ndarray, f32: np.ndarray, group: int, svd_rank: int = 0) -> dict:
+def tensor_stats(b32: np.ndarray, f32: np.ndarray, group: int, svd_rank: int = 0,
+                 methods=(), opt: M.Options | None = None) -> dict:
     d = f32 - b32
     rms_b = float(np.sqrt(np.mean(b32.astype(np.float64) ** 2))) or 1.0
     rms_d = float(np.sqrt(np.mean(d.astype(np.float64) ** 2)))
@@ -36,6 +38,21 @@ def tensor_stats(b32: np.ndarray, f32: np.ndarray, group: int, svd_rank: int = 0
             "q4_bytes": b32.size // 2 + 2 * n_groups,
             "delta_bytes": sum(len(v) for v in streams.values()),
         })
+        energy = float(np.sum(d.astype(np.float64) ** 2))
+        r["energy"] = energy
+        r["methods"] = {"grid4": {"bytes": r["delta_bytes"], "cosine": r["update_cosine"],
+                                  "kind": "grid4"}}
+        for meth in methods:
+            if meth == "grid4":
+                continue
+            if energy == 0:
+                r["methods"][meth] = {"bytes": 0, "cosine": 1.0, "kind": "same"}
+                continue
+            kind, streams, dmeta = M.encode(meth, d, opt or M.Options())
+            fid = M.fidelity(d, M.decode(kind, streams, d.shape, dmeta))
+            r["methods"][meth] = {"bytes": sum(len(v) for v in streams.values()),
+                                  "cosine": fid["cosine"], "rel_err": fid["rel_err"],
+                                  "kind": kind, **dmeta}
     if svd_rank and min(d.shape[-2:] if d.ndim == 2 else (0,)) > svd_rank:
         sv = np.linalg.svd(d.astype(np.float32), compute_uv=False)
         e = sv.astype(np.float64) ** 2
@@ -44,7 +61,9 @@ def tensor_stats(b32: np.ndarray, f32: np.ndarray, group: int, svd_rank: int = 0
 
 
 def measure(base_path: str, ft_path: str, group: int = 64, svd_rank: int = 0,
-            svd_max_elems: int = 4_000_000, log=print) -> dict:
+            svd_max_elems: int = 4_000_000, log=print, methods=(),
+            opt: M.Options | None = None) -> dict:
+    """methods: extra delta methods to compare (lowrank, sign1, auto); grid4 always runs."""
     B, F = st.open_model(base_path), st.open_model(ft_path)
     rows, tot = [], {"n": 0, "q4_bytes": 0, "delta_bytes": 0, "moved": 0.0,
                      "codes_changed": 0.0, "raw_bytes": 0, "q4_n": 0,
@@ -58,7 +77,7 @@ def measure(base_path: str, ft_path: str, group: int = 64, svd_rank: int = 0,
             continue
         b32, f32 = st.to_f32(tb), st.to_f32(tf)
         rank = svd_rank if b32.size <= svd_max_elems else 0
-        r = tensor_stats(b32, f32, group, rank)
+        r = tensor_stats(b32, f32, group, rank, methods, opt)
         r["name"] = name
         rows.append(r)
         tot["n"] += r["n"]
@@ -79,6 +98,25 @@ def measure(base_path: str, ft_path: str, group: int = 64, svd_rank: int = 0,
                f" ratio={r['q4_bytes'] / max(r['delta_bytes'], 1):.1f}x" if "q4_bytes" in r else ""))
     for name in only_f:
         tot["raw_bytes"] += F[name].entries[name][3] - F[name].entries[name][2]
+    # per-method totals; cosine weighted by update energy (what matters is
+    # how much of the change survives, not how many tensors barely moved)
+    meth = {}
+    for r in rows:
+        for k, v in r.get("methods", {}).items():
+            a = meth.setdefault(k, {"bytes": 0, "cw": 0.0, "e": 0.0, "kinds": {}})
+            a["bytes"] += v["bytes"]
+            if r["energy"] > 0 and np.isfinite(v["cosine"]):
+                a["cw"] += v["cosine"] * r["energy"]
+                a["e"] += r["energy"]
+            a["kinds"][v["kind"]] = a["kinds"].get(v["kind"], 0) + 1
+    by_method = {}
+    for k, a in meth.items():
+        total = a["bytes"] + tot["raw_bytes"]
+        by_method[k] = {"delta_bytes": total,
+                        "x_smaller_than_q4": tot["q4_bytes"] / max(total, 1),
+                        "bits_per_weight": 8 * total / max(tot["q4_n"], 1),
+                        "update_cosine": a["cw"] / a["e"] if a["e"] else 1.0,
+                        "kinds": a["kinds"]}
     n = max(tot["n"], 1)
     summary = {
         "tensors_compared": len(rows), "only_in_base": only_b, "only_in_finetune": only_f,
@@ -89,6 +127,7 @@ def measure(base_path: str, ft_path: str, group: int = 64, svd_rank: int = 0,
         "delta_bytes_est": tot["delta_bytes"] + tot["raw_bytes"],
         "raw_bytes": tot["raw_bytes"],
     }
+    summary["by_method"] = by_method
     summary["delta_fraction_of_q4"] = summary["delta_bytes_est"] / max(tot["q4_bytes"], 1)
     summary["verdict"] = ("promising (<5% moved)" if summary["moved_1pct"] < 0.05 else
                           "poor (>50% moved)" if summary["moved_1pct"] > 0.5 else "middling")
