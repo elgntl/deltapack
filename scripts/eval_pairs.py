@@ -78,6 +78,11 @@ def main():
     ref_w, ref_c = tlm.logprobs(model, wiki), tlm.logprobs(model, chat)
     log(f"reference ready: {sum(map(len, wiki))} wiki + {sum(len(c) - s for c, s in zip(chat, starts))} chat tokens")
     res = {"pair": [a.base, a.ft], "variants": {}}
+    if os.path.exists(a.out):  # resume: keep finished rows
+        res = json.load(open(a.out))
+
+    def done(name):
+        return name in res["variants"]
 
     def evaluate(name, weights, size=None, extra=None):
         tlm.set_weights(model, weights)
@@ -91,14 +96,19 @@ def main():
         with open(a.out, "w") as f:
             json.dump(res, f, indent=1)
 
-    evaluate("ref (bf16 fine-tune)", tlm.weights_from_safetensors(a.ft))
+    if not done("ref (bf16 fine-tune)"):
+        evaluate("ref (bf16 fine-tune)", tlm.weights_from_safetensors(a.ft))
     for name, path, h in (("F-4bit RTN", "ft_rtn.mbp", None), ("F-4bit GPTQ", "ft_gptq.mbp", hf)):
+        if done(name):
+            continue
         p = os.path.join(work, path)
         P.pack_base(a.ft, p, hess=h)
         evaluate(name, tlm.weights_from_pack(p), os.path.getsize(p))
     bp = os.path.join(work, "base_gptq.mbp")
-    P.pack_base(a.base, bp, hess=hb)
-    evaluate("B-4bit GPTQ (no delta)", tlm.weights_from_pack(bp), 0)
+    if not os.path.exists(bp):
+        P.pack_base(a.base, bp, hess=hb)
+    if not done("B-4bit GPTQ (no delta)"):
+        evaluate("B-4bit GPTQ (no delta)", tlm.weights_from_pack(bp), 0)
 
     pb, B, F = P.Pack(bp), st.open_model(a.base), st.open_model(a.ft)
     ideal = {}
@@ -107,17 +117,18 @@ def main():
         tm = pb.tensors.get(n)
         ideal[n] = (pb.tensor_f16(n).astype(np.float32) + (f32 - st.to_f32(B[n].get(n)))
                     if tm and tm["kind"] == "q4g" and tuple(tm["shape"]) == f32.shape else f32)
-    evaluate("ideal (base + exact delta)", ideal)
+    if not done("ideal (base + exact delta)"):
+        evaluate("ideal (base + exact delta)", ideal)
     del ideal
 
     only = set(x for x in a.only.split(",") if x)
     for name, (method, opt, cal) in DELTAS.items():
-        if only and name not in only:
+        if (only and name not in only) or done(name):
             continue
         dp, op = os.path.join(work, "delta.mdp"), os.path.join(work, "applied.mbp")
         t0 = time.time()
         meta = P.pack_delta(bp, a.ft, dp, method=method, opt=opt,
-                            base_weights=None if method == "grid4" else a.base,
+                            base_weights=a.base,  # also lets grid4 ship unchanged tensors as "same"
                             hess=hf if cal else None)
         secs = time.time() - t0
         P.apply_delta(bp, dp, op)

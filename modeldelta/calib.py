@@ -55,8 +55,8 @@ def gptq_codes(w: np.ndarray, scales: np.ndarray, H: np.ndarray, group: int,
 
 
 def output_error(w, w_hat, H) -> float:
-    d = (w - w_hat).astype(np.float64)
-    return float(np.einsum("ij,jk,ik->", d, H.astype(np.float64), d))
+    from .methods import output_energy
+    return output_energy((w - w_hat).astype(np.float32), H)
 
 
 # -------------------------------------------------------------------- sign1
