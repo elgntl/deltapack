@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import lzma
 import zlib
 
 import numpy as np
@@ -74,38 +75,80 @@ def digest_raw(dtype: str, shape, data: bytes) -> str:
 
 # ---------- grid4: fine-tune quantized on the base's grid -------------------
 
-def grid_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, group: int) -> dict:
-    """Return compressed streams for ΔQ = codes(F on base grid) − qB."""
-    out, inn = f32.shape
-    raw = codes_raw(f32, sB, group)                          # [out, ng, group]
+def grid_plan(sB: np.ndarray, f32: np.ndarray, group: int):
+    """Escape groups and the scale map the fine-tune is coded on: base scales,
+    except escape groups, which get their own scale (rule of §3.1)."""
+    raw = codes_raw(f32, sB, group)
     esc = ((raw < QMIN) | (raw > QMAX)).any(axis=2)          # [out, ng]
-    qF = np.clip(raw, QMIN, QMAX).astype(np.int16)
-    dq = (qF - _groups(qB, group).astype(np.int16)).astype(np.int8)
+    smap = sB.copy()
+    if esc.any():
+        fg = _groups(f32, group)[esc]                        # [n_esc, group]
+        smap[esc] = scales_for(fg, group).reshape(-1)
+    return esc, smap
+
+
+def grid_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, group: int,
+                qF: np.ndarray | None = None, plan=None, codec: str = "lzma") -> dict:
+    """Return compressed streams for ΔQ = codes(F on base grid) − qB.
+    qF/plan: codes chosen by a calibrated encoder on grid_plan's scale map
+    (default: round to nearest)."""
+    esc, smap = plan if plan is not None else grid_plan(sB, f32, group)
+    if qF is None:
+        qF = np.clip(codes_raw(f32, smap, group), QMIN, QMAX).astype(np.int8)
+    qFg = _groups(qF.reshape(f32.shape), group)
+    dq = (qFg.astype(np.int16) - _groups(qB, group).astype(np.int16)).astype(np.int8)
     dq[esc] = 0
     flat = dq.reshape(-1)
     nz = flat != 0
     esc_idx = np.flatnonzero(esc.reshape(-1)).astype("<i4")
     if esc_idx.size:
-        fg = _groups(f32, group).reshape(-1, group)[esc_idx]
-        s2 = scales_for(fg, group)                           # [n_esc, 1]
-        q2 = np.clip(codes_raw(fg, s2, group), QMIN, QMAX).astype(np.int8)
-        esc_s, esc_q = s2.reshape(-1).astype("<f2"), pack_nibbles(q2)
+        esc_s = smap.reshape(-1)[esc_idx].astype("<f2")
+        esc_q = pack_nibbles(qFg.reshape(-1, group)[esc_idx])
     else:
         esc_s, esc_q = np.zeros(0, "<f2"), b""
-    z = lambda b: zlib.compress(b, 9)
+    c = lambda b: z(b, codec)
     return {
-        "mask": z(np.packbits(nz).tobytes()),
-        "vals": z(flat[nz].tobytes()),
-        "esc_idx": z(esc_idx.tobytes()),
-        "esc_scale": z(esc_s.tobytes()),
-        "esc_codes": z(esc_q),
+        "mask": c(np.packbits(nz).tobytes()),
+        "vals": c(flat[nz].tobytes()),
+        "esc_idx": c(esc_idx.tobytes()),
+        "esc_scale": c(esc_s.tobytes()),
+        "esc_codes": c(esc_q),
     }
 
 
+CODECS = ("zlib", "lzma")
+_XZ_MAGIC = b"\xfd7zXZ\x00"
+_LZMA_FILTERS = [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME}]
+
+
+def z(b: bytes, codec: str = "lzma") -> bytes:
+    """Compress one stream. Streams are self-identifying (zlib / xz magic)."""
+    if codec == "zlib":
+        return zlib.compress(b, 9)
+    if codec == "lzma":
+        return lzma.compress(b, format=lzma.FORMAT_XZ, check=lzma.CHECK_NONE,
+                             filters=_LZMA_FILTERS)
+    raise ValueError(f"unknown codec {codec}")
+
+
 def unz(b: bytes, limit: int) -> bytes:
-    """zlib decompress with an output cap (guards against zip bombs)."""
+    """Decompress with an output cap (guards against decompression bombs)."""
+    if b[:6] == _XZ_MAGIC:
+        d = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+        try:
+            out = d.decompress(b, limit + 1)
+        except lzma.LZMAError as e:
+            raise ValueError(f"corrupt stream: {e}") from None
+        if len(out) > limit:
+            raise ValueError("stream larger than allowed")
+        if not d.eof:
+            raise ValueError("truncated stream")
+        return out
     d = zlib.decompressobj()
-    out = d.decompress(b, limit + 1)
+    try:
+        out = d.decompress(b, limit + 1)
+    except zlib.error as e:
+        raise ValueError(f"corrupt stream: {e}") from None
     if len(out) > limit or d.unconsumed_tail:
         raise ValueError("stream larger than allowed")
     if not d.eof:

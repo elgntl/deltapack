@@ -18,6 +18,37 @@ class IntegrityError(Exception):
     pass
 
 
+def _malformed(fn):
+    """Structural surprises in untrusted metadata become FormatError."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kw):
+        try:
+            return fn(*args, **kw)
+        except (KeyError, TypeError, AttributeError, IndexError, OverflowError) as e:
+            raise st.FormatError(f"malformed pack: {type(e).__name__}: {e}") from None
+    return wrapper
+
+
+def _cleanup_on_error(fn):
+    """If packing/applying fails, leave no partial output or temp files."""
+    import functools
+    import os
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kw):
+        out = kw.get("out_path") or args[2 if fn.__name__ != "pack_base" else 1]
+        try:
+            return fn(*args, **kw)
+        except BaseException:
+            for p in (out + ".data.tmp", out + ".tmp"):
+                if os.path.exists(p):
+                    os.remove(p)
+            raise
+    return wrapper
+
+
 def root_hash(digests: dict) -> str:
     h = hashlib.sha256()
     for name in sorted(digests):
@@ -46,26 +77,48 @@ def _raw_entry(name, dtype, shape, data, entries):
             "sha256": Q.digest_raw(dtype, shape, data)}
 
 
-def pack_base(model_path: str, out_path: str, group: int = 64, source: str = "") -> dict:
+def _calib_info(hess, calib_path):
+    if hess is None:
+        return {}
+    info = {"calibrated": True, "calibrated_tensors": len(hess)}
+    if calib_path:
+        from .tlm import file_sha256
+        info["calibration_sha256"] = file_sha256(calib_path)
+    return {"calibration": json.dumps(info)}
+
+
+@_cleanup_on_error
+def pack_base(model_path: str, out_path: str, group: int = 64, source: str = "",
+              hess: dict | None = None, calib_path: str | None = None, log=None) -> dict:
+    """hess: name -> XᵀX/N of the layer input; when given, codes are chosen by
+    GPTQ on the q4g scale grid (calibrated base, same format)."""
     model = st.open_model(model_path)
-    entries, meta_t = {}, {}
+    entries, meta_t = st.Writer(out_path), {}
     for name in sorted(model):
         t = model[name].get(name)
         if Q.eligible(t.shape, t.dtype, group):
-            q, s = Q.quantize(st.to_f32(t), group)
+            w = st.to_f32(t)
+            q, s = Q.quantize(w, group)
+            if hess is not None and name in hess:
+                from .calib import gptq_codes
+                q = gptq_codes(w, s, hess[name], group)
+                if log:
+                    log(f"gptq {name}")
             meta_t[name] = _q4g_entry(name, t.shape, q, s, group, entries)
         else:
             meta_t[name] = _raw_entry(name, t.dtype, t.shape, model[name].get_bytes(name), entries)
     meta = {"format": MBP, "quant": "q4g", "group_size": group, "source": source,
             "tensors": json.dumps(meta_t, sort_keys=True),
-            "root_sha256": root_hash({n: m["sha256"] for n, m in meta_t.items()})}
-    st.write(out_path, entries, meta)
+            "root_sha256": root_hash({n: m["sha256"] for n, m in meta_t.items()}),
+            **_calib_info(hess, calib_path)}
+    entries.close(meta)
     return meta
 
 
 class Pack:
     """A loaded .mbp (base or applied fine-tune)."""
 
+    @_malformed
     def __init__(self, path: str):
         self.f = st.SafeFile(path)
         m = self.f.metadata
@@ -105,6 +158,7 @@ class Pack:
         arr = np.frombuffer(self.raw(name), st._NP[m["dtype"]]).reshape(m["shape"])
         return arr
 
+    @_malformed
     def verify(self) -> None:
         digests = {}
         for name, m in self.tensors.items():
@@ -126,12 +180,15 @@ class Pack:
 
 # --------------------------------------------------------------- delta pack
 
+@_cleanup_on_error
 def pack_delta(base_pack: str, finetune_path: str, out_path: str,
                target_id: str = "", parent_id: str = "", method: str = "grid4",
                base_weights: str | None = None, opt: M.Options | None = None,
-               log=None) -> dict:
+               log=None, hess: dict | None = None, calib_path: str | None = None) -> dict:
     """method: grid4 | lowrank | sign1 | auto (SPEC §3.4).
-    lowrank/sign1/auto need base_weights (the original, unquantized base)."""
+    lowrank/sign1/auto need base_weights (the original, unquantized base).
+    hess: name -> XᵀX/N of the fine-tune's layer inputs (from `mdelta calibrate`);
+    when given every method minimizes output error instead of weight error."""
     if method not in M.METHODS:
         raise ValueError(f"unknown method {method}; choose from {M.METHODS}")
     if method != "grid4" and not base_weights:
@@ -141,7 +198,7 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
     g = base.group
     ft = st.open_model(finetune_path)
     bw = st.open_model(base_weights) if base_weights else None
-    entries, meta_t, counts = {}, {}, {}
+    entries, meta_t, counts = st.Writer(out_path), {}, {}
     for name in sorted(set(ft) | set(base.tensors)):
         if name not in ft:
             meta_t[name] = {"kind": "deleted"}
@@ -157,7 +214,13 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
             f32 = st.to_f32(t)
             if method == "grid4":
                 qB, sB = base.q4g(name)
-                streams = Q.grid_encode(qB, sB, f32, g)
+                if hess is not None and name in hess:
+                    from .calib import gptq_codes
+                    plan = Q.grid_plan(sB, f32, g)
+                    streams = Q.grid_encode(qB, sB, f32, g, codec=opt.codec,
+                                            qF=gptq_codes(f32, plan[1], hess[name], g), plan=plan)
+                else:
+                    streams = Q.grid_encode(qB, sB, f32, g, codec=opt.codec)
                 q, s = Q.grid_apply(qB, sB, streams, g)  # encoder self-check
                 for k, v in streams.items():
                     entries[f"{name}::{k}"] = _u8(v)
@@ -168,7 +231,8 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
                 if name not in bw or tuple(bw[name].get(name).shape) != t.shape:
                     raise ValueError(f"{name}: missing or reshaped in --base-weights")
                 d = f32 - st.to_f32(bw[name].get(name))
-                kind, streams, dmeta = M.encode(method, d, opt)
+                d_fit = f32 - base.tensor_f16(name).astype(np.float32) if opt.absorb else None
+                kind, streams, dmeta = M.encode(method, d, opt, H=(hess or {}).get(name), d_fit=d_fit)
                 for k, v in streams.items():
                     entries[f"{name}::d::{k}"] = _u8(v)
                 meta_t[name] = {"kind": kind, "shape": list(t.shape), "delta_meta": dmeta,
@@ -197,13 +261,16 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
     meta = {"format": MDP, "base_root_sha256": base.root, "group_size": g,
             "target_id": target_id, "parent_id": parent_id, "method": method,
             "options": json.dumps(vars(opt)), "kinds": json.dumps(counts),
+            **_calib_info(hess, calib_path),
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "tensors": json.dumps(meta_t, sort_keys=True),
             "root_sha256_out": root_hash(out_digests)}
-    st.write(out_path, entries, meta)
+    entries.close(meta)
     return meta
 
 
+@_cleanup_on_error
+@_malformed
 def apply_delta(base_pack: str, delta_pack: str, out_path: str) -> dict:
     """base.mbp + ft.mdp -> ft.mbp. Every tensor is verified before publish."""
     base = Pack(base_pack)
@@ -217,7 +284,7 @@ def apply_delta(base_pack: str, delta_pack: str, out_path: str) -> dict:
     if int(m["group_size"]) != g:
         raise IntegrityError("group size mismatch")
     tmeta = json.loads(m["tensors"])
-    entries, out_t = {}, {}
+    entries, out_t = st.Writer(out_path), {}
     for name, tm in sorted(tmeta.items()):
         kind = tm["kind"]
         if kind == "deleted":
@@ -266,5 +333,22 @@ def apply_delta(base_pack: str, delta_pack: str, out_path: str) -> dict:
     meta = {"format": MBP, "quant": "q4g", "group_size": g,
             "source": m.get("target_id", ""), "tensors": json.dumps(out_t, sort_keys=True),
             "root_sha256": root}
-    st.write(out_path, entries, meta)
+    entries.close(meta)
     return meta
+
+
+@_malformed
+def verify_delta(path: str) -> dict:
+    """Check a .mdp on its own: format, and every tensor's payload hash."""
+    d = st.SafeFile(path)
+    m = d.metadata
+    if m.get("format") != MDP:
+        raise st.FormatError(f"{path}: not an {MDP} pack")
+    tmeta = json.loads(m["tensors"])
+    for name, tm in tmeta.items():
+        if tm["kind"] in ("grid4", *M.UNMERGED):
+            keys = tm.get("streams") or ["mask", "vals", "esc_idx", "esc_scale", "esc_codes"]
+            pre = f"{name}::d::" if tm["kind"] in M.UNMERGED else f"{name}::"
+            if _stream_hash({k: d.get_bytes(pre + k) for k in keys}) != tm["payload_sha256"]:
+                raise IntegrityError(f"tensor {name}: payload hash mismatch")
+    return {"tensors": len(tmeta), "base_root_sha256": m["base_root_sha256"]}

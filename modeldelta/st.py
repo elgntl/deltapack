@@ -64,12 +64,23 @@ class SafeFile:
         if not isinstance(header, dict):
             raise FormatError("header is not an object")
         self.metadata = header.pop("__metadata__", None) or {}
+        if not isinstance(self.metadata, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in self.metadata.items()):
+            raise FormatError("bad __metadata__")
         self._base = 8 + n
         self._buf_len = size - self._base
         self._mm = np.memmap(path, dtype=np.uint8, mode="r") if size > 0 else None
         self.entries = {}
         for name, e in header.items():
-            dt, shape, (a, b) = e["dtype"], tuple(e["shape"]), e["data_offsets"]
+            try:
+                dt, shape, offs = e["dtype"], e["shape"], e["data_offsets"]
+                ok = (isinstance(dt, str) and isinstance(shape, list) and isinstance(offs, list)
+                      and len(offs) == 2 and all(type(x) is int and x >= 0 for x in shape + offs))
+            except (KeyError, TypeError):
+                ok = False
+            if not ok:
+                raise FormatError(f"{name}: malformed tensor entry")
+            shape, (a, b) = tuple(shape), offs
             if dt not in _NP:
                 raise FormatError(f"{name}: unsupported dtype {dt}")
             if not (0 <= a <= b <= self._buf_len):
@@ -90,6 +101,70 @@ class SafeFile:
     def get_bytes(self, name: str) -> bytes:
         dt, shape, a, b = self.entries[name]
         return bytes(self._mm[self._base + a: self._base + b])
+
+
+class Writer:
+    """Streaming safetensors writer: tensor bytes go to a temp file as they are
+    added, so a pack never has to fit in RAM. Use like a dict, then close()."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self._tmp_data = path + ".data.tmp"
+        self._f = open(self._tmp_data, "wb")
+        self._header, self._off = {}, 0
+
+    def __setitem__(self, name, value):
+        dt, shape, data = value if isinstance(value, tuple) else (
+            _FROM_NP[np.ascontiguousarray(value).dtype], value.shape,
+            np.ascontiguousarray(value).tobytes())
+        if name in self._header:
+            raise ValueError(f"duplicate tensor {name}")
+        self._f.write(data)
+        self._header[name] = {"dtype": dt, "shape": list(shape),
+                              "data_offsets": [self._off, self._off + len(data)]}
+        self._off += len(data)
+
+    def close(self, metadata: dict | None = None):
+        self._f.close()
+        header = dict(self._header)
+        if metadata:
+            header["__metadata__"] = {k: str(v) for k, v in metadata.items()}
+        _assemble(self.path, header, self._tmp_data)
+        os.remove(self._tmp_data)
+
+    def abort(self):
+        self._f.close()
+        for p in (self._tmp_data, self.path + ".tmp"):
+            if os.path.exists(p):
+                os.remove(p)
+
+
+def _assemble(path, header, data_path=None, data_src=None):
+    hb = json.dumps(header, separators=(",", ":")).encode()
+    hb += b" " * (-len(hb) % 8)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(struct.pack("<Q", len(hb)))
+        f.write(hb)
+        src = open(data_path, "rb") if data_path else data_src
+        try:
+            while chunk := src.read(1 << 24):
+                f.write(chunk)
+        finally:
+            if data_path:
+                src.close()
+    os.replace(tmp, path)  # atomic publish
+
+
+def rewrite_metadata(path: str, updates: dict):
+    """Add/replace __metadata__ keys; tensor bytes are copied unchanged."""
+    sf = SafeFile(path)
+    header = {n: {"dtype": dt, "shape": list(sh), "data_offsets": [a, b]}
+              for n, (dt, sh, a, b) in sf.entries.items()}
+    header["__metadata__"] = {**sf.metadata, **{k: str(v) for k, v in updates.items()}}
+    with open(path, "rb") as src:
+        src.seek(sf._base)
+        _assemble(path, header, data_src=src)
 
 
 def write(path: str, tensors: dict, metadata: dict | None = None):

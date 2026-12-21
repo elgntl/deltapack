@@ -12,7 +12,6 @@ base weights at pack time (the base's own quantization error is never shipped, D
 from __future__ import annotations
 
 import hashlib
-import zlib
 from dataclasses import dataclass
 
 import numpy as np
@@ -33,6 +32,8 @@ class Options:
     max_rank: int = 64        # lowrank: never above this
     outliers: float = 0.01    # sign1: fraction of weights stored exactly (0 → pure 1-bit)
     seed: int = 0             # randomized SVD (encoder only; decode never depends on it)
+    absorb: bool = False      # lowrank: also fit the base's 4-bit error in the kept directions (LoftQ)
+    codec: str = "lzma"       # stream compression: lzma (smaller) or zlib (faster)
 
 
 # ------------------------------------------------------------------ lowrank
@@ -51,30 +52,45 @@ def top_singular(d: np.ndarray, k: int, seed: int = 0, power: int = 2):
     return (qm @ u)[:, :k], s[:k], vt[:k]
 
 
-def lowrank_plan(d: np.ndarray, opt: Options):
-    """Smallest rank reaching opt.energy (or None), and the SVD pieces."""
-    total = float(np.sum(d.astype(np.float64) ** 2))
-    if total == 0:
+def lowrank_plan(d: np.ndarray, opt: Options, H=None):
+    """Smallest rank reaching opt.energy (or None), and the SVD pieces.
+    With H, energy and factors are measured in output space (‖ΔX‖)."""
+    total_src = d if H is None else None
+    if H is None:
+        u, s, vt = top_singular(d, opt.max_rank, opt.seed)
+        L = None
+    else:
+        from .calib import whitened_svd
+        u, s, vt, L = whitened_svd(d, H, opt.max_rank)
+    total = (float(np.sum(d.astype(np.float64) ** 2)) if total_src is not None
+             else float(np.einsum("ij,jk,ik->", d.astype(np.float64), H.astype(np.float64),
+                                  d.astype(np.float64))))
+    if total <= 0:
         return 0, None
-    u, s, vt = top_singular(d, opt.max_rank, opt.seed)
     cum = np.cumsum(s.astype(np.float64) ** 2) / total
     hit = np.flatnonzero(cum >= opt.energy)
     r = int(hit[0]) + 1 if hit.size else None
-    return r, (u, s, vt, cum)
+    return r, (u, s, vt, cum, L)
 
 
-def lowrank_encode(d, opt: Options, plan=None):
-    r, parts = plan if plan is not None else lowrank_plan(d, opt)
+def lowrank_encode(d, opt: Options, plan=None, H=None, d_fit=None):
+    r, parts = plan if plan is not None else lowrank_plan(d, opt, H)
     if r is None:
         r = len(parts[1])  # energy target not reached: use max rank
     if r == 0:
         u = np.zeros((d.shape[0], 1), np.float16)
         v = np.zeros((1, d.shape[1]), np.float16)
     else:
-        uu, s, vt, _ = parts
+        if d_fit is not None:  # same rank, fitted to another target (LoftQ absorb)
+            parts = lowrank_plan(d_fit, Options(max_rank=r, seed=opt.seed), H)[1]
+        uu, s, vt, _, L = parts
         rs = np.sqrt(s[:r]).astype(np.float32)
+        vrows = vt[:r] * rs[:, None]
+        if L is not None:
+            from .calib import unwhiten
+            vrows = unwhiten(vrows, L)
         u = (uu[:, :r] * rs).astype(np.float16)
-        v = (vt[:r] * rs[:, None]).astype(np.float16)
+        v = vrows.astype(np.float16)
     return {"U": u.astype("<f2").tobytes(), "V": v.astype("<f2").tobytes()}, {"rank": int(u.shape[1])}
 
 
@@ -90,25 +106,29 @@ def lowrank_decode(streams, shape, meta) -> np.ndarray:
 
 # -------------------------------------------------------------------- sign1
 
-def sign1_encode(d, opt: Options):
+def sign1_encode(d, opt: Options, H=None):
     m, n = d.shape
     flat = d.reshape(-1)
     k = int(round(opt.outliers * flat.size))
-    if k:
-        oidx = np.sort(np.argpartition(np.abs(flat), flat.size - k)[flat.size - k:]).astype(np.int64)
+    if H is not None:
+        from .calib import sign1_calibrated
+        oidx, alpha = sign1_calibrated(d, H, opt.outliers)
     else:
-        oidx = np.zeros(0, np.int64)
-    a = np.abs(d)
-    keep = np.ones(flat.size, bool)
-    keep[oidx] = False
-    keep = keep.reshape(m, n)
-    cnt = keep.sum(axis=1)
-    alpha = (np.where(keep, a, 0).sum(axis=1) / np.maximum(cnt, 1)).astype(np.float16)
+        if k:
+            oidx = np.sort(np.argpartition(np.abs(flat), flat.size - k)[flat.size - k:]).astype(np.int64)
+        else:
+            oidx = np.zeros(0, np.int64)
+        a = np.abs(d)
+        keep = np.ones(flat.size, bool)
+        keep[oidx] = False
+        keep = keep.reshape(m, n)
+        cnt = keep.sum(axis=1)
+        alpha = (np.where(keep, a, 0).sum(axis=1) / np.maximum(cnt, 1)).astype(np.float16)
     gaps = np.diff(oidx, prepend=0).astype("<u4")
     return {
         "signs": np.packbits(flat >= 0).tobytes(),
         "scale": alpha.astype("<f2").tobytes(),
-        "oidx": zlib.compress(gaps.tobytes(), 9),
+        "oidx": Q.z(gaps.tobytes(), opt.codec),
         "oval": flat[oidx].astype("<f2").tobytes(),
     }, {"outliers": int(k)}
 
@@ -136,20 +156,23 @@ def sign1_decode(streams, shape, meta) -> np.ndarray:
 
 # ------------------------------------------------------------------ shared
 
-def encode(method: str, d: np.ndarray, opt: Options):
-    """Encode update d (fp32 [m, n]) with an unmerged method. Returns (kind, streams, meta)."""
+def encode(method: str, d: np.ndarray, opt: Options, H=None, d_fit=None):
+    """Encode update d (fp32 [m, n]) with an unmerged method. Returns (kind, streams, meta).
+    H: layer input statistics XᵀX/N (calibrated encoding). d_fit: alternative
+    lowrank fit target, used with opt.absorb (F − deq(base) instead of F − B)."""
+    fit = d_fit if opt.absorb else None
     if method == "lowrank":
-        s, meta = lowrank_encode(d, opt)
+        s, meta = lowrank_encode(d, opt, H=H, d_fit=fit)
         return "lowrank", s, meta
     if method == "sign1":
-        s, meta = sign1_encode(d, opt)
+        s, meta = sign1_encode(d, opt, H)
         return "sign1", s, meta
     if method == "auto":
-        plan = lowrank_plan(d, opt)
+        plan = lowrank_plan(d, opt, H)
         if auto_prefers_lowrank(d.shape, plan[0], opt):
-            s, meta = lowrank_encode(d, opt, plan)
+            s, meta = lowrank_encode(d, opt, plan, H=H, d_fit=fit)
             return "lowrank", s, meta
-        s, meta = sign1_encode(d, opt)
+        s, meta = sign1_encode(d, opt, H)
         return "sign1", s, meta
     raise ValueError(f"unknown method {method}")
 
