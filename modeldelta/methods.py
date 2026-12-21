@@ -3,8 +3,9 @@
 grid4    fine-tune quantized on the base grid; result is a plain q4g tensor (patch mode)
 lowrank  Δ ≈ U·V, fp16, rank chosen by energy (adapter mode, unmerged)
 sign1    Δ ≈ α_row · sign(Δ), plus optional exact outliers (unmerged; ~1–1.3 bit/weight)
-auto     per tensor: lowrank if it reaches the energy target (and costs at most
-         LOWRANK_PREFERENCE × sign1), else sign1 — fidelity first, then size
+auto     per tensor: encode both lowrank and sign1, measure each one's error
+         (output error ‖(Δ − Δ̂)X‖ with calibration, weight error without),
+         keep the more accurate one unless it costs > LOWRANK_PREFERENCE × the other
 
 lowrank and sign1 encode the *true* update Δ = F − B, so they need the original
 base weights at pack time (the base's own quantization error is never shipped, D3).
@@ -52,6 +53,12 @@ def top_singular(d: np.ndarray, k: int, seed: int = 0, power: int = 2):
     return (qm @ u)[:, :k], s[:k], vt[:k]
 
 
+def output_energy(d: np.ndarray, H: np.ndarray) -> float:
+    """tr(d H dᵀ) = ‖d X‖² / N, via BLAS (an unoptimized einsum is O(m·n²) in C loops)."""
+    return float(np.sum((d.astype(np.float32) @ H.astype(np.float32)).astype(np.float64)
+                        * d.astype(np.float64)))
+
+
 def lowrank_plan(d: np.ndarray, opt: Options, H=None):
     """Smallest rank reaching opt.energy (or None), and the SVD pieces.
     With H, energy and factors are measured in output space (‖ΔX‖)."""
@@ -63,8 +70,7 @@ def lowrank_plan(d: np.ndarray, opt: Options, H=None):
         from .calib import whitened_svd
         u, s, vt, L = whitened_svd(d, H, opt.max_rank)
     total = (float(np.sum(d.astype(np.float64) ** 2)) if total_src is not None
-             else float(np.einsum("ij,jk,ik->", d.astype(np.float64), H.astype(np.float64),
-                                  d.astype(np.float64))))
+             else output_energy(d, H))
     if total <= 0:
         return 0, None
     cum = np.cumsum(s.astype(np.float64) ** 2) / total
@@ -168,13 +174,31 @@ def encode(method: str, d: np.ndarray, opt: Options, H=None, d_fit=None):
         s, meta = sign1_encode(d, opt, H)
         return "sign1", s, meta
     if method == "auto":
-        plan = lowrank_plan(d, opt, H)
-        if auto_prefers_lowrank(d.shape, plan[0], opt):
-            s, meta = lowrank_encode(d, opt, plan, H=H, d_fit=fit)
-            return "lowrank", s, meta
-        s, meta = sign1_encode(d, opt, H)
-        return "sign1", s, meta
+        return auto_encode(d, opt, H, fit)
     raise ValueError(f"unknown method {method}")
+
+
+def _err(d, d_hat, H) -> float:
+    r = (d - d_hat).astype(np.float32)
+    return output_energy(r, H) if H is not None else float(np.sum(r.astype(np.float64) ** 2))
+
+
+def auto_encode(d, opt: Options, H=None, fit=None):
+    """Measured choice between lowrank and sign1 for one tensor (SPEC §3.4)."""
+    plan = lowrank_plan(d, opt, H)
+    lr_s, lr_m = lowrank_encode(d, opt, plan, H=H, d_fit=fit)
+    sg_s, sg_m = sign1_encode(d, opt, H)
+    # the error that matters is the delivered model's: deq(B) + Δ̂ − F, i.e. Δ̂ − (F − deq(B))
+    # when that target is known (absorb), else Δ̂ − (F − B)
+    target = fit if fit is not None else d
+    cand = []
+    for kind, s_, m_ in (("lowrank", lr_s, lr_m), ("sign1", sg_s, sg_m)):
+        cand.append((kind, s_, m_, _err(target, decode(kind, s_, d.shape, m_), H),
+                     sum(len(v) for v in s_.values())))
+    best = min(cand, key=lambda c: c[3])
+    other = cand[1] if best is cand[0] else cand[0]
+    pick = best if best[4] <= LOWRANK_PREFERENCE * other[4] else other
+    return pick[0], pick[1], pick[2]
 
 
 def sign1_bytes(shape, opt: Options) -> float:

@@ -82,7 +82,8 @@ def main(argv=None):
     d.add_argument("--method", choices=M.METHODS, default="grid4",
                    help="grid4: patch mode, plain 4-bit result; lowrank / sign1: unmerged "
                         "adapter-style deltas; auto: lowrank where it fits, else sign1")
-    d.add_argument("--base-weights", help="original base model (needed for lowrank/sign1/auto)")
+    d.add_argument("--base-weights", help="original base model: needed for lowrank/sign1/auto; "
+                                          "for grid4 it lets unchanged tensors ship as 'same'")
     d.add_argument("-v", "--verbose", action="store_true")
     d.add_argument("--calib", help="statistics of the FINE-TUNE (mdelta calibrate): "
                                    "calibrated encoding for every method")

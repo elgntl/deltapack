@@ -161,3 +161,12 @@ def test_auto_prefers_faithful_lowrank_on_small_tensors():
     rng = np.random.default_rng(12)
     d = _lowrank_update(rng, m=128, n=896, r=16)
     assert M.encode("auto", d, M.Options())[0] == "lowrank"
+
+
+def test_auto_measured_choice_prefers_more_accurate():
+    rng = np.random.default_rng(13)
+    # rank-40 update: energy target unreachable at max_rank 32, but lowrank-32 is far
+    # more accurate than 1-bit signs and costs < 2x -> auto must take lowrank
+    d = _lowrank_update(rng, m=512, n=512, r=40) + 0.001 * rng.standard_normal((512, 512)).astype(np.float32)
+    kind, _, meta = M.encode("auto", d, M.Options(max_rank=32))
+    assert kind == "lowrank" and meta["rank"] == 32
