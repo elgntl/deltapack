@@ -1,0 +1,6 @@
+__pycache__/
+*.mbp
+*.mdp
+*.tmp
+/models/
+.pytest_cache/

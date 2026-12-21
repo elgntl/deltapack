@@ -1,0 +1,209 @@
+"""Base packs (.mbp), delta packs (.mdp), apply and verify (SPEC §4)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+
+import numpy as np
+
+from . import quant as Q
+from . import st
+
+MBP, MDP = "MBP1", "MDP1"
+
+
+class IntegrityError(Exception):
+    pass
+
+
+def root_hash(digests: dict) -> str:
+    h = hashlib.sha256()
+    for name in sorted(digests):
+        h.update(name.encode() + b"\0" + digests[name].encode() + b"\n")
+    return h.hexdigest()
+
+
+def _u8(b: bytes):
+    return ("U8", (len(b),), b)
+
+
+def _stream_hash(streams: dict) -> str:
+    h = hashlib.sha256()
+    for k in sorted(streams):
+        h.update(k.encode() + b"\0" + hashlib.sha256(streams[k]).digest())
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------- base pack
+
+def _q4g_entry(name, shape, q, s, group, entries):
+    entries[f"{name}::codes"] = _u8(Q.pack_nibbles(q))
+    entries[f"{name}::scales"] = _u8(np.ascontiguousarray(s, "<f2").tobytes())
+    return {"kind": "q4g", "shape": list(shape), "sha256": Q.digest_q4g(shape, q, s, group)}
+
+
+def _raw_entry(name, dtype, shape, data, entries):
+    entries[f"{name}::raw"] = _u8(data)
+    return {"kind": "raw", "dtype": dtype, "shape": list(shape),
+            "sha256": Q.digest_raw(dtype, shape, data)}
+
+
+def pack_base(model_path: str, out_path: str, group: int = 64, source: str = "") -> dict:
+    model = st.open_model(model_path)
+    entries, meta_t = {}, {}
+    for name in sorted(model):
+        t = model[name].get(name)
+        if Q.eligible(t.shape, t.dtype, group):
+            q, s = Q.quantize(st.to_f32(t), group)
+            meta_t[name] = _q4g_entry(name, t.shape, q, s, group, entries)
+        else:
+            meta_t[name] = _raw_entry(name, t.dtype, t.shape, model[name].get_bytes(name), entries)
+    meta = {"format": MBP, "quant": "q4g", "group_size": group, "source": source,
+            "tensors": json.dumps(meta_t, sort_keys=True),
+            "root_sha256": root_hash({n: m["sha256"] for n, m in meta_t.items()})}
+    st.write(out_path, entries, meta)
+    return meta
+
+
+class Pack:
+    """A loaded .mbp (base or applied fine-tune)."""
+
+    def __init__(self, path: str):
+        self.f = st.SafeFile(path)
+        m = self.f.metadata
+        if m.get("format") != MBP:
+            raise st.FormatError(f"{path}: not an {MBP} pack")
+        self.group = int(m["group_size"])
+        self.tensors = json.loads(m["tensors"])
+        self.root = m["root_sha256"]
+        self.meta = m
+
+    def q4g(self, name):
+        shape = tuple(self.tensors[name]["shape"])
+        q = Q.unpack_nibbles(self.f.get_bytes(f"{name}::codes"), shape)
+        s = np.frombuffer(self.f.get_bytes(f"{name}::scales"), "<f2").reshape(
+            shape[0], shape[1] // self.group)
+        return q, s
+
+    def raw(self, name) -> bytes:
+        return self.f.get_bytes(f"{name}::raw")
+
+    def tensor_f16(self, name) -> np.ndarray:
+        """Dequantized weights (q4g) or the raw tensor as stored."""
+        m = self.tensors[name]
+        if m["kind"] == "q4g":
+            return Q.dequant(*self.q4g(name), self.group)
+        arr = np.frombuffer(self.raw(name), st._NP[m["dtype"]]).reshape(m["shape"])
+        return arr
+
+    def verify(self) -> None:
+        digests = {}
+        for name, m in self.tensors.items():
+            if m["kind"] == "q4g":
+                d = Q.digest_q4g(m["shape"], *self.q4g(name), self.group)
+            else:
+                d = Q.digest_raw(m["dtype"], m["shape"], self.raw(name))
+            if d != m["sha256"]:
+                raise IntegrityError(f"tensor {name}: hash mismatch")
+            digests[name] = d
+        if root_hash(digests) != self.root:
+            raise IntegrityError("root hash mismatch")
+
+
+# --------------------------------------------------------------- delta pack
+
+def pack_delta(base_pack: str, finetune_path: str, out_path: str,
+               target_id: str = "", parent_id: str = "") -> dict:
+    base = Pack(base_pack)
+    g = base.group
+    ft = st.open_model(finetune_path)
+    entries, meta_t = {}, {}
+    for name in sorted(set(ft) | set(base.tensors)):
+        if name not in ft:
+            meta_t[name] = {"kind": "deleted"}
+            continue
+        t = ft[name].get(name)
+        bm = base.tensors.get(name)
+        if (bm and bm["kind"] == "q4g" and tuple(bm["shape"]) == t.shape
+                and t.dtype in st.FLOAT_DTYPES):
+            qB, sB = base.q4g(name)
+            streams = Q.grid_encode(qB, sB, st.to_f32(t), g)
+            q, s = Q.grid_apply(qB, sB, streams, g)  # encoder self-check
+            for k, v in streams.items():
+                entries[f"{name}::{k}"] = _u8(v)
+            meta_t[name] = {"kind": "grid4", "shape": list(t.shape),
+                            "payload_sha256": _stream_hash(streams),
+                            "sha256_out": Q.digest_q4g(t.shape, q, s, g)}
+            continue
+        data = ft[name].get_bytes(name)
+        if bm and bm["kind"] == "raw" and bm["dtype"] == t.dtype \
+                and tuple(bm["shape"]) == t.shape and base.raw(name) == data:
+            meta_t[name] = {"kind": "same", "sha256_out": bm["sha256"]}
+            continue
+        if Q.eligible(t.shape, t.dtype, g):  # new or reshaped 2-D tensor
+            q, s = Q.quantize(st.to_f32(t), g)
+            e = _q4g_entry(name, t.shape, q, s, g, entries)
+        else:
+            e = _raw_entry(name, t.dtype, t.shape, data, entries)
+        e["sha256_out"] = e.pop("sha256")
+        meta_t[name] = e
+    out_digests = {n: m["sha256_out"] for n, m in meta_t.items() if m["kind"] != "deleted"}
+    meta = {"format": MDP, "base_root_sha256": base.root, "group_size": g,
+            "target_id": target_id, "parent_id": parent_id,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "tensors": json.dumps(meta_t, sort_keys=True),
+            "root_sha256_out": root_hash(out_digests)}
+    st.write(out_path, entries, meta)
+    return meta
+
+
+def apply_delta(base_pack: str, delta_pack: str, out_path: str) -> dict:
+    """base.mbp + ft.mdp -> ft.mbp. Every tensor is verified before publish."""
+    base = Pack(base_pack)
+    d = st.SafeFile(delta_pack)
+    m = d.metadata
+    if m.get("format") != MDP:
+        raise st.FormatError(f"{delta_pack}: not an {MDP} pack")
+    if m["base_root_sha256"] != base.root:
+        raise IntegrityError("delta was made for a different base pack")
+    g = base.group
+    if int(m["group_size"]) != g:
+        raise IntegrityError("group size mismatch")
+    tmeta = json.loads(m["tensors"])
+    entries, out_t = {}, {}
+    for name, tm in sorted(tmeta.items()):
+        kind = tm["kind"]
+        if kind == "deleted":
+            continue
+        if kind == "grid4":
+            streams = {k: d.get_bytes(f"{name}::{k}")
+                       for k in ("mask", "vals", "esc_idx", "esc_scale", "esc_codes")}
+            if _stream_hash(streams) != tm["payload_sha256"]:
+                raise IntegrityError(f"tensor {name}: payload hash mismatch")
+            q, s = Q.grid_apply(*base.q4g(name), streams, g)
+            e = _q4g_entry(name, tm["shape"], q, s, g, entries)
+        elif kind == "same":
+            bm = base.tensors[name]
+            e = _raw_entry(name, bm["dtype"], bm["shape"], base.raw(name), entries)
+        elif kind == "q4g":
+            shape = tuple(tm["shape"])
+            q = Q.unpack_nibbles(d.get_bytes(f"{name}::codes"), shape)
+            s = np.frombuffer(d.get_bytes(f"{name}::scales"), "<f2").reshape(
+                shape[0], shape[1] // g)
+            e = _q4g_entry(name, shape, q, s, g, entries)
+        elif kind == "raw":
+            e = _raw_entry(name, tm["dtype"], tm["shape"], d.get_bytes(f"{name}::raw"), entries)
+        else:
+            raise st.FormatError(f"tensor {name}: unknown kind {kind}")
+        if e["sha256"] != tm["sha256_out"]:
+            raise IntegrityError(f"tensor {name}: output hash mismatch")
+        out_t[name] = e
+    root = root_hash({n: e["sha256"] for n, e in out_t.items()})
+    if root != m["root_sha256_out"]:
+        raise IntegrityError("output root hash mismatch")
+    meta = {"format": MBP, "quant": "q4g", "group_size": g,
+            "source": m.get("target_id", ""), "tensors": json.dumps(out_t, sort_keys=True),
+            "root_sha256": root}
+    st.write(out_path, entries, meta)
+    return meta
