@@ -24,10 +24,9 @@ def pair_cost(d_s: np.ndarray, full_shape, opt: M.Options) -> tuple[float, float
     if not np.any(d_s):
         return 0.0, 1.0, "same"
     m, n = full_shape
-    k = opt.outliers * m * n
-    sign_bytes = m * n / 8 + 2 * m + 3.5 * k
+    sign_bytes = M.sign1_bytes(full_shape, opt)
     r, parts = M.lowrank_plan(d_s, opt)
-    if r is not None and 2 * max(r, 1) * (m + n) < sign_bytes:
+    if M.auto_prefers_lowrank(full_shape, r, opt):
         return 2 * max(r, 1) * (m + n), float(np.sqrt(parts[3][r - 1])), "lowrank"
     kind, streams, meta = M.encode("sign1", d_s, opt)
     cos = M.fidelity(d_s, M.decode(kind, streams, d_s.shape, meta))["cosine"]

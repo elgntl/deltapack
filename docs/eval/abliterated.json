@@ -1,0 +1,86 @@
+{
+ "pair": [
+  "models/Qwen__Qwen2.5-0.5B-Instruct",
+  "models/huihui-ai__Qwen2.5-0.5B-Instruct-abliterated-v3"
+ ],
+ "tokens": 4096,
+ "variants": {
+  "ref (bf16 fine-tune)": {
+   "kl": 1.672209322123308e-07,
+   "top1_agree": 0.999755859375,
+   "ppl": 20.039933902269482
+  },
+  "F-4bit (plain, own grid)": {
+   "kl": 0.34456829726696014,
+   "top1_agree": 0.66650390625,
+   "ppl": 27.116108444226107,
+   "download_bytes": 262664192
+  },
+  "B-4bit (no delta)": {
+   "kl": 0.3470219597220421,
+   "top1_agree": 0.67041015625,
+   "ppl": 26.70433473076725,
+   "download_bytes": 0
+  },
+  "ideal (4-bit base + exact delta)": {
+   "kl": 0.33993998914957047,
+   "top1_agree": 0.67041015625,
+   "ppl": 27.53599196325097
+  },
+  "grid4": {
+   "kl": 0.35067564249038696,
+   "top1_agree": 0.658203125,
+   "ppl": 27.208853156146922,
+   "download_bytes": 6757984,
+   "pack_seconds": 38.4,
+   "kinds": {
+    "grid4": 169,
+    "same": 121
+   }
+  },
+  "lowrank": {
+   "kl": 0.34006403014063835,
+   "top1_agree": 0.6708984375,
+   "ppl": 27.54285196415495,
+   "download_bytes": 409736,
+   "pack_seconds": 4.3,
+   "kinds": {
+    "same": 244,
+    "lowrank": 46
+   }
+  },
+  "sign1 (1.0 bit)": {
+   "kl": 0.34626569226384163,
+   "top1_agree": 0.66552734375,
+   "ppl": 27.640376480450005,
+   "download_bytes": 14995088,
+   "pack_seconds": 1.7,
+   "kinds": {
+    "same": 244,
+    "sign1": 46
+   }
+  },
+  "sign1 (1.3 bit)": {
+   "kl": 0.3436948321759701,
+   "top1_agree": 0.6650390625,
+   "ppl": 27.539267149700663,
+   "download_bytes": 17842597,
+   "pack_seconds": 4.2,
+   "kinds": {
+    "same": 244,
+    "sign1": 46
+   }
+  },
+  "auto": {
+   "kl": 0.34006403014063835,
+   "top1_agree": 0.6708984375,
+   "ppl": 27.54285196415495,
+   "download_bytes": 409736,
+   "pack_seconds": 4.3,
+   "kinds": {
+    "same": 244,
+    "lowrank": 46
+   }
+  }
+ }
+}

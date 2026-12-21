@@ -3,7 +3,8 @@
 grid4    fine-tune quantized on the base grid; result is a plain q4g tensor (patch mode)
 lowrank  Δ ≈ U·V, fp16, rank chosen by energy (adapter mode, unmerged)
 sign1    Δ ≈ α_row · sign(Δ), plus optional exact outliers (unmerged; ~1–1.3 bit/weight)
-auto     per tensor: lowrank if it reaches the energy target and is smaller, else sign1
+auto     per tensor: lowrank if it reaches the energy target (and costs at most
+         LOWRANK_PREFERENCE × sign1), else sign1 — fidelity first, then size
 
 lowrank and sign1 encode the *true* update Δ = F − B, so they need the original
 base weights at pack time (the base's own quantization error is never shipped, D3).
@@ -19,6 +20,10 @@ import numpy as np
 from . import quant as Q
 
 METHODS = ("grid4", "lowrank", "sign1", "auto")
+# lowrank that reaches its energy target keeps ~all of the update; sign1 keeps
+# ~80%. Eval (docs/eval) showed choosing sign1 to save bytes on small tensors
+# costs real quality, so auto accepts lowrank up to this many times sign1's size.
+LOWRANK_PREFERENCE = 2.0
 UNMERGED = ("lowrank", "sign1")
 
 
@@ -140,17 +145,25 @@ def encode(method: str, d: np.ndarray, opt: Options):
         s, meta = sign1_encode(d, opt)
         return "sign1", s, meta
     if method == "auto":
-        m, n = d.shape
         plan = lowrank_plan(d, opt)
-        k = int(round(opt.outliers * d.size))
-        sign_bytes = d.size / 8 + 2 * m + k * 3.5  # outlier ≈ fp16 + ~1.5 B gap
-        r = plan[0]
-        if r is not None and 2 * max(r, 1) * (m + n) < sign_bytes:
+        if auto_prefers_lowrank(d.shape, plan[0], opt):
             s, meta = lowrank_encode(d, opt, plan)
             return "lowrank", s, meta
         s, meta = sign1_encode(d, opt)
         return "sign1", s, meta
     raise ValueError(f"unknown method {method}")
+
+
+def sign1_bytes(shape, opt: Options) -> float:
+    m, n = shape
+    return m * n / 8 + 2 * m + 3.5 * opt.outliers * m * n  # outlier ≈ fp16 + ~1.5 B gap
+
+
+def auto_prefers_lowrank(shape, rank, opt: Options) -> bool:
+    if rank is None:  # energy target not reachable within max_rank
+        return False
+    m, n = shape
+    return 2 * max(rank, 1) * (m + n) <= LOWRANK_PREFERENCE * sign1_bytes(shape, opt)
 
 
 def decode(kind: str, streams, shape, meta) -> np.ndarray:
