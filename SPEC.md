@@ -1,6 +1,6 @@
 # Model Delta — Specification v1
 
-Status: draft v1.1 (2026-12-21): adds §3.4 delta methods, §3.5 base picker. Supersedes the v0 concept note.
+Status: draft v1.2 (2026-12-21): adds §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -74,9 +74,14 @@ the encoder, never the decoder.
 
 Per tensor: `mask` = packed bitmask of nonzero `ΔQ`; `vals` = nonzero `ΔQ` as
 int8; `esc` = escape group indices (int32), scales (fp16), codes (int8).
-Each stream is compressed with zlib level 9 in v1. A context-model entropy
-coder (contexts: base code, group, previous delta, zero run) replaces zlib in a
-later version; the stream boundaries stay the same.
+Each stream is compressed with **lzma (xz)** by default, or zlib (`--codec`).
+Streams identify themselves by magic bytes, so decoders need no flag; every
+decompression is capped at the stream's maximum legal size.
+
+Measured on a real merged-LoRA delta: lzma is 8.4% smaller than zlib, and the
+order-0 entropy bound is only 12% below zlib; conditioning on the base code
+adds < 1%. A dedicated context coder is therefore worth ~1.1×, not the 1.3–1.8×
+estimated in v0, and is deferred.
 
 Other tensor kinds: `raw` (original dtype bytes, used for norms, new tokens,
 shape mismatches); `same` (identical to base, no payload); `lowrank` and
@@ -156,14 +161,26 @@ uint8 entries under `__files__/<path>`.
 ## 5. Encoder pipeline
 
 1. Align tensors (§4 rules).
-2. Per tensor choose mode by size vs. output error (Lagrangian bit allocation by
-   sensitivity). v1: `grid4` for all eligible 2-D tensors, `raw` otherwise.
-3. Optional calibration (Phase 2): shared-grid GPTQ with `H = XXᵀ` from
-   calibration activations, base = `deq(Q(B))`.
-4. Quality gate: short held-out perplexity check; packer refuses to emit past
-   a threshold; results recorded in `eval`.
+2. Choose the method (§3.4); `auto` decides per tensor.
+3. **Calibration** (optional, `mdelta calibrate` → `--calib`): per-layer input
+   statistics `H = XᵀX/N` from chat text (UltraChat rows 0–2000; evaluation
+   uses disjoint rows). With `H`, every encoder minimizes the layer's *output*
+   error `tr(ΔH Δᵀ)` instead of weight error:
+   - `q4g` base and `grid4`: GPTQ error feedback on the fixed scale grid;
+   - `sign1`: outliers chosen by `|Δ|·√diag(H)`, row scale `α = (rHsᵀ)/(sHsᵀ)`;
+   - `lowrank`: SVD of `Δ·L` with `H = LLᵀ`, then `V ← V·L⁻¹`;
+   - `--absorb` (LoftQ): lowrank fitted to `F − deq(Q(B))` at the rank chosen
+     for `F − B`, so the adapter also cancels the base's 4-bit error in its
+     directions.
+   Calibration changes encoder choices only; the decoder and format are unchanged.
+4. **Quality gate and stamp** (`--gate-kl`, `--stamp`): apply the delta, measure
+   KL(fine-tune ‖ delivered) on held-out chat text, refuse to write the delta if
+   above the threshold, record `eval` and the behaviour `fingerprint`.
+5. **Signature** (`mdelta sign`): ed25519 over the canonical JSON of the
+   metadata without the signature fields. Metadata holds every payload hash
+   and the root, so the signature covers all bytes.
 
-## 6. Runtime
+## 6. Runtime (prototype: `modeldelta/runtime.py`)
 
 - **Patch mode**: apply `grid4` deltas tensor by tensor (integer add). Swap is
   either double-buffered (2× during swap) or in-place with a short drain
@@ -171,10 +188,21 @@ uint8 entries under `__files__/<path>`.
   tensors from the pristine `.mbp` (mmap).
 - **Adapter mode**: base resident once; `y = deq(W)x + B(Ax)`; batched
   multi-adapter kernels reused from Punica / S-LoRA / vLLM, not written anew.
+  `export-lora` writes `lowrank` deltas as a standard PEFT adapter folder
+  (`lora_A = V`, `lora_B = U`, `alpha = r` per module) for those servers.
+- The prototype verifies every tensor before touching live weights (phase 1),
+  then copies in one critical section (phase 2, the only pause), and routes
+  each batch row to its own adapter.
+- **Fingerprint check** (`mdelta check`): top-5 token IDs at every position of
+  3 fixed prompts on the delivered model, compared with tolerance (≥ 90% equal
+  top-1, ≥ 70% mean top-5 overlap).
 
 ## 7. Safety
 
-Parser: bounds checks on every offset, size limits, no pickle, fuzz-tested.
+Parser: bounds checks on every offset and header field, decompression caps,
+no pickle, mutation-fuzzed (`tests/test_fuzz.py`); malformed metadata raises
+`FormatError`, and a failed apply leaves no output or temp files. Packs are
+written by a streaming writer (bounded memory) and published atomically.
 A matching hash proves the bytes are the ones published, **not** that the
 model is safe; deltas can carry backdoors. Signatures identify the publisher.
 

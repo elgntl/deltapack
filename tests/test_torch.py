@@ -75,3 +75,73 @@ def test_export_refuses_non_lowrank(tiny, tmp_path):
     P.pack_delta(bp, str(d / "ft"), dp, method="sign1", base_weights=str(d / "base"))
     with pytest.raises(ValueError, match="not lowrank"):
         export_lora(dp, str(tmp_path / "lora"))
+
+
+def _variant(d, tmp_path, scale, seed):
+    """Another fine-tune of the tiny base, as a safetensors dir."""
+    rng = np.random.default_rng(seed)
+    base = st.open_model(str(d / "base"))
+    ws = {}
+    for k in base:
+        w = st.to_f32(base[k].get(k))
+        if w.ndim == 2 and "embed" not in k:
+            upd = rng.standard_normal((w.shape[0], 2)) @ rng.standard_normal((2, w.shape[1]))
+            w = w + (upd * scale * np.abs(w).mean() / np.abs(upd).mean()).astype(np.float32)
+        ws[k] = w
+    out = tmp_path / f"v{seed}"
+    os.makedirs(out)
+    st.write(str(out / "model.safetensors"), {k: bf16(v) for k, v in ws.items()})
+    return str(out)
+
+
+def test_runtime_patch_swap_and_rollback(tiny, tmp_path):
+    from modeldelta.runtime import Runtime
+    from modeldelta import tlm
+    d, _ = tiny
+    bp = str(tmp_path / "b.mbp")
+    P.pack_base(str(d / "base"), bp)
+    deltas = []
+    for i, meth in enumerate(("grid4", "sign1")):
+        ft = _variant(d, tmp_path, 0.1, i)
+        dp, op = str(tmp_path / f"{meth}.mdp"), str(tmp_path / f"{meth}.mbp")
+        P.pack_delta(bp, ft, dp, method=meth, base_weights=str(d / "base"))
+        P.apply_delta(bp, dp, op)
+        deltas.append((dp, op))
+    rt = Runtime(bp, str(d / "base"))
+    x = [[1, 5, 9, 33, 70, 2]]
+    base_logits = rt.logits(x)
+    for dp, op in deltas:
+        t = rt.activate(dp)
+        assert t["pause_ms"] >= 0 and t["tensors"] > 0
+        ref = tlm.load(str(d / "base"), op)
+        with torch.no_grad():
+            assert torch.allclose(rt.logits(x), ref(torch.tensor(x)).logits, atol=1e-5)
+    rt.rollback()
+    assert torch.equal(rt.logits(x), base_logits)
+
+
+def test_runtime_multi_adapter_mixed_batch(tiny, tmp_path):
+    from modeldelta.runtime import Runtime
+    from modeldelta import tlm
+    d, _ = tiny
+    bp = str(tmp_path / "b.mbp")
+    P.pack_base(str(d / "base"), bp)
+    rt = Runtime(bp, str(d / "base"))
+    applied = {}
+    for i, meth in enumerate(("lowrank", "sign1", "lowrank")):
+        ft = _variant(d, tmp_path, 0.2, 10 + i)
+        dp, op = str(tmp_path / f"a{i}.mdp"), str(tmp_path / f"a{i}.mbp")
+        P.pack_delta(bp, ft, dp, method=meth, base_weights=str(d / "base"))
+        P.apply_delta(bp, dp, op)
+        rt.load_adapter(f"a{i}", dp)
+        applied[f"a{i}"] = op
+    x = torch.tensor([[1, 5, 9, 33, 70, 2], [7, 7, 3, 1, 0, 4], [3, 2, 1, 9, 9, 9], [4, 4, 4, 4, 4, 4]])
+    route = ["a0", "a1", None, "a2"]
+    mixed = rt.logits(x, route)
+    for row, name in enumerate(route):
+        ref = tlm.load(str(d / "base"), applied[name] if name else bp)
+        with torch.no_grad():
+            want = ref(x[row:row + 1]).logits[0]
+        # adapter adds Δ̂ in fp32; the materialized pack rounds base+Δ̂ to fp16 once
+        assert torch.allclose(mixed[row], want, atol=1e-3), (name, (mixed[row] - want).abs().max())
+    assert rt.memory_report()["adapters_total_bytes"] > 0

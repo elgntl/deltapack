@@ -152,9 +152,9 @@ def save_hessians(path, hs: dict, info: dict):
     np.savez(path, __info__=np.frombuffer(repr(sorted(info.items())).encode(), np.uint8), **hs)
 
 
-def load_hessians(path) -> dict:
-    z = np.load(path)
-    return {k: z[k] for k in z.files if k != "__info__"}
+def load_hessians(path):
+    """Lazy mapping name -> H (reads one layer at a time; files are GBs)."""
+    return np.load(path)
 
 
 def file_sha256(path) -> str:
