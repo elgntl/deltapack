@@ -1,6 +1,6 @@
 # Model Delta — Specification v1
 
-Status: draft v1 (2026-12-21). Supersedes the v0 concept note.
+Status: draft v1.1 (2026-12-21): adds §3.4 delta methods, §3.5 base picker. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -79,7 +79,46 @@ coder (contexts: base code, group, previous delta, zero run) replaces zlib in a
 later version; the stream boundaries stay the same.
 
 Other tensor kinds: `raw` (original dtype bytes, used for norms, new tokens,
-shape mismatches); `lowrank` (A, B in fp16, adapter mode, Phase 5).
+shape mismatches); `same` (identical to base, no payload); `lowrank` and
+`sign1` (§3.4).
+
+### 3.4 Delta methods (user-selectable, `--method`)
+
+| Method | Result | Stored per tensor | Size | Serving |
+|---|---|---|---|---|
+| `grid4` | plain `q4g` tensor | ΔQ codes + escapes (§3.2) | data-dependent | patch mode, zero runtime cost |
+| `lowrank` | `q4g+lowrank` | `U` fp16 `[out, r]`, `V` fp16 `[r, in]` | `2r(out+in)` bytes | adapter: `y = deq(W)x + U(Vx)` |
+| `sign1` | `q4g+sign1` | sign bits, fp16 scale per row, optional exact outliers | ~1 bit/weight; ~1.3 with 1% outliers | adapter: `y = deq(W)x + Δ̂x` |
+| `auto` | per tensor | `lowrank` if rank ≤ `max_rank` reaches the `energy` target and is smaller than `sign1`, else `sign1` | | |
+
+`lowrank`, `sign1` and `auto` encode the **true** update `Δ = F − B` and need
+the original base weights at pack time (`--base-weights`); the base's own
+quantization error is never shipped (D3). Tensors bit-identical to the base are
+shipped as `same` (no payload).
+
+**lowrank**: rank `r` = smallest rank whose singular values hold `energy`
+(default 0.99) of `‖Δ‖²`, capped at `max_rank` (default 64); randomized SVD
+(encoder only). `U = U_r·√σ`, `V = √σ·V_rᵀ`. Decode: `Δ̂ = fp32(U) @ fp32(V)`.
+
+**sign1**: the `k = round(outliers·n)` largest `|Δ|` (default `outliers =
+0.01`) are stored exactly (fp16; flat indices as uint32 gaps, zlib). For the
+rest, `Δ̂ᵢⱼ = αᵢ·(+1 if Δᵢⱼ ≥ 0 else −1)` with `αᵢ = mean |Δᵢⱼ|` over the row's
+non-outliers (the L2-optimal scale). Decode is elementwise and exact.
+
+**Materialization** (export, eval): `fp16( fp32(deq(qB, sB)) + Δ̂ )`. For
+`sign1` this is bit-deterministic; for `lowrank` it depends on matmul rounding,
+like any model. Integrity hashes cover stored bytes only (D6), never products.
+
+Unmerged results must not be re-quantized into 4-bit: that rounds the update
+away again (Phase 0 finding).
+
+### 3.5 Base picker (`pick-base`)
+
+The collection's base need not be the pretrained model. `pick-base` estimates,
+for every candidate `c` and every other model `j`, the `auto` cost of `j`
+relative to `c` (on a deterministic row sample, default 25%) and recommends
+`argmin_c Σ_j cost(c → j)`. It also reports how much of each update the chosen
+representation keeps.
 
 ## 4. File format
 

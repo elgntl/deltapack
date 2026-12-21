@@ -7,11 +7,26 @@ Spec: [SPEC.md](SPEC.md). Status: Phase 0–1 reference implementation (NumPy, C
 pip install -e '.[test]'
 mdelta measure  BASE_DIR FINETUNE_DIR --json report.json   # Phase 0: is this pair worth it?
 mdelta pack-base BASE_DIR base.mbp                          # 4-bit base pack (q4g)
+mdelta pick-base MODEL_A MODEL_B MODEL_C ...                # which model should be the base?
 mdelta pack     base.mbp FINETUNE_DIR ft.mdp --id my-ft     # delta on the base's grid (grid4)
+mdelta pack     base.mbp FINETUNE_DIR ft.mdp --method auto --base-weights BASE_DIR
 mdelta apply    base.mbp ft.mdp ft.mbp                      # every tensor hash verified
 mdelta verify   ft.mbp
 mdelta export   ft.mbp ft-fp16.safetensors                  # dequantized, for other tools
 ```
+
+### Delta methods (`--method`)
+
+| Method | What it stores | Best for | Options |
+|---|---|---|---|
+| `grid4` (default) | the fine-tune on the base's 4-bit grid; result is a plain 4-bit model | patch mode, zero runtime cost | — |
+| `lowrank` | `U·V` factors of the update | LoRA merges, abliteration, small edits | `--energy 0.99 --max-rank 64` |
+| `sign1` | 1-bit sign + scale per row (+ exact outliers) | heavy full fine-tunes | `--outliers 0.01` (0 = pure 1 bit) |
+| `auto` | `lowrank` per tensor where it fits, else `sign1` | mixed collections | all of the above |
+
+`measure --methods lowrank,sign1,auto` compares them on a pair without packing.
+`scripts/eval_pairs.py` measures real quality (KL vs the original fine-tune,
+top-1 agreement, perplexity) for every method.
 
 Models are a `.safetensors` file or a directory of shards (bf16/fp16/fp32).
 Processing is one tensor at a time for `measure`; packing currently holds the

@@ -7,6 +7,7 @@ import time
 
 import numpy as np
 
+from . import methods as M
 from . import quant as Q
 from . import st
 
@@ -28,11 +29,7 @@ def _u8(b: bytes):
     return ("U8", (len(b),), b)
 
 
-def _stream_hash(streams: dict) -> str:
-    h = hashlib.sha256()
-    for k in sorted(streams):
-        h.update(k.encode() + b"\0" + hashlib.sha256(streams[k]).digest())
-    return h.hexdigest()
+_stream_hash = M.stream_hash
 
 
 # ---------------------------------------------------------------- base pack
@@ -89,11 +86,22 @@ class Pack:
     def raw(self, name) -> bytes:
         return self.f.get_bytes(f"{name}::raw")
 
+    def delta_streams(self, name) -> dict:
+        m = self.tensors[name]
+        return {k: self.f.get_bytes(f"{name}::d::{k}") for k in m["streams"]}
+
+    def delta_f32(self, name) -> np.ndarray:
+        """Unmerged delta Δ̂ of a q4g+<method> tensor (what an adapter kernel adds)."""
+        m = self.tensors[name]
+        return M.decode(m["kind"][4:], self.delta_streams(name), m["shape"], m["delta_meta"])
+
     def tensor_f16(self, name) -> np.ndarray:
-        """Dequantized weights (q4g) or the raw tensor as stored."""
+        """Dequantized weights (q4g), materialized base+delta, or the raw tensor."""
         m = self.tensors[name]
         if m["kind"] == "q4g":
             return Q.dequant(*self.q4g(name), self.group)
+        if m["kind"].startswith("q4g+"):
+            return M.materialize(*self.q4g(name), self.group, self.delta_f32(name))
         arr = np.frombuffer(self.raw(name), st._NP[m["dtype"]]).reshape(m["shape"])
         return arr
 
@@ -102,6 +110,11 @@ class Pack:
         for name, m in self.tensors.items():
             if m["kind"] == "q4g":
                 d = Q.digest_q4g(m["shape"], *self.q4g(name), self.group)
+            elif m["kind"].startswith("q4g+"):
+                bd = Q.digest_q4g(m["shape"], *self.q4g(name), self.group)
+                if bd != m["base_sha256"]:
+                    raise IntegrityError(f"tensor {name}: base part hash mismatch")
+                d = M.digest_unmerged(m["kind"][4:], bd, self.delta_streams(name), m["delta_meta"])
             else:
                 d = Q.digest_raw(m["dtype"], m["shape"], self.raw(name))
             if d != m["sha256"]:
@@ -114,43 +127,76 @@ class Pack:
 # --------------------------------------------------------------- delta pack
 
 def pack_delta(base_pack: str, finetune_path: str, out_path: str,
-               target_id: str = "", parent_id: str = "") -> dict:
+               target_id: str = "", parent_id: str = "", method: str = "grid4",
+               base_weights: str | None = None, opt: M.Options | None = None,
+               log=None) -> dict:
+    """method: grid4 | lowrank | sign1 | auto (SPEC §3.4).
+    lowrank/sign1/auto need base_weights (the original, unquantized base)."""
+    if method not in M.METHODS:
+        raise ValueError(f"unknown method {method}; choose from {M.METHODS}")
+    if method != "grid4" and not base_weights:
+        raise ValueError(f"method {method} needs the original base weights (--base-weights)")
+    opt = opt or M.Options()
     base = Pack(base_pack)
     g = base.group
     ft = st.open_model(finetune_path)
-    entries, meta_t = {}, {}
+    bw = st.open_model(base_weights) if base_weights else None
+    entries, meta_t, counts = {}, {}, {}
     for name in sorted(set(ft) | set(base.tensors)):
         if name not in ft:
             meta_t[name] = {"kind": "deleted"}
             continue
         t = ft[name].get(name)
         bm = base.tensors.get(name)
-        if (bm and bm["kind"] == "q4g" and tuple(bm["shape"]) == t.shape
-                and t.dtype in st.FLOAT_DTYPES):
-            qB, sB = base.q4g(name)
-            streams = Q.grid_encode(qB, sB, st.to_f32(t), g)
-            q, s = Q.grid_apply(qB, sB, streams, g)  # encoder self-check
-            for k, v in streams.items():
-                entries[f"{name}::{k}"] = _u8(v)
-            meta_t[name] = {"kind": "grid4", "shape": list(t.shape),
-                            "payload_sha256": _stream_hash(streams),
-                            "sha256_out": Q.digest_q4g(t.shape, q, s, g)}
-            continue
-        data = ft[name].get_bytes(name)
-        if bm and bm["kind"] == "raw" and bm["dtype"] == t.dtype \
-                and tuple(bm["shape"]) == t.shape and base.raw(name) == data:
+        same_shape = bm is not None and tuple(bm["shape"]) == t.shape
+        if (bw is not None and same_shape and name in bw
+                and bw[name].entries[name][0] == t.dtype
+                and bw[name].get_bytes(name) == ft[name].get_bytes(name)):
             meta_t[name] = {"kind": "same", "sha256_out": bm["sha256"]}
-            continue
-        if Q.eligible(t.shape, t.dtype, g):  # new or reshaped 2-D tensor
-            q, s = Q.quantize(st.to_f32(t), g)
-            e = _q4g_entry(name, t.shape, q, s, g, entries)
+        elif same_shape and bm["kind"] == "q4g" and t.dtype in st.FLOAT_DTYPES:
+            f32 = st.to_f32(t)
+            if method == "grid4":
+                qB, sB = base.q4g(name)
+                streams = Q.grid_encode(qB, sB, f32, g)
+                q, s = Q.grid_apply(qB, sB, streams, g)  # encoder self-check
+                for k, v in streams.items():
+                    entries[f"{name}::{k}"] = _u8(v)
+                meta_t[name] = {"kind": "grid4", "shape": list(t.shape),
+                                "payload_sha256": _stream_hash(streams),
+                                "sha256_out": Q.digest_q4g(t.shape, q, s, g)}
+            else:
+                if name not in bw or tuple(bw[name].get(name).shape) != t.shape:
+                    raise ValueError(f"{name}: missing or reshaped in --base-weights")
+                d = f32 - st.to_f32(bw[name].get(name))
+                kind, streams, dmeta = M.encode(method, d, opt)
+                for k, v in streams.items():
+                    entries[f"{name}::d::{k}"] = _u8(v)
+                meta_t[name] = {"kind": kind, "shape": list(t.shape), "delta_meta": dmeta,
+                                "streams": sorted(streams),
+                                "payload_sha256": _stream_hash(streams),
+                                "sha256_out": M.digest_unmerged(kind, bm["sha256"], streams, dmeta)}
         else:
-            e = _raw_entry(name, t.dtype, t.shape, data, entries)
-        e["sha256_out"] = e.pop("sha256")
-        meta_t[name] = e
+            data = ft[name].get_bytes(name)
+            if bm and bm["kind"] == "raw" and bm["dtype"] == t.dtype \
+                    and same_shape and base.raw(name) == data:
+                meta_t[name] = {"kind": "same", "sha256_out": bm["sha256"]}
+            else:
+                if Q.eligible(t.shape, t.dtype, g):  # new or reshaped 2-D tensor
+                    q, s = Q.quantize(st.to_f32(t), g)
+                    e = _q4g_entry(name, t.shape, q, s, g, entries)
+                else:
+                    e = _raw_entry(name, t.dtype, t.shape, data, entries)
+                e["sha256_out"] = e.pop("sha256")
+                meta_t[name] = e
+        kind = meta_t[name]["kind"]
+        counts[kind] = counts.get(kind, 0) + 1
+        if log:
+            log(f"{name:60s} {kind}" + (f" rank={meta_t[name]['delta_meta']['rank']}"
+                                         if kind == "lowrank" else ""))
     out_digests = {n: m["sha256_out"] for n, m in meta_t.items() if m["kind"] != "deleted"}
     meta = {"format": MDP, "base_root_sha256": base.root, "group_size": g,
-            "target_id": target_id, "parent_id": parent_id,
+            "target_id": target_id, "parent_id": parent_id, "method": method,
+            "options": json.dumps(vars(opt)), "kinds": json.dumps(counts),
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "tensors": json.dumps(meta_t, sort_keys=True),
             "root_sha256_out": root_hash(out_digests)}
@@ -183,9 +229,24 @@ def apply_delta(base_pack: str, delta_pack: str, out_path: str) -> dict:
                 raise IntegrityError(f"tensor {name}: payload hash mismatch")
             q, s = Q.grid_apply(*base.q4g(name), streams, g)
             e = _q4g_entry(name, tm["shape"], q, s, g, entries)
+        elif kind in M.UNMERGED:
+            streams = {k: d.get_bytes(f"{name}::d::{k}") for k in tm["streams"]}
+            if _stream_hash(streams) != tm["payload_sha256"]:
+                raise IntegrityError(f"tensor {name}: payload hash mismatch")
+            M.decode(kind, streams, tm["shape"], tm["delta_meta"])  # structural check
+            qB, sB = base.q4g(name)
+            e = _q4g_entry(name, tm["shape"], qB, sB, g, entries)
+            for k, v in streams.items():
+                entries[f"{name}::d::{k}"] = _u8(v)
+            e.update({"kind": "q4g+" + kind, "base_sha256": e["sha256"],
+                      "delta_meta": tm["delta_meta"], "streams": sorted(streams),
+                      "sha256": M.digest_unmerged(kind, e["sha256"], streams, tm["delta_meta"])})
         elif kind == "same":
             bm = base.tensors[name]
-            e = _raw_entry(name, bm["dtype"], bm["shape"], base.raw(name), entries)
+            if bm["kind"] == "q4g":
+                e = _q4g_entry(name, bm["shape"], *base.q4g(name), g, entries)
+            else:
+                e = _raw_entry(name, bm["dtype"], bm["shape"], base.raw(name), entries)
         elif kind == "q4g":
             shape = tuple(tm["shape"])
             q = Q.unpack_nibbles(d.get_bytes(f"{name}::codes"), shape)
