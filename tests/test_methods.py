@@ -154,3 +154,10 @@ def test_cli_methods_and_picker(tmp_path, capsys):
     assert main(["measure", base_st, ft_st, "--methods", "nope"]) == 1
     assert main(["pick-base", base_st, ft_st, "--sample", "0.5"]) == 0
     assert "recommended base" in capsys.readouterr().out
+
+
+def test_auto_prefers_faithful_lowrank_on_small_tensors():
+    # k_proj-like 128x896 rank-16 update: sign1 is a bit smaller, lowrank is exact
+    rng = np.random.default_rng(12)
+    d = _lowrank_update(rng, m=128, n=896, r=16)
+    assert M.encode("auto", d, M.Options())[0] == "lowrank"

@@ -1,0 +1,86 @@
+{
+ "pair": [
+  "models/Qwen__Qwen2.5-0.5B",
+  "models/Qwen__Qwen2.5-0.5B-Instruct"
+ ],
+ "tokens": 4096,
+ "variants": {
+  "ref (bf16 fine-tune)": {
+   "kl": 3.53509797434981e-06,
+   "top1_agree": 0.999755859375,
+   "ppl": 19.61182588196895
+  },
+  "F-4bit (plain, own grid)": {
+   "kl": 0.3366618975996971,
+   "top1_agree": 0.673095703125,
+   "ppl": 26.70433473076725,
+   "download_bytes": 262664192
+  },
+  "B-4bit (no delta)": {
+   "kl": 0.3327828459441662,
+   "top1_agree": 0.693115234375,
+   "ppl": 23.13239688189252,
+   "download_bytes": 0
+  },
+  "ideal (4-bit base + exact delta)": {
+   "kl": 0.3360998332500458,
+   "top1_agree": 0.681396484375,
+   "ppl": 27.000615135024713
+  },
+  "grid4": {
+   "kl": 0.3539761118590832,
+   "top1_agree": 0.668212890625,
+   "ppl": 27.062299553461067,
+   "download_bytes": 61364310,
+   "pack_seconds": 267.7,
+   "kinds": {
+    "grid4": 169,
+    "raw": 121
+   }
+  },
+  "lowrank": {
+   "kl": 0.3403359465301037,
+   "top1_agree": 0.690185546875,
+   "ppl": 24.071516611359236,
+   "download_bytes": 90221856,
+   "pack_seconds": 17.0,
+   "kinds": {
+    "lowrank": 169,
+    "raw": 121
+   }
+  },
+  "sign1 (1.0 bit)": {
+   "kl": 0.5395282246172428,
+   "top1_agree": 0.5869140625,
+   "ppl": 32.68904487805116,
+   "download_bytes": 62975664,
+   "pack_seconds": 4.2,
+   "kinds": {
+    "sign1": 169,
+    "raw": 121
+   }
+  },
+  "sign1 (1.3 bit)": {
+   "kl": 0.5233940966427326,
+   "top1_agree": 0.590087890625,
+   "ppl": 32.30574114323798,
+   "download_bytes": 79725635,
+   "pack_seconds": 24.7,
+   "kinds": {
+    "sign1": 169,
+    "raw": 121
+   }
+  },
+  "auto": {
+   "kl": 0.5233940966427326,
+   "top1_agree": 0.590087890625,
+   "ppl": 32.30574114323798,
+   "download_bytes": 79725635,
+   "pack_seconds": 40.1,
+   "kinds": {
+    "sign1": 169,
+    "raw": 121
+   }
+  }
+ }
+}
