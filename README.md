@@ -13,6 +13,20 @@ mdelta pack     base.mbp FINETUNE_DIR ft.mdp --method auto --base-weights BASE_D
 mdelta apply    base.mbp ft.mdp ft.mbp                      # every tensor hash verified
 mdelta verify   ft.mbp
 mdelta export   ft.mbp ft-fp16.safetensors                  # dequantized, for other tools
+mdelta export-lora ft.mdp lora_dir/                         # lowrank delta -> PEFT adapter (vLLM, LoRAX)
+```
+
+Calibration, quality gate and signing (need `pip install torch transformers cryptography`):
+
+```bash
+mdelta calibrate BASE_DIR h_base.npz --tokenizer TOK_DIR     # layer statistics from chat text
+mdelta calibrate FINETUNE_DIR h_ft.npz --tokenizer TOK_DIR
+mdelta pack-base BASE_DIR base.mbp --calib h_base.npz       # GPTQ base, same format
+mdelta pack base.mbp FINETUNE_DIR ft.mdp --method auto --base-weights BASE_DIR \
+       --calib h_ft.npz --absorb --gate-kl 0.05 --tokenizer TOK_DIR
+mdelta keygen key.pem key.pub && mdelta sign ft.mdp key.pem
+mdelta verify ft.mdp --pubkey key.pub                       # hashes + signature
+mdelta check ft.mbp ft.mdp --config FINETUNE_DIR --tokenizer TOK_DIR   # behaviour fingerprint
 ```
 
 ### Delta methods (`--method`)
