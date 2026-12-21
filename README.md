@@ -35,8 +35,10 @@ mdelta check ft.mbp ft.mdp --config FINETUNE_DIR --tokenizer TOK_DIR   # behavio
 |---|---|---|---|
 | `grid4` (default) | the fine-tune on the base's 4-bit grid; result is a plain 4-bit model | patch mode, zero runtime cost | — |
 | `lowrank` | `U·V` factors of the update | LoRA merges, abliteration, small edits | `--energy 0.99 --max-rank 64` |
-| `sign1` | 1-bit sign + scale per row (+ exact outliers) | heavy full fine-tunes | `--outliers 0.01` (0 = pure 1 bit) |
-| `auto` | `lowrank` per tensor where it fits, else `sign1` | mixed collections | all of the above |
+| `sign1` | 1-bit sign + scale per row (+ exact outliers) | experiments only: dominated by calibrated `lowrank` in every eval | `--outliers 0.01` (0 = pure 1 bit) |
+| `auto` (recommended) | `lowrank` per tensor, `sign1` only where lowrank would be > 8× larger | everything | all of the above |
+
+Add `--calib h_ft.npz --absorb` for the best quality (see below).
 
 `measure --methods lowrank,sign1,auto` compares them on a pair without packing.
 `scripts/eval_pairs.py` measures real quality (KL vs the original fine-tune,
@@ -46,18 +48,20 @@ Models are a `.safetensors` file or a directory of shards (bf16/fp16/fp32).
 Processing is one tensor at a time for `measure`; packing currently holds the
 output pack in RAM.
 
-## Early result (synthetic, rank-4 updates on 1024×1024 tensors)
+## Results (Qwen2.5-0.5B, details in [docs/eval-results.md](docs/eval-results.md))
 
-| Update size (RMS vs weight) | Delta vs 4-bit pack | Update kept (cosine), shared grid | Same, fine-tune quantized on its own |
-|---|---|---|---|
-| 0.5% | 32× smaller | 0.13 | 0.13 |
-| 2%   | 11.5× | 0.27 | 0.26 |
-| 10%  | 3.8× | 0.60 | 0.59 |
-| 30%  | 1.7× | 0.89 | 0.89 |
+`auto` + calibration + absorb against the fine-tune quantized to 4-bit with
+GPTQ (262.7 MB). KL vs the original fine-tune, lower is better:
 
-The shared grid costs nothing in fidelity versus plain 4-bit of the fine-tune.
-Small updates are mostly rounded away by 4-bit **either way**: that is what
-Phase 2 calibration must fix, and what real-model evals must measure.
+| Fine-tune | Delta | Smaller by | Wiki KL (GPTQ 4-bit) | Chat KL (GPTQ 4-bit) |
+|---|---|---|---|---|
+| Abliterated (rank-1 edit) | 0.41 MB | 641× | **0.235** (0.243) | 0.158 (0.159) |
+| Merged LoRA | 15.9 MB | 16.6× | **0.290** (0.402) | 0.238 (**0.220**) |
+| Heavy full fine-tune | 89.9 MB | 2.9× | **0.226** (0.240) | **0.163** (0.168) |
+
+Choosing the base with `pick-base` (Instruct instead of the pretrained model)
+makes the 4-model collection 2.5× smaller. Patch swaps pause serving for
+44–110 ms on CPU.
 
 ## Tests
 
