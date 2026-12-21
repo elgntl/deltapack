@@ -56,10 +56,10 @@ def test_sign1_outliers_improve_fidelity():
 def test_sign1_rejects_corrupt_outlier_index():
     d = np.random.default_rng(4).standard_normal((64, 64)).astype(np.float32)
     kind, s, meta = M.encode("sign1", d, M.Options(outliers=0.02))
-    import zlib
-    gaps = np.frombuffer(zlib.decompress(s["oidx"]), "<u4").copy()
+    from modeldelta import quant as Q
+    gaps = np.frombuffer(Q.unz(s["oidx"], 1 << 20), "<u4").copy()
     gaps[-1] = 10_000_000
-    s["oidx"] = zlib.compress(gaps.tobytes())
+    s["oidx"] = Q.z(gaps.tobytes())
     with pytest.raises(ValueError):
         M.decode(kind, s, d.shape, meta)
 

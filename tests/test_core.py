@@ -114,6 +114,7 @@ def test_tampered_delta_is_rejected(tmp_path, pair):
     with pytest.raises((P.IntegrityError, ValueError)):
         P.apply_delta(bp, dp, str(tmp_path / "o.mbp"))
     assert not os.path.exists(tmp_path / "o.mbp")
+    assert not [f for f in os.listdir(tmp_path) if f.endswith(".tmp")]  # no leftovers
 
 
 def test_wrong_base_is_rejected(tmp_path, pair):
@@ -170,3 +171,51 @@ def test_cli_round_trip(tmp_path, pair, capsys):
     assert main(["export", op, str(tmp_path / "o.safetensors")]) == 0
     assert main(["measure", base_st, ft_st]) == 0
     assert main(["apply", op, dp, str(tmp_path / "x.mbp")]) == 1  # wrong base -> error code
+
+
+def test_both_codecs_decode_identically():
+    rng = np.random.default_rng(21)
+    b = rng.standard_normal((32, 128)).astype(np.float32)
+    f = b + 0.1 * rng.standard_normal(b.shape).astype(np.float32)
+    qB, sB = Q.quantize(b, G)
+    outs = [Q.grid_apply(qB, sB, Q.grid_encode(qB, sB, f, G, codec=c), G) for c in Q.CODECS]
+    assert all(np.array_equal(outs[0][i], outs[1][i]) for i in (0, 1))
+
+
+def test_decompression_bomb_rejected():
+    with pytest.raises(ValueError):
+        Q.unz(Q.z(b"\0" * 100_000, "lzma"), 1000)
+    with pytest.raises(ValueError):
+        Q.unz(Q.z(b"\0" * 100_000, "zlib"), 1000)
+
+
+def test_signatures(tmp_path, pair):
+    from modeldelta import sign as S
+    base_st, ft_st, _, _ = pair
+    bp, dp = str(tmp_path / "b.mbp"), str(tmp_path / "d.mdp")
+    P.pack_base(base_st, bp)
+    P.pack_delta(bp, ft_st, dp)
+    pub = S.keygen(str(tmp_path / "k.pem"), str(tmp_path / "k.pub"))
+    with pytest.raises(ValueError, match="not signed"):
+        S.verify_signature(dp)
+    S.sign_pack(dp, str(tmp_path / "k.pem"))
+    assert S.verify_signature(dp, pub) == pub
+    P.verify_delta(dp)
+    P.apply_delta(bp, dp, str(tmp_path / "o.mbp"))  # still applies after re-write
+    other = S.keygen(str(tmp_path / "o.pem"), str(tmp_path / "o.pub"))
+    with pytest.raises(ValueError, match="untrusted"):
+        S.verify_signature(dp, other)
+    st.rewrite_metadata(dp, {"target_id": "evil"})  # tamper with the manifest
+    with pytest.raises(ValueError, match="bad signature"):
+        S.verify_signature(dp)
+    assert main(["verify", dp]) == 0
+
+
+def test_fingerprint_compare_tolerance():
+    from modeldelta.quality import compare
+    a = {"version": 1, "topk": 5, "prompts": 1, "ids": [[[1, 2, 3, 4, 5]] * 10]}
+    b = {"version": 1, "topk": 5, "prompts": 1, "ids": [[[1, 2, 3, 4, 9]] * 9 + [[7, 2, 3, 4, 5]]]}
+    r = compare(a, b)
+    assert r["ok"] and r["top1"] == 0.9
+    c = {"version": 1, "topk": 5, "prompts": 1, "ids": [[[9, 8, 7, 6, 0]] * 10]}
+    assert not compare(a, c)["ok"]
