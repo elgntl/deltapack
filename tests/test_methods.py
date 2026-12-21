@@ -64,10 +64,15 @@ def test_sign1_rejects_corrupt_outlier_index():
         M.decode(kind, s, d.shape, meta)
 
 
-def test_auto_picks_lowrank_for_low_rank_and_sign_for_dense():
+def test_auto_picks_lowrank_unless_far_larger_than_sign1():
     rng = np.random.default_rng(5)
     assert M.encode("auto", _lowrank_update(rng), M.Options())[0] == "lowrank"
-    assert M.encode("auto", rng.standard_normal((256, 192)).astype(np.float32), M.Options())[0] == "sign1"
+    # dense 2048x2048: lowrank-64 is 0.5 MB vs sign1 0.6 MB -> lowrank
+    assert M.encode("auto", rng.standard_normal((2048, 2048)).astype(np.float32),
+                    M.Options())[0] == "lowrank"
+    # skinny 16x4096 dense: lowrank-64 would be 8x+ bigger than sign1 -> sign1
+    assert M.encode("auto", rng.standard_normal((16, 4096)).astype(np.float32),
+                    M.Options())[0] == "sign1"
 
 
 def _models(tmp_path):
@@ -165,8 +170,14 @@ def test_auto_prefers_faithful_lowrank_on_small_tensors():
 
 def test_auto_measured_choice_prefers_more_accurate():
     rng = np.random.default_rng(13)
-    # rank-40 update: energy target unreachable at max_rank 32, but lowrank-32 is far
-    # more accurate than 1-bit signs and costs < 2x -> auto must take lowrank
+    # rank-40 update: energy target unreachable at max_rank 32 -> lowrank at max rank
     d = _lowrank_update(rng, m=512, n=512, r=40) + 0.001 * rng.standard_normal((512, 512)).astype(np.float32)
     kind, _, meta = M.encode("auto", d, M.Options(max_rank=32))
     assert kind == "lowrank" and meta["rank"] == 32
+
+
+def test_pick_cost_when_energy_target_unreachable():
+    from modeldelta.pick import pair_cost
+    d = np.random.default_rng(14).standard_normal((256, 256)).astype(np.float32)
+    b, cos, kind = pair_cost(d, d.shape, M.Options(max_rank=16))
+    assert kind == "lowrank" and b == 2 * 16 * 512 and 0 < cos < 1

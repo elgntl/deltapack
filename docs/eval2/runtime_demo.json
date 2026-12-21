@@ -1,0 +1,45 @@
+{
+ "load_base_s": 12.552477387000181,
+ "load_adapter_abliterated_ms": 3.194418999555637,
+ "load_adapter_sakthai_ms": 36.01777000039874,
+ "memory": {
+  "base_params": 494032768,
+  "base_bytes_at_4bit": 247016384,
+  "adapters": {
+   "abliterated": 347392,
+   "sakthai": 15753984
+  },
+  "adapters_total_bytes": 16101376
+ },
+ "mixed_batch_ms": 172.36705000141228,
+ "plain_batch_ms": 134.70622400018328,
+ "next_token_per_route": {
+  "abliterated": " that",
+  "sakthai": " that",
+  "None": " that"
+ },
+ "rollback": {
+  "stage_ms": 4222.043809000752,
+  "pause_ms": 109.29331099941919
+ },
+ "swaps": [
+  {
+   "stage_ms": 2936.3053220004076,
+   "pause_ms": 43.69376599970565,
+   "tensors": 46,
+   "name": "abliterated"
+  },
+  {
+   "stage_ms": 9924.312723000185,
+   "pause_ms": 96.85189699848706,
+   "tensors": 168,
+   "name": "sakthai"
+  },
+  {
+   "stage_ms": 5543.093539001347,
+   "pause_ms": 91.69834599924798,
+   "tensors": 168,
+   "name": "abliterated"
+  }
+ ]
+}

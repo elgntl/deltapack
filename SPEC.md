@@ -94,7 +94,7 @@ shape mismatches); `same` (identical to base, no payload); `lowrank` and
 | `grid4` | plain `q4g` tensor | ΔQ codes + escapes (§3.2) | data-dependent | patch mode, zero runtime cost |
 | `lowrank` | `q4g+lowrank` | `U` fp16 `[out, r]`, `V` fp16 `[r, in]` | `2r(out+in)` bytes | adapter: `y = deq(W)x + U(Vx)` |
 | `sign1` | `q4g+sign1` | sign bits, fp16 scale per row, optional exact outliers | ~1 bit/weight; ~1.3 with 1% outliers | adapter: `y = deq(W)x + Δ̂x` |
-| `auto` | per tensor | `lowrank` if rank ≤ `max_rank` reaches the `energy` target and is smaller than `sign1`, else `sign1` | | |
+| `auto` | per tensor | `lowrank` (rank from the `energy` target, else `max_rank`) unless it would cost > 8× `sign1`, then `sign1` | | |
 
 `lowrank`, `sign1` and `auto` encode the **true** update `Δ = F − B` and need
 the original base weights at pack time (`--base-weights`); the base's own
@@ -116,6 +116,12 @@ like any model. Integrity hashes cover stored bytes only (D6), never products.
 
 Unmerged results must not be re-quantized into 4-bit: that rounds the update
 away again (Phase 0 finding).
+
+**Why `auto` prefers lowrank** (docs/eval-results.md): on all three real pairs
+calibrated `lowrank` + absorb beat `sign1` end-to-end at similar size, even for a
+heavy full fine-tune where rank 64 holds little of the update's weight energy,
+and even on tensors where `sign1` had the lower per-layer output error.
+Choosing per tensor by bytes, or by per-layer error, both lost quality.
 
 ### 3.5 Base picker (`pick-base`)
 

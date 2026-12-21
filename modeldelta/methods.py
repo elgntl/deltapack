@@ -3,9 +3,8 @@
 grid4    fine-tune quantized on the base grid; result is a plain q4g tensor (patch mode)
 lowrank  Δ ≈ U·V, fp16, rank chosen by energy (adapter mode, unmerged)
 sign1    Δ ≈ α_row · sign(Δ), plus optional exact outliers (unmerged; ~1–1.3 bit/weight)
-auto     per tensor: encode both lowrank and sign1, measure each one's error
-         (output error ‖(Δ − Δ̂)X‖ with calibration, weight error without),
-         keep the more accurate one unless it costs > LOWRANK_PREFERENCE × the other
+auto     per tensor: lowrank (rank by energy target, else max_rank), unless that
+         costs more than LOWRANK_PREFERENCE × sign1, then sign1
 
 lowrank and sign1 encode the *true* update Δ = F − B, so they need the original
 base weights at pack time (the base's own quantization error is never shipped, D3).
@@ -20,10 +19,13 @@ import numpy as np
 from . import quant as Q
 
 METHODS = ("grid4", "lowrank", "sign1", "auto")
-# lowrank that reaches its energy target keeps ~all of the update; sign1 keeps
-# ~80%. Eval (docs/eval) showed choosing sign1 to save bytes on small tensors
-# costs real quality, so auto accepts lowrank up to this many times sign1's size.
-LOWRANK_PREFERENCE = 2.0
+# Evidence (docs/eval-results.md, 3 real pairs): calibrated lowrank (+absorb)
+# beat sign1 end-to-end on every pair at similar size, even where sign1 had the
+# lower per-layer output error, and even when rank 64 holds little of the
+# update's energy. Choosing sign1 per tensor by bytes or by layer error both
+# cost quality. So auto takes lowrank unless it is this many times larger.
+# Based on 3 pairs of one model family; revisit at 7B.
+LOWRANK_PREFERENCE = 8.0
 UNMERGED = ("lowrank", "sign1")
 
 
@@ -174,31 +176,13 @@ def encode(method: str, d: np.ndarray, opt: Options, H=None, d_fit=None):
         s, meta = sign1_encode(d, opt, H)
         return "sign1", s, meta
     if method == "auto":
-        return auto_encode(d, opt, H, fit)
+        plan = lowrank_plan(d, opt, H)
+        if auto_prefers_lowrank(d.shape, plan[0] or opt.max_rank, opt):
+            s, meta = lowrank_encode(d, opt, plan, H=H, d_fit=fit)
+            return "lowrank", s, meta
+        s, meta = sign1_encode(d, opt, H)
+        return "sign1", s, meta
     raise ValueError(f"unknown method {method}")
-
-
-def _err(d, d_hat, H) -> float:
-    r = (d - d_hat).astype(np.float32)
-    return output_energy(r, H) if H is not None else float(np.sum(r.astype(np.float64) ** 2))
-
-
-def auto_encode(d, opt: Options, H=None, fit=None):
-    """Measured choice between lowrank and sign1 for one tensor (SPEC §3.4)."""
-    plan = lowrank_plan(d, opt, H)
-    lr_s, lr_m = lowrank_encode(d, opt, plan, H=H, d_fit=fit)
-    sg_s, sg_m = sign1_encode(d, opt, H)
-    # the error that matters is the delivered model's: deq(B) + Δ̂ − F, i.e. Δ̂ − (F − deq(B))
-    # when that target is known (absorb), else Δ̂ − (F − B)
-    target = fit if fit is not None else d
-    cand = []
-    for kind, s_, m_ in (("lowrank", lr_s, lr_m), ("sign1", sg_s, sg_m)):
-        cand.append((kind, s_, m_, _err(target, decode(kind, s_, d.shape, m_), H),
-                     sum(len(v) for v in s_.values())))
-    best = min(cand, key=lambda c: c[3])
-    other = cand[1] if best is cand[0] else cand[0]
-    pick = best if best[4] <= LOWRANK_PREFERENCE * other[4] else other
-    return pick[0], pick[1], pick[2]
 
 
 def sign1_bytes(shape, opt: Options) -> float:
@@ -207,8 +191,8 @@ def sign1_bytes(shape, opt: Options) -> float:
 
 
 def auto_prefers_lowrank(shape, rank, opt: Options) -> bool:
-    if rank is None:  # energy target not reachable within max_rank
-        return False
+    if rank is None:  # energy target not reachable: lowrank runs at max_rank
+        rank = opt.max_rank
     m, n = shape
     return 2 * max(rank, 1) * (m + n) <= LOWRANK_PREFERENCE * sign1_bytes(shape, opt)
 
