@@ -58,9 +58,13 @@ def tensor(view, name, device="cpu", dtype=None):
         if dtype is not None and e["dtype"] in st.FLOAT_DTYPES:
             t = t.to(dtype)
         return t
-    q, s = view.q4g(name)
     m, k = Q.mat(e["shape"])
-    g = view.group
+    if e["kind"] == "q8g":
+        q, s = view.q8g(name)
+        g = Q.Q8_GROUP
+    else:
+        q, s = view.q4g(name)
+        g = view.group
     qt = torch.from_numpy(np.ascontiguousarray(q.reshape(m, k // g, g))).to(device)
     stt = torch.from_numpy(np.array(s, "<f2").reshape(m, k // g)).to(device)
     w = (qt.float() * stt.float()[..., None]).reshape(m, k).half()

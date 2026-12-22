@@ -1,5 +1,6 @@
 """Export packs to GGUF for llama.cpp, Ollama and other GGUF runners.
 
+- 8-bit tensors (q8g, the output layer) become Q8_0, also copied exactly.
 - 4-bit tensors (q4g, any group that is a multiple of 32) become Q4_0 with no
   requantizing: each group is group/32 Q4_0 blocks with the same fp16 scale, and
   the 4-bit codes are copied (Q4_0 stores q+8 as a nibble, as q4g does).
@@ -123,6 +124,16 @@ def q4_0_blocks(q: np.ndarray, s: np.ndarray, group: int) -> np.ndarray:
     return blk.reshape(m, nb * 18)
 
 
+def q8_0_blocks(q: np.ndarray, s: np.ndarray) -> np.ndarray:
+    """q8g codes [m, n] and scales [m, n/32] -> Q8_0 bytes [m, n/32·34]."""
+    m, n = q.shape
+    nb = n // 32
+    blk = np.empty((m, nb, 34), np.uint8)
+    blk[:, :, :2] = np.ascontiguousarray(np.asarray(s, "<f2").reshape(m, nb)).view(np.uint8).reshape(m, nb, 2)
+    blk[:, :, 2:] = np.ascontiguousarray(q, np.int8).reshape(m, nb, 32).view(np.uint8)
+    return blk.reshape(m, nb * 34)
+
+
 def _qk_perm(rows: int, n_head: int) -> np.ndarray:
     """Row order llama.cpp's converter uses for llama q/k weights."""
     idx = np.arange(rows)
@@ -190,6 +201,15 @@ def export(view, out_path: str, adapter_path: str | None = None, lora: bool = Fa
                 main.append((g, np.ascontiguousarray(arr, np.float32), None))
                 continue
             m, k = Q.mat(shape)
+            if e["kind"] == "q8g":
+                if adapter_only:
+                    continue
+                q, s = view.q8g(n)
+                perm = perm_for(n, m)
+                if perm is not None:
+                    q, s = q[perm], s[perm]
+                main.append((g, q8_0_blocks(q, s), gguf.GGMLQuantizationType.Q8_0))
+                continue
             q, s = view.q4g(n)
             q = q.reshape(m, k)
             s = np.asarray(s).reshape(m, -1)

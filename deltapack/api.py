@@ -43,12 +43,14 @@ def open(base: str, *deltas: str, quiet: bool = True):
     return v
 
 
-def base(model: str, out: str | None = None, *, group: int = 32, quiet: bool = False) -> str:
-    """Make a 4-bit base pack (.mbp) from a model folder or Hugging Face name."""
+def base(model: str, out: str | None = None, *, group: int = 32, output_bits: int = 8,
+         quiet: bool = False) -> str:
+    """Make a 4-bit base pack (.mbp) from a model folder or Hugging Face name.
+    output_bits=8 keeps the output layer at 8 bits (more accurate, a little bigger)."""
     path = hub.model(model, None if quiet else say)
     out = out or _name(model) + ".mbp"
     bar = Progress("base pack", quiet)
-    P.pack_base(path, out, group, source=_ref(model), progress=bar)
+    P.pack_base(path, out, group, source=_ref(model), progress=bar, output_bits=output_bits)
     bar.done(f"{out}  {size(file_size(out))}")
     return out
 

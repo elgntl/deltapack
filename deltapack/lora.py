@@ -101,6 +101,16 @@ def read_adapter(path: str) -> dict:
     return out
 
 
+def _grid8(base, name, shape, f32, entries) -> dict:
+    qB, sB = base.q8g(name)
+    streams = Q.grid8_encode(qB, sB, f32)
+    q, s = Q.grid8_apply(qB, sB, streams)
+    for k, v in streams.items():
+        entries[f"{name}::{k}"] = P._u8(v)
+    return {"kind": "grid8", "shape": list(shape), "payload_sha256": P._stream_hash(streams),
+            "sha256_out": Q.digest_q8g(shape, q, s)}
+
+
 def pack_lora(base_pack, adapter_path: str, out_path: str, target_id: str = "",
               parent_id: str = "", progress=None) -> dict:
     """Write a delta pack from a LoRA adapter folder, for the base pack (or chain)
@@ -126,7 +136,9 @@ def pack_lora(base_pack, adapter_path: str, out_path: str, target_id: str = "",
                 if tuple(t.shape) != shape:
                     raise ValueError(f"{name}: saved module has shape {t.shape}, base {shape}")
                 f32 = st.to_f32(t).reshape(Q.mat(shape))
-                if bm["kind"].startswith("q4g"):
+                if bm["kind"] == "q8g":
+                    meta_t[name] = _grid8(base, name, shape, f32, entries)
+                elif bm["kind"].startswith("q4g"):
                     qB, sB = base.q4g(name)
                     streams = Q.grid_encode(qB, sB, f32, g)
                     q, s = Q.grid_apply(qB, sB, streams, g)
@@ -149,7 +161,11 @@ def pack_lora(base_pack, adapter_path: str, out_path: str, target_id: str = "",
                 V = lo["A"].astype(np.float16)
                 if not (np.isfinite(U).all() and np.isfinite(V).all()):
                     raise ValueError(f"{name}: adapter values overflow fp16")
-                if bm["kind"].startswith("q4g"):
+                if bm["kind"] == "q8g":   # 8-bit output layer: merge, then code on its grid
+                    w = base.tensor_f32(name).reshape(m, n) + \
+                        U.astype(np.float32) @ V.astype(np.float32)
+                    meta_t[name] = _grid8(base, name, shape, w, entries)
+                elif bm["kind"].startswith("q4g"):
                     if len(P.layers_of(bm)) >= P.MAX_LAYERS:
                         raise ValueError(f"{name}: parent already has {P.MAX_LAYERS} layers")
                     streams = {"U": U.astype("<f2").tobytes(), "V": V.astype("<f2").tobytes()}

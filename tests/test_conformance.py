@@ -29,3 +29,18 @@ def test_golden_vectors(monkeypatch, rule, group):
     assert Q.digest_q4g(b.shape, qB, sB, group) == base
     q, s = Q.grid_apply(qB, sB, Q.grid_encode(qB, sB, f, group), group)
     assert Q.digest_q4g(b.shape, q, s, group) == applied
+
+
+GOLDEN_Q8 = ("ea8ca780e3429d6f46429e32ff0aabc30e45ec03e6c7e096b75d304332eafb68",   # v1.7: q8g
+             "836a91029c8627c233538d37e3755df54c047e434ea9491723f26e7145ecd4dd")   # grid8
+
+
+def test_golden_vectors_q8():
+    rng = np.random.default_rng(12345)
+    b = rng.standard_normal((16, 128)).astype(np.float32)
+    f = b + 0.01 * rng.standard_normal(b.shape).astype(np.float32)
+    f[3, :64] *= 4  # forces escape groups
+    qB, sB = Q.quantize8(b)
+    assert Q.digest_q8g(b.shape, qB, sB) == GOLDEN_Q8[0]
+    q, s = Q.grid8_apply(qB, sB, Q.grid8_encode(qB, sB, f))
+    assert Q.digest_q8g(b.shape, q, s) == GOLDEN_Q8[1]

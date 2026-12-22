@@ -1,6 +1,6 @@
 # deltapack — Specification v1
 
-Status: draft v1.6 (2026-12-22): scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+Status: draft v1.7 (2026-12-22): 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -73,6 +73,28 @@ SmolLM2-360M from 16.45 to 15.33 and 14.50. G = 32 makes base packs 5–6% large
 Rank-0/1 tensors, non-float tensors and tensors whose view `in` is not divisible
 by `G` (e.g. SD's `conv_in`, `4·3·3 = 36`) are stored `raw` in their original dtype.
 
+### 3.1.1 The output layer (`q8g`, v1.7)
+
+A causal language model's output layer is stored with 8-bit codes: `lm_head.weight`
+(or `embed_out.weight`), or, for a model that has neither (input and output share
+weights), its input embedding (`*embed_tokens.weight`, `*wte.weight`,
+`*word_embeddings.weight`). Only models whose `config.json` names a `…ForCausalLM`
+architecture qualify when the embedding is used. `--output-bits 4` keeps it `q4g`.
+
+```
+G8    = 32 (fixed, whatever the pack's G)
+s     = fp16( amax / 127 ), amax = max |W[group]| in fp32   (s == 0 → s = 1)
+q     = clip( round_half_even( fp32(W) / fp32(s) ), -127, 127 )   int8
+deq   = fp16( fp32(q) * fp32(s) )
+```
+
+Streams: `codes8` (int8, row-major view `[out, in]`), `scales` (fp16 `[out, in/32]`).
+Digest: sha256 over `"q8g\0" ‖ repr((shape, 32)) ‖ codes8 ‖ scales`. A group is
+exactly one GGML `Q8_0` block. On Qwen2.5-0.5B-Instruct (search, G = 32) this takes
+perplexity from 16.29 to 15.76 (llama.cpp, as above) and the pack from 290 to
+358 MB: its 152k-token embedding is 28% of the model. Where the output layer is a
+smaller share (7B: about 7%), the cost is about 6%.
+
 ### 3.2 Shared-grid delta (`grid4`)
 
 Given base codes `qB`, scales `s`, and fine-tune `F`:
@@ -97,6 +119,18 @@ SmolLM2-360M, training step 2.40M → 2.56M (every tensor shrank, median ratio �
 with amax7 / G = 64 packs, this took the update from 106 MB at perplexity 23.6 to
 166 MB at 16.60 (a fresh pack: 196 MB, 16.47). Ordinary fine-tunes are not affected
 (Qwen2.5-0.5B → Instruct: no tensor below 0.95; SD1.5 → DreamShaper: 1%).
+
+### 3.2.1 Deltas on the output layer (`grid8`, v1.7)
+
+`grid4`'s 8-bit twin, used for every changed `q8g` tensor of the same shape:
+`qF_raw = round_half_even(fp32(F) / fp32(s))`; a group escapes when any
+|qF_raw| > 127, or by the shrink rule of §3.2 (with max |qB| over 8-bit codes);
+escape groups get `s', q'` by §3.1.1. Streams (each compressed, §3.3): `diff`
+(int16 `qF − qB` for every element, 0 in escape groups), `esc_idx` (int32 group
+indices), `esc_scale` (fp16), `esc_codes` (int8, 32 per escape group). Apply:
+`q = qB + diff` (must stay in −127..127), then escapes. The result is a `q8g`
+tensor. An output layer whose shape changes (new tokens) is stored as a new `q8g`
+tensor. LoRA layers on a `q8g` tensor are merged into it and coded as `grid8`.
 
 Rounding mode is round-to-nearest in v1. Calibrated rounding (GPTQ-style error
 feedback on the shared grid, §5) is a Phase 2 encoder option; it changes only
@@ -271,6 +305,7 @@ Packs without these keys (v1.4 and earlier) stay valid; they carry weights only.
 
 ### 4.5 GGUF export (informative)
 
+`q8g` maps to `Q8_0` the same way (`d = s`, the int8 codes as they are).
 `q4g` maps to GGML `Q4_0` without requantizing: Q4_0 decodes a block of 32 as
 `d·(nibble − 8)` with an fp16 `d`, so a q4g group of `G` (a multiple of 32) is `G/32`
 blocks with `d = s`, `nibble = q + 8`. Q4_0 packs element `j` and `j + 16` of a block

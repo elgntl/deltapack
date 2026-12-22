@@ -73,6 +73,32 @@ def _q4g_entry(name, shape, q, s, group, entries):
     return {"kind": "q4g", "shape": list(shape), "sha256": Q.digest_q4g(shape, q, s, group)}
 
 
+def _q8g_entry(name, shape, q, s, entries):
+    entries[f"{name}::codes8"] = _u8(np.ascontiguousarray(q, np.int8).tobytes())
+    entries[f"{name}::scales"] = _u8(np.ascontiguousarray(s, "<f2").tobytes())
+    return {"kind": "q8g", "shape": list(shape), "sha256": Q.digest_q8g(shape, q, s)}
+
+
+def output_names(names, files: dict | None = None) -> set:
+    """The output layer (SPEC §3.1): lm_head, or, for a causal LM that has none
+    (tied weights), the input embedding it shares."""
+    heads = {n for n in names if n.endswith(("lm_head.weight", "embed_out.weight"))}
+    if heads:
+        return heads
+    try:
+        cfg = json.loads((files or {}).get("config.json", b"{}"))
+    except ValueError:
+        cfg = {}
+    if not any(str(a).endswith("ForCausalLM") for a in cfg.get("architectures") or []):
+        return set()
+    return {n for n in names if n.endswith(("embed_tokens.weight", "wte.weight",
+                                            "word_embeddings.weight"))}
+
+
+def uses_q8(view) -> bool:
+    return any(e["kind"] == "q8g" for e in view.tensors.values())
+
+
 def _raw_entry(name, dtype, shape, data, entries):
     entries[f"{name}::raw"] = _u8(data)
     return {"kind": "raw", "dtype": dtype, "shape": list(shape),
@@ -171,17 +197,25 @@ def _calib_info(hess, calib_path):
 @_cleanup_on_error
 def pack_base(model_path: str, out_path: str, group: int = 32, source: str = "",
               hess: dict | None = None, calib_path: str | None = None, log=None,
-              progress=None) -> dict:
+              progress=None, output_bits: int = 8) -> dict:
     """hess: name -> XᵀX/N of the layer input; when given, codes are chosen by
     GPTQ on the q4g scale grid (calibrated base, same format).
+    output_bits: 8 stores the output layer as q8g, 4 as q4g like the rest.
     progress(i, n, name) is called before each tensor."""
+    if output_bits not in (4, 8):
+        raise ValueError("output_bits must be 4 or 8")
     model = st.open_model(model_path)
+    files = F.collect(model_path)
+    out8 = output_names(model, files) if output_bits == 8 else set()
     entries, meta_t = st.Writer(out_path), {}
     for i, name in enumerate(sorted(model)):
         if progress:
             progress(i, len(model), name)
         t = model[name].get(name)
-        if Q.eligible(t.shape, t.dtype, group):
+        if name in out8 and Q.eligible(t.shape, t.dtype, Q.Q8_GROUP):
+            meta_t[name] = _q8g_entry(name, t.shape, *Q.quantize8(
+                st.to_f32(t).reshape(Q.mat(t.shape))), entries)
+        elif Q.eligible(t.shape, t.dtype, group):
             w = st.to_f32(t).reshape(Q.mat(t.shape))
             q, s = Q.quantize(w, group)
             if hess is not None and name in hess:
@@ -197,7 +231,7 @@ def pack_base(model_path: str, out_path: str, group: int = 32, source: str = "",
             "tensors": json.dumps(meta_t, sort_keys=True),
             "root_sha256": root_hash({n: m["sha256"] for n, m in meta_t.items()}),
             "weights_name": F.weights_name(model_path), **_model_info(model),
-            **_put_files(F.collect(model_path), entries),
+            **_put_files(files, entries),
             **_calib_info(hess, calib_path)}
     entries.close(meta)
     return meta
@@ -239,6 +273,10 @@ class Pack:
             shape[0], shape[1] // self.group)
         return q, s
 
+    def q8g(self, name):
+        return Q.unpack_q8(self.f.get_bytes(f"{name}::codes8"), self.f.get_bytes(f"{name}::scales"),
+                           Q.mat(self.tensors[name]["shape"]))
+
     def raw(self, name) -> bytes:
         return self.f.get_bytes(f"{name}::raw")
 
@@ -256,6 +294,8 @@ class Pack:
         m = self.tensors[name]
         if m["kind"] == "q4g":
             return Q.dequant(*self.q4g(name), self.group).reshape(m["shape"])
+        if m["kind"] == "q8g":
+            return Q.dequant(*self.q8g(name), Q.Q8_GROUP).reshape(m["shape"])
         if m["kind"].startswith("q4g+"):
             return M.materialize(*self.q4g(name), self.group,
                                  self.delta_f32(name)).reshape(m["shape"])
@@ -270,6 +310,8 @@ class Pack:
         m = self.tensors[name]
         if m["kind"] == "q4g":
             return Q.digest_q4g(m["shape"], *self.q4g(name), self.group)
+        if m["kind"] == "q8g":
+            return Q.digest_q8g(m["shape"], *self.q8g(name))
         if m["kind"].startswith("q4g+"):
             bd = Q.digest_q4g(m["shape"], *self.q4g(name), self.group)
             if bd != m["base_sha256"]:
@@ -334,6 +376,7 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
     bw = st.open_model(base_weights) if base_weights else None
     entries, meta_t, counts = st.Writer(out_path), {}, {}
     names = sorted(set(ft) | set(base.tensors))
+    ft_out8 = output_names(ft, F.collect(finetune_path)) if uses_q8(base) else set()
     for i, name in enumerate(names):
         if progress:
             progress(i, len(names), name)
@@ -347,6 +390,16 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
                 and bw[name].entries[name][0] == t.dtype
                 and bw[name].get_bytes(name) == ft[name].get_bytes(name)):
             meta_t[name] = {"kind": "same", "sha256_out": bm["sha256"]}
+        elif same_shape and bm["kind"] == "q8g" and t.dtype in st.FLOAT_DTYPES:
+            # the 8-bit output layer: coded on the base's q8g grid, whatever the method
+            qB, sB = base.q8g(name)
+            streams = Q.grid8_encode(qB, sB, st.to_f32(t).reshape(Q.mat(t.shape)), codec=opt.codec)
+            q, s = Q.grid8_apply(qB, sB, streams)  # encoder self-check
+            for k, v in streams.items():
+                entries[f"{name}::{k}"] = _u8(v)
+            meta_t[name] = {"kind": "grid8", "shape": list(t.shape),
+                            "payload_sha256": _stream_hash(streams),
+                            "sha256_out": Q.digest_q8g(t.shape, q, s)}
         elif same_shape and bm["kind"].startswith("q4g") and t.dtype in st.FLOAT_DTYPES:
             # parent is q4g, or q4g + unmerged layers (a chain): grid4 re-codes on the
             # parent's base grid (flattening its layers); lowrank/sign1 push a layer
@@ -398,7 +451,11 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
                     and same_shape and base.raw(name) == data:
                 meta_t[name] = {"kind": "same", "sha256_out": bm["sha256"]}
             else:
-                if Q.eligible(t.shape, t.dtype, g):  # new or reshaped 2-D tensor
+                want8 = (bm is not None and bm["kind"] == "q8g") or name in ft_out8
+                if want8 and Q.eligible(t.shape, t.dtype, Q.Q8_GROUP):  # e.g. a grown vocab
+                    e = _q8g_entry(name, t.shape, *Q.quantize8(
+                        st.to_f32(t).reshape(Q.mat(t.shape))), entries)
+                elif Q.eligible(t.shape, t.dtype, g):  # new or reshaped 2-D tensor
                     q, s = Q.quantize(st.to_f32(t).reshape(Q.mat(t.shape)), g)
                     e = _q4g_entry(name, t.shape, q, s, g, entries)
                 else:
@@ -461,6 +518,8 @@ def write_view(v, out_path: str, progress=None) -> dict:
             tm = v.tensors[name]
             if tm["kind"] == "q4g":
                 e = _q4g_entry(name, tm["shape"], *v.q4g(name), g, entries)
+            elif tm["kind"] == "q8g":
+                e = _q8g_entry(name, tm["shape"], *v.q8g(name), entries)
             elif tm["kind"].startswith("q4g+"):
                 e = _unmerged_entry(name, tm["shape"], *v.q4g(name), g, v.layers(name), entries)
             elif tm["kind"] == "raw":
@@ -554,13 +613,15 @@ class Applied:
             return dict(self.parent.tensors[name])
         if kind in ("grid4", "q4g"):
             return {"kind": "q4g", "shape": tm["shape"], "sha256": tm["sha256_out"]}
+        if kind in ("grid8", "q8g"):
+            return {"kind": "q8g", "shape": tm["shape"], "sha256": tm["sha256_out"]}
         if kind == "raw":
             return {"kind": "raw", "dtype": tm["dtype"], "shape": tm["shape"],
                     "sha256": tm["sha256_out"]}
         if kind in M.UNMERGED:
             pe = self.parent.tensors[name]
             if not pe["kind"].startswith("q4g"):
-                raise st.FormatError(f"tensor {name}: unmerged delta on a raw tensor")
+                raise st.FormatError(f"tensor {name}: unmerged delta on a {pe['kind']} tensor")
             below = layers_of(pe)
             if len(below) + 1 > MAX_LAYERS:
                 raise st.FormatError(f"tensor {name}: more than {MAX_LAYERS} unmerged layers")
@@ -584,12 +645,21 @@ class Applied:
         if kind == "same":
             p = self.parent
             res = ("raw", p.raw(name)) if e["kind"] == "raw" else \
+                ("q8g", *p.q8g(name), []) if e["kind"] == "q8g" else \
                 ("q4g", *p.q4g(name), p.layers(name) if e["kind"] != "q4g" else [])
         elif kind == "grid4":
             streams = {k: d.get_bytes(f"{name}::{k}") for k in _GRID4_KEYS}
             if _stream_hash(streams) != tm["payload_sha256"]:
                 raise IntegrityError(f"tensor {name}: payload hash mismatch")
             res = ("q4g", *Q.grid_apply(*self.parent.q4g(name), streams, g), [])
+        elif kind == "grid8":
+            streams = {k: d.get_bytes(f"{name}::{k}") for k in Q.GRID8_KEYS}
+            if _stream_hash(streams) != tm["payload_sha256"]:
+                raise IntegrityError(f"tensor {name}: payload hash mismatch")
+            res = ("q8g", *Q.grid8_apply(*self.parent.q8g(name), streams), [])
+        elif kind == "q8g":
+            res = ("q8g", *Q.unpack_q8(d.get_bytes(f"{name}::codes8"),
+                                       d.get_bytes(f"{name}::scales"), Q.mat(tm["shape"])), [])
         elif kind == "q4g":
             shape = Q.mat(tm["shape"])
             q = Q.unpack_nibbles(d.get_bytes(f"{name}::codes"), shape)
@@ -609,6 +679,8 @@ class Applied:
         # hash check against what the delta promised
         if res[0] == "raw":
             dg = Q.digest_raw(e["dtype"], e["shape"], res[1])
+        elif res[0] == "q8g":
+            dg = Q.digest_q8g(e["shape"], res[1], res[2])
         else:
             dg = Q.digest_q4g(e["shape"], res[1], res[2], g)
             if res[3]:
@@ -622,6 +694,12 @@ class Applied:
         r = self._resolve(name)
         if r[0] != "q4g":
             raise st.FormatError(f"tensor {name}: not q4g")
+        return r[1], r[2]
+
+    def q8g(self, name):
+        r = self._resolve(name)
+        if r[0] != "q8g":
+            raise st.FormatError(f"tensor {name}: not q8g")
         return r[1], r[2]
 
     def raw(self, name) -> bytes:
@@ -642,6 +720,8 @@ class Applied:
         r = self._resolve(name)
         if r[0] == "raw":
             return np.frombuffer(r[1], st._NP[e["dtype"]]).reshape(e["shape"])
+        if r[0] == "q8g":
+            return Q.dequant(r[1], r[2], Q.Q8_GROUP).reshape(e["shape"])
         if r[3]:
             return M.materialize(r[1], r[2], self.group,
                                  _sum_layers(r[3], e["shape"])).reshape(e["shape"])
@@ -675,8 +755,9 @@ def verify_delta(path: str) -> dict:
         raise st.FormatError(f"{path}: not an {MDP} pack")
     tmeta = json.loads(m["tensors"])
     for name, tm in tmeta.items():
-        if tm["kind"] in ("grid4", *M.UNMERGED):
-            keys = tm.get("streams") or ["mask", "vals", "esc_idx", "esc_scale", "esc_codes"]
+        if tm["kind"] in ("grid4", "grid8", *M.UNMERGED):
+            keys = tm.get("streams") or (list(Q.GRID8_KEYS) if tm["kind"] == "grid8" else
+                                         ["mask", "vals", "esc_idx", "esc_scale", "esc_codes"])
             pre = f"{name}::d::" if tm["kind"] in M.UNMERGED else f"{name}::"
             if _stream_hash({k: d.get_bytes(pre + k) for k in keys}) != tm["payload_sha256"]:
                 raise IntegrityError(f"tensor {name}: payload hash mismatch")

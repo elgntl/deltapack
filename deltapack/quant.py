@@ -255,3 +255,93 @@ def grid_apply(qB: np.ndarray, sB: np.ndarray, streams: dict, group: int):
         q.reshape(-1, group)[esc_idx] = eq
         s.reshape(-1)[esc_idx] = es
     return q.reshape(out, inn), s
+
+
+# ---------- q8g: 8-bit tensors (the output layer, v1.7) -----------------------
+# int8 codes in -127..127 and one fp16 scale per group of Q8_GROUP along the input
+# dim: s = amax/127, q = rint(w / s). Decode fp16(fp32(q)·fp32(s)), as q4g. A group
+# of 32 with this rule is exactly GGML's Q8_0 block.
+
+Q8_GROUP = 32
+Q8MAX = 127
+
+
+def quantize8(w32: np.ndarray):
+    g = _groups(np.asarray(w32, np.float32), Q8_GROUP)
+    s = (np.abs(g).max(axis=2) / np.float32(Q8MAX)).astype(np.float16)
+    s[s == 0] = np.float16(1)
+    q = np.clip(np.rint(g / s.astype(np.float32)[..., None]), -Q8MAX, Q8MAX).astype(np.int8)
+    return q.reshape(w32.shape), s
+
+
+def digest_q8g(shape, q: np.ndarray, s: np.ndarray) -> str:
+    h = hashlib.sha256(b"q8g\0")
+    h.update(repr((tuple(shape), Q8_GROUP)).encode())
+    h.update(np.ascontiguousarray(q, np.int8).tobytes())
+    h.update(np.ascontiguousarray(s, dtype="<f2").tobytes())
+    return h.hexdigest()
+
+
+def unpack_q8(codes: bytes, scales: bytes, shape):
+    m, k = shape
+    q = np.frombuffer(codes, np.int8)
+    s = np.frombuffer(scales, "<f2")
+    if q.size != m * k or s.size != m * (k // Q8_GROUP) or k % Q8_GROUP:
+        raise ValueError("q8g stream size mismatch")
+    if q.size and q.min() < -Q8MAX:
+        raise ValueError("q8g code out of range")
+    return q.reshape(m, k), s.reshape(m, k // Q8_GROUP)
+
+
+def grid8_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, codec: str = "lzma") -> dict:
+    """grid4's 8-bit twin: the fine-tune coded on the base's q8g scales, stored as
+    code differences (int16, compressed). A group escapes, with its own scale and
+    codes, when a code would land beyond ±127, or when it shrank below RESCALE × the
+    base group's range in a tensor that shrank as a whole (as grid4)."""
+    G = Q8_GROUP
+    raw = codes_raw(f32, sB, G)
+    esc = (np.abs(raw) > Q8MAX).any(axis=2)
+    own = np.abs(_groups(f32, G)).max(axis=2)
+    base = np.abs(_groups(qB, G)).max(axis=2).astype(np.float32) * np.abs(sB.astype(np.float32))
+    ratio = np.divide(own, base, out=np.ones_like(own), where=base > 0)
+    if np.median(ratio) < SHRUNK:
+        esc |= ratio < np.float32(RESCALE)
+    q = np.clip(raw, -Q8MAX, Q8MAX).astype(np.int16)
+    dq = q - _groups(qB, G).astype(np.int16)
+    dq[esc] = 0
+    esc_idx = np.flatnonzero(esc.reshape(-1)).astype("<i4")
+    if esc_idx.size:
+        eq, es = quantize8(_groups(f32, G).reshape(-1, G)[esc_idx])
+        es = es.reshape(-1).astype("<f2")
+    else:
+        eq, es = np.zeros((0, G), np.int8), np.zeros(0, "<f2")
+    c = lambda b: z(b, codec)
+    return {"diff": c(dq.astype("<i2").tobytes()), "esc_idx": c(esc_idx.tobytes()),
+            "esc_scale": c(es.tobytes()), "esc_codes": c(eq.tobytes())}
+
+
+GRID8_KEYS = ("diff", "esc_idx", "esc_scale", "esc_codes")
+
+
+def grid8_apply(qB: np.ndarray, sB: np.ndarray, streams: dict):
+    G = Q8_GROUP
+    n, ng = qB.size, sB.size
+    dq = np.frombuffer(unz(streams["diff"], 2 * n), "<i2")
+    if dq.size != n:
+        raise ValueError("diff stream size mismatch")
+    q = qB.reshape(-1).astype(np.int16) + dq
+    if q.min() < -Q8MAX or q.max() > Q8MAX:
+        raise ValueError("applied code out of range")
+    q = q.astype(np.int8).reshape(-1, G)
+    s = sB.copy()
+    esc_idx = np.frombuffer(unz(streams["esc_idx"], 4 * ng), "<i4")
+    if esc_idx.size:
+        if esc_idx.min() < 0 or esc_idx.max() >= ng:
+            raise ValueError("escape index out of range")
+        es = np.frombuffer(unz(streams["esc_scale"], 2 * ng), "<f2")
+        eq = np.frombuffer(unz(streams["esc_codes"], esc_idx.size * G), np.int8)
+        if es.size != esc_idx.size or eq.size != esc_idx.size * G or eq.min() < -Q8MAX:
+            raise ValueError("escape stream size mismatch")
+        q[esc_idx] = eq.reshape(-1, G)
+        s.reshape(-1)[esc_idx] = es
+    return q.reshape(qB.shape), s

@@ -76,6 +76,8 @@ def _simple_commands(sub):
                                    "tokenizer and chat template.")
     b.add_argument("model", help="model folder or Hugging Face name")
     b.add_argument("-o", "--out", help="output file (default: <model name>.mbp)")
+    b.add_argument("--output-bits", type=int, choices=(4, 8), default=8,
+                   help="bits for the output layer (default 8: more accurate, a little bigger)")
     b.add_argument("-q", "--quiet", action="store_true")
 
     m = sub.add_parser("make", help="make a delta pack (.mdp) for a fine-tune",
@@ -166,7 +168,8 @@ def _print_info(r):
         files = ", ".join(r["files"]) or "none (made before 0.2: weights only)"
         print(f"  files:   {files}")
         rule = {"search": ", scale search", "amax7": ", scale from the largest weight"}
-        print(f"  4-bit:   groups of {r['group']}{rule.get(r.get('scale_rule'), '')}")
+        print(f"  4-bit:   groups of {r['group']}{rule.get(r.get('scale_rule'), '')}"
+              + (", output layer 8-bit" if r["kinds"].get("q8g") else ""))
     else:
         print(f"  model:   {r['model'] or '(not recorded)'}")
         print(f"  goes on: {r['goes_on'] or '(not recorded)'}  (base root {r['needs_root'][:12]}…)")
@@ -211,6 +214,7 @@ def main(argv=None):
     b = sub.add_parser("pack-base", help="model -> base.mbp (q4g)")
     b.add_argument("model"); b.add_argument("out")
     b.add_argument("--group", type=int, default=32)
+    b.add_argument("--output-bits", type=int, choices=(4, 8), default=8)
     b.add_argument("--source", default="")
     b.add_argument("--calib", help="statistics of the BASE model (deltapack calibrate) -> GPTQ codes")
 
@@ -294,7 +298,7 @@ def _q(s: str) -> str:
 def _run(args):
     from . import api
     if args.cmd == "base":
-        api.base(args.model, args.out, quiet=args.quiet)
+        api.base(args.model, args.out, output_bits=args.output_bits, quiet=args.quiet)
     elif args.cmd == "make":
         api.make(args.base, args.finetune, args.out, on=tuple(args.on), method=args.method,
                  base_weights=args.base_weights, opt=_opt(args), quiet=args.quiet)
@@ -351,7 +355,8 @@ def _run(args):
         print(f"wrote {args.out}: {len(hs)} layers, {toks.numel()} tokens")
     elif args.cmd == "pack-base":
         meta = P.pack_base(args.model, args.out, args.group, args.source,
-                           hess=_hess(args.calib), calib_path=args.calib)
+                           hess=_hess(args.calib), calib_path=args.calib,
+                           output_bits=args.output_bits)
         print(f"wrote {args.out} ({_size(args.out):,} B) root={meta['root_sha256'][:16]}")
     elif args.cmd == "pack":
         parent = P.open_chain(args.base_pack, *args.on) if args.on else args.base_pack
@@ -411,7 +416,7 @@ def _run(args):
         p = P.Pack(args.pack)
         out = {}
         for n, tm in p.tensors.items():
-            out[n] = (p.tensor_f16(n) if tm["kind"].startswith("q4g")
+            out[n] = (p.tensor_f16(n) if tm["kind"].startswith("q4g") or tm["kind"] == "q8g"
                       else (tm["dtype"], tuple(tm["shape"]), p.raw(n)))
         st.write(args.out, out)
         print(f"wrote {args.out}")

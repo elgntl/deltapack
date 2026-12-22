@@ -113,14 +113,22 @@ These were measured with deltapack 0.2. Since 0.3, base packs are more accurate:
 A base pack is a 4-bit copy of the model: each group of 32 weights shares one scale.
 Since 0.3, `base` tries several scales for each group and keeps the one with the least
 error. Before that, groups were 64 weights and the scale came from the largest weight
-alone. Perplexity in llama.cpp (WikiText-2, 30 × 512 tokens; lower is better):
+alone. Since 0.4, the output layer (the one that picks the next word) is kept at
+8 bits, as llama.cpp does; `--output-bits 4` keeps it 4-bit for the smallest pack.
+Perplexity in llama.cpp (WikiText-2, 30 × 512 tokens; lower is better):
 
 | Qwen2.5-0.5B-Instruct | Perplexity | Size |
 |---|---|---|
 | original, 16-bit | 13.85 | 988 MB |
 | deltapack 0.2 base pack (group 64) | 18.80 | 274 MB |
-| **deltapack 0.3 base pack** (group 32, scale search) | **16.29** | 290 MB |
-| llama.cpp `Q4_0`, 4-bit everywhere (`--pure`) | 16.52 | same format as ours |
+| deltapack 0.3 base pack (group 32, scale search) | 16.29 | 290 MB |
+| **deltapack 0.4 base pack** (+ 8-bit output layer) | **15.76** | 358 MB |
+| llama.cpp `Q4_0`, 4-bit everywhere (`--pure`) | 16.52 | 284 MB |
+| llama.cpp `Q4_0` default (8-bit output layer) | 15.83 | 352 MB |
+
+This small model's output layer is large (a 152k-word vocabulary), so 8 bits cost
+68 MB here; on a 7B model they cost about 6%. Exported with `deltapack gguf`, the 0.4
+base pack is the same size as llama.cpp's default file and more accurate.
 
 On SmolLM2-360M it goes from 16.45 to 14.50. Base packs made with 0.2 still work,
 and so do deltas made for them. A delta has to be remade only if you move it to a new
