@@ -110,7 +110,24 @@ def _simple_commands(sub):
     g.add_argument("--dtype", choices=("auto", "fp16", "bf16", "fp32"), default="auto",
                    help="weights dtype in the folder (auto: fp16 for 4-bit-coded weights, "
                         "others as stored)")
+    g.add_argument("--strength", type=float, metavar="X",
+                   help="apply the last delta at strength X (1 = as made, 0.5 = halfway, "
+                        "0 = off, above 1 = stronger)")
     g.add_argument("-q", "--quiet", action="store_true")
+
+    mg = sub.add_parser("merge", help="merge deltas into one delta",
+                        description="Merge deltas made for the same base (and --on chain) into "
+                                    "one delta. Each delta is at strength 1 (their changes add "
+                                    "up) unless --strength gives one number per delta. With one "
+                                    "delta and --strength, writes that delta at that strength.")
+    mg.add_argument("base", help="base pack (.mbp)")
+    mg.add_argument("deltas", nargs="+", metavar="DELTA", help="deltas to merge")
+    mg.add_argument("-o", "--out", required=True, help="output delta (.mdp)")
+    mg.add_argument("--on", action="append", default=[], metavar="DELTA",
+                    help="the deltas were made on base + these (in order)")
+    mg.add_argument("--strength", metavar="A,B,...",
+                    help="optional: one strength per delta, e.g. 1,0.5 (default: all 1)")
+    mg.add_argument("-q", "--quiet", action="store_true")
 
     gg = sub.add_parser("gguf", help="export to GGUF for llama.cpp and Ollama (no requantizing)",
                         description="Write base + deltas as one GGUF file (Q4_0) and an Ollama "
@@ -125,10 +142,33 @@ def _simple_commands(sub):
                     help="keep low-rank layers exact in OUT.lora.gguf, for llama.cpp's --lora")
     gg.add_argument("--adapter-only", action="store_true",
                     help="write only that adapter (for a delta made only of low-rank layers)")
+    gg.add_argument("--strength", type=float, metavar="X",
+                    help="apply the last delta at strength X (1 = as made, 0.5 = halfway, "
+                         "0 = off, above 1 = stronger)")
+    gg.add_argument("--merge-type", choices=("q8_0", "q6_k"), default="q8_0",
+                    help="how tensors the deltas change are stored: q8_0 (default) or q6_k "
+                         "(smaller; Q8_0 where rows aren't a multiple of 256)")
     gg.add_argument("--llama-cpp", metavar="DIR",
                     help="a llama.cpp checkout to take the converter from (default: a "
                          "pinned copy, downloaded once)")
     gg.add_argument("-q", "--quiet", action="store_true")
+
+    sv = sub.add_parser("serve", help="OpenAI-compatible server: one base, deltas as models",
+                        description="Serve a base pack and its deltas over an OpenAI-compatible "
+                                    "API (/v1/chat/completions, /v1/completions, /v1/models, with "
+                                    "streaming). The model stays in memory once; each delta is a "
+                                    "model name, and a request for it swaps in only the tensors "
+                                    "it changes. Needs torch + transformers.")
+    sv.add_argument("base", help="base pack (.mbp)")
+    sv.add_argument("models", nargs="*", metavar="[NAME=]DELTA[,DELTA]",
+                    help="a delta to serve (a chain: comma-separated, bottom first); the name "
+                         "defaults to the file name")
+    sv.add_argument("--host", default="127.0.0.1", help="default 127.0.0.1 (this computer only)")
+    sv.add_argument("--port", type=int, default=8000)
+    sv.add_argument("--device", help="cpu, cuda, mps (default: cuda if available)")
+    sv.add_argument("--api-key", default=os.environ.get("DELTAPACK_API_KEY"),
+                    help="require this bearer key (default: $DELTAPACK_API_KEY, or none)")
+    sv.add_argument("-q", "--quiet", action="store_true")
 
     pu = sub.add_parser("push", help="upload a pack to Hugging Face",
                         description="Upload a pack to a Hugging Face model repo (made if "
@@ -138,6 +178,16 @@ def _simple_commands(sub):
     pu.add_argument("repo", help="Hugging Face repo, e.g. you/my-deltas")
     pu.add_argument("--private", action="store_true", help="make the repo private if new")
     pu.add_argument("-q", "--quiet", action="store_true")
+    se = sub.add_parser("search", help="find deltas on Hugging Face for a base pack",
+                        description="List the deltas on Hugging Face that go on a pack (and "
+                                    "the deltas that go on those), found by fingerprint. With "
+                                    "no pack, list all deltapack repos' packs. Finds packs "
+                                    "uploaded with `deltapack push` from version 0.4 on.")
+    se.add_argument("pack", nargs="?", help="a .mbp/.mdp file, org/repo/file on Hugging Face, "
+                                            "or a root hash")
+    se.add_argument("--limit", type=int, default=50, help="most repos to look at (default 50)")
+    se.add_argument("--json", action="store_true", help="print JSON")
+
     pl = sub.add_parser("pull", help="download a delta and the base it goes on",
                         description="Download a pack from Hugging Face together with the "
                                     "base (and any deltas) it goes on, found by fingerprint.")
@@ -156,6 +206,9 @@ def _simple_commands(sub):
     c.add_argument("--max-new-tokens", type=int, default=256)
     c.add_argument("--temperature", type=float, default=0.7, help="0 = greedy")
     c.add_argument("--device", help="cpu, cuda, mps (default: cuda if available)")
+    c.add_argument("--strength", type=float, metavar="X",
+                   help="apply the last delta at strength X (1 = as made, 0.5 = halfway, "
+                        "0 = off, above 1 = stronger)")
 
 
 def _print_info(r):
@@ -303,11 +356,44 @@ def _run(args):
         api.make(args.base, args.finetune, args.out, on=tuple(args.on), method=args.method,
                  base_weights=args.base_weights, opt=_opt(args), quiet=args.quiet)
     elif args.cmd == "get":
-        api.get(args.base, *args.deltas, out=args.out, dtype=args.dtype, quiet=args.quiet)
+        api.get(args.base, *args.deltas, out=args.out, dtype=args.dtype, quiet=args.quiet,
+                strength=args.strength)
+    elif args.cmd == "merge":
+        try:
+            strength = ([float(x) for x in args.strength.split(",")] if args.strength
+                        else None)
+        except ValueError:
+            raise ValueError("--strength takes numbers separated by commas, e.g. 1,0.5") from None
+        api.merge(args.base, *args.deltas, out=args.out, on=tuple(args.on), strength=strength,
+                  quiet=args.quiet)
     elif args.cmd == "gguf":
         api.gguf(args.base, *args.deltas, out=args.out, lora=args.lora,
                  adapter_only=args.adapter_only,
-                 llama_cpp=args.llama_cpp, quiet=args.quiet)
+                 llama_cpp=args.llama_cpp, quiet=args.quiet, strength=args.strength,
+                 merge_type=args.merge_type)
+    elif args.cmd == "serve":
+        from .serve import run as serve
+        serve(args.base, args.models, host=args.host, port=args.port, device=args.device,
+              api_key=args.api_key, quiet=args.quiet)
+    elif args.cmd == "search":
+        found = api.search(args.pack, limit=args.limit)
+        if args.json:
+            print(json.dumps(found, indent=1))
+        elif not found:
+            print("nothing found" + (" that goes on this pack" if args.pack else ""))
+        else:
+            if args.pack:
+                print(f"deltas that go on {args.pack}:")
+            for p in found:
+                pad = "  " * (p["level"] + 1)
+                what = (f"base pack of {p.get('model') or '?'}" if p.get("kind") == "base pack"
+                        else f"-> {p.get('model') or '?'}")
+                size = ui.size(p["bytes"]) if p.get("bytes") else "?"
+                print(f"{pad}{p['ref']}  {what}  ({size}"
+                      + (f", {p['method']})" if p.get("method") else ")"))
+            first = next((p["ref"] for p in found if p.get("kind") != "base pack"), None)
+            if first:
+                print(f"\nget one:  deltapack pull {first}")
     elif args.cmd == "push":
         api.push(args.pack, args.repo, private=args.private, quiet=args.quiet)
     elif args.cmd == "pull":
@@ -322,7 +408,7 @@ def _run(args):
     elif args.cmd == "chat":
         from .chat import run
         run(args.base, args.deltas, args.prompt, args.system, args.max_new_tokens,
-            args.temperature, args.device)
+            args.temperature, args.device, args.strength)
     elif args.cmd == "measure":
         meths = tuple(x for x in args.methods.split(",") if x)
         bad = set(meths) - set(M.METHODS)

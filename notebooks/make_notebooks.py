@@ -26,7 +26,7 @@ def pip(*args):
 
 if not os.environ.get("DELTAPACK_SKIP_INSTALL"):
     # from PyPI, or straight from GitHub if this version isn't on PyPI yet
-    if not pip("deltapack[{extras}]>=0.3.0"{pkgs}):
+    if not pip("deltapack[{extras}]>=0.4.0"{pkgs}):
         pip("deltapack[{extras}] @ git+https://github.com/{REPO}"{pkgs})
 
 import deltapack as dp
@@ -148,6 +148,13 @@ side_by_side("base pack", before, "base pack + delta", after)'''),
 
 Each cell below runs only when you run it (or **Run all**).
 """),
+    code('''# @title Turn the delta up or down { display-mode: "form" }
+strength = 0.5  # @param {type:"slider", min:0, max:1.5, step:0.25}
+# @markdown 1 = the delta as made, 0 = the base, 0.5 = halfway, above 1 = stronger.
+model, tok = dp.load(base, delta, device=device, strength=strength)
+scaled = answer(model, tok, prompt, max_new_tokens)
+del model; free()
+side_by_side("base pack + delta", after, f"strength {strength:g}", scaled)'''),
     code('''# @title Web chat with the result { display-mode: "form" }
 # @markdown Opens a chat window (in Colab also a public link, valid for 72 hours).
 use_delta = True  # @param {type:"boolean"}

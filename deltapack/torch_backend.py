@@ -65,7 +65,8 @@ def tensor(view, name, device="cpu", dtype=None):
     else:
         q, s = view.q4g(name)
         g = view.group
-    qt = torch.from_numpy(np.ascontiguousarray(q.reshape(m, k // g, g))).to(device)
+    q = np.ascontiguousarray(q.reshape(m, k // g, g))
+    qt = torch.from_numpy(q if q.flags.writeable else q.copy()).to(device)
     stt = torch.from_numpy(np.array(s, "<f2").reshape(m, k // g)).to(device)
     w = (qt.float() * stt.float()[..., None]).reshape(m, k).half()
     if e["kind"].startswith("q4g+"):

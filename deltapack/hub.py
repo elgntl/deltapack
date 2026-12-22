@@ -81,6 +81,11 @@ def root_tag(root: str) -> str:
     return f"deltapack-root-{root[:TAG_LEN]}"
 
 
+def on_tag(root: str) -> str:
+    """Tag of repos holding a delta that goes on the model with this root."""
+    return f"deltapack-on-{root[:TAG_LEN]}"
+
+
 def _api():
     return _hub().HfApi()
 
@@ -118,6 +123,8 @@ def _card(repo: str, packs: dict, old: str | None) -> str:
     base_models = set()
     for p in packs.values():
         tags.add(root_tag(p["root"]))
+        if p.get("needs_root"):
+            tags.add(on_tag(p["needs_root"]))
         if p.get("goes_on") and REPO.match(p["goes_on"]):
             base_models.add(p["goes_on"])
         elif p.get("model") and p["kind"] == "base pack" and REPO.match(p["model"]):
@@ -228,6 +235,56 @@ def _find_root(root: str, near: str | None, log=None) -> str:
     raise ValueError(f"no pack on Hugging Face makes root {root[:16]}… (looked in "
                      f"{', '.join(repos) or 'repos tagged ' + root_tag(root)}); "
                      "download the base yourself and give it first")
+
+
+def _list(filter: str, limit: int, sort: str | None = None) -> list[str]:
+    kw = {"sort": sort} if sort else {}
+    try:
+        return [m.id for m in _api().list_models(filter=filter, limit=limit, **kw)]
+    except TypeError:                      # an API without sort
+        return [m.id for m in _api().list_models(filter=filter, limit=limit)]
+
+
+def root_of(ref: str) -> str:
+    """The root a pack makes: a 64-hex root as is; a Hub pack from its repo's card
+    (nothing big is downloaded); a local pack from its header."""
+    if re.fullmatch(r"[0-9a-f]{64}", ref):
+        return ref
+    m = HUB_FILE.match(ref)
+    if m and not os.path.exists(ref):
+        repo = ref[: -len(m.group(1)) - 1]
+        p = _card_packs(_read_card(repo) or "").get(m.group(1))
+        if p and p.get("root"):
+            return p["root"]
+        ref = pack(ref)
+    from . import api as A
+    return A.info(ref)["root"]
+
+
+def search(ref: str | None = None, limit: int = 50, depth: int = 3) -> list[dict]:
+    """Packs on Hugging Face. With `ref` (a pack, Hub pack or root): the deltas that
+    go on it, and (up to `depth` levels) the deltas that go on those, each with a
+    `level`. Without: every repo's packs, most recently changed repos first."""
+    out = []
+    if ref is None:
+        for repo in _list(TAG, limit, "last_modified"):
+            for name, p in sorted(_card_packs(_read_card(repo) or "").items()):
+                out.append(dict(p, ref=f"{repo}/{name}", level=0))
+        return out
+    seen = set()
+
+    def walk(root, level):
+        if level >= depth or root in seen:
+            return
+        seen.add(root)
+        for repo in _list(on_tag(root), limit):
+            for name, p in sorted(_card_packs(_read_card(repo) or "").items()):
+                if p.get("needs_root") == root:          # the tag is a prefix: check it all
+                    out.append(dict(p, ref=f"{repo}/{name}", level=level))
+                    if p.get("root"):
+                        walk(p["root"], level + 1)
+    walk(root_of(ref), 0)
+    return out
 
 
 def pull(ref: str, log=None) -> list[str]:

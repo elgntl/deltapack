@@ -422,11 +422,15 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
                 else:
                     streams = Q.grid_encode(qB, sB, f32, g, codec=opt.codec)
                 q, s = Q.grid_apply(qB, sB, streams, g)  # encoder self-check
+                out = Q.digest_q4g(t.shape, q, s, g)
+                if out == bm["sha256"]:                  # codes and scales unchanged
+                    meta_t[name] = {"kind": "same", "sha256_out": out}
+                    continue
                 for k, v in streams.items():
                     entries[f"{name}::{k}"] = _u8(v)
                 meta_t[name] = {"kind": "grid4", "shape": list(t.shape),
                                 "payload_sha256": _stream_hash(streams),
-                                "sha256_out": Q.digest_q4g(t.shape, q, s, g)}
+                                "sha256_out": out}
             else:
                 if d is None:
                     if name not in bw or tuple(bw[name].get(name).shape) != t.shape:

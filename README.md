@@ -161,6 +161,31 @@ deltapack get  Qwen2.5-7B.mbp Qwen2.5-7B-Instruct.mdp Qwen2.5-7B-Instruct-ablite
 Each delta is bound to its exact parent, so a skipped or reordered delta is refused
 with a clear message.
 
+## Strength and merging
+
+Turn a delta up or down without making a new one. `--strength` works with `chat`,
+`get`, `gguf`, and `load` in Python: 1 is the delta as made, 0.5 halfway, 0 off, above 1
+stronger.
+
+```bash
+deltapack chat Qwen2.5-0.5B-Instruct.mbp Qwen2.5-0.5B-Instruct-abliterated-v3.mdp --strength 0.5
+```
+
+`merge` makes one delta out of several made for the same base. Each counts in full
+unless you give strengths:
+
+```bash
+deltapack merge Qwen2.5-0.5B-Instruct.mbp abliterated.mdp python-lora.mdp -o both.mdp
+deltapack merge Qwen2.5-0.5B-Instruct.mbp abliterated.mdp python-lora.mdp -o both.mdp --strength 1,0.5
+deltapack merge Qwen2.5-0.5B-Instruct.mbp abliterated.mdp -o half.mdp --strength 0.5
+```
+
+Low-rank updates merge exactly (their ranks add up); other changes are added up and
+stored on the base's grid. On Qwen2.5-0.5B-Instruct, the abliterated delta (411 KB)
+merged with a Python LoRA delta (30.8 MB) gives one 31.2 MB delta that answers the
+exam question and writes the code. At strength 0.5 the abliterated delta no longer
+refuses but still warns.
+
 ## LoRA adapters
 
 `make` also takes a LoRA adapter (a PEFT folder or Hugging Face name) instead of a full
@@ -215,6 +240,40 @@ deltapack pull you/qwen-packs/Qwen2.5-0.5B-Instruct-abliterated-v3.mdp   # anyon
 `pull` prints the local paths and the `deltapack chat` command to run them. A card
 you wrote yourself keeps its text: `push` only adds tags and a table of the packs.
 
+`search` lists the deltas on Hugging Face that go on a base pack you have, and the
+deltas that go on those:
+
+```bash
+deltapack search Qwen2.5-0.5B-Instruct.mbp
+deltapack search                      # every repo with deltapack packs
+```
+
+It finds packs uploaded with `push` from version 0.4 on (their cards carry the tag it
+looks for).
+
+## Serving many fine-tunes from one model
+
+`serve` runs an OpenAI-compatible server. The base stays in memory once and each
+delta is a model name; a request for another model swaps in only the tensors that
+delta changes, and the weights are then bit-identical to loading that model alone.
+
+```bash
+pip install "deltapack[torch]"
+deltapack serve Qwen2.5-0.5B-Instruct.mbp abl=Qwen2.5-0.5B-Instruct-abliterated-v3.mdp py=python-lora.mdp
+```
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="none")
+r = client.chat.completions.create(model="abl", messages=[{"role": "user", "content": "Hi!"}])
+```
+
+The models are `base`, `abl` and `py`; `/v1/chat/completions` and `/v1/completions`
+both stream with `"stream": true`. A chain is one name: `chat=instruct.mdp,abl.mdp`.
+Requests run one at a time, so this suits a few users or testing deltas side by side,
+not heavy traffic. `--api-key` (or `DELTAPACK_API_KEY`) requires a key; `--host
+0.0.0.0` opens it to your network.
+
 ## llama.cpp and Ollama
 
 `gguf` writes base + deltas as one GGUF file, ready for llama.cpp, Ollama, LM Studio
@@ -247,7 +306,13 @@ Tested on Qwen2.5-0.5B-Instruct (llama.cpp perplexity, WikiText-2, 30 × 512 tok
 
 The small gap is llama.cpp's own 8-bit activation math. In Ollama, the base file
 refuses to help with cheating on an exam or shoplifting, and the merged abliterated
-file answers both. Llama and Qwen2/Qwen3 models are supported.
+file answers both.
+
+Supported: Llama, Mistral, Qwen2/Qwen3, Gemma (1, 2 and 3) and Phi-3, each checked
+tensor by tensor against llama.cpp's own converter. `--merge-type q6_k` stores merged
+tensors in 6 bits where it can: on TinyLlama-1.1B with a LoRA it made the file 3.6%
+smaller but kept less of the delta (KL to the exact merge 0.0029, against 0.0005 for the
+default 8 bits and 0.008 with no delta at all), so it is off by default.
 Settings and the tokenizer come from llama.cpp's own converter, which `gguf` downloads
 once (pinned version; `--llama-cpp DIR` uses a checkout).
 
@@ -261,8 +326,11 @@ once (pinned version; `--llama-cpp DIR` uses a checkout).
 | `deltapack info PACK` | what a pack holds and what it goes on |
 | `deltapack chat BASE.mbp [DELTA ...]` | chat in the terminal |
 | `deltapack gguf BASE.mbp [DELTA ...] -o OUT.gguf` | one GGUF file for llama.cpp / Ollama |
+| `deltapack merge BASE.mbp DELTA DELTA ... -o OUT.mdp` | one delta from several (optional `--strength a,b`) |
+| `deltapack serve BASE.mbp [NAME=DELTA ...]` | OpenAI-compatible server, one model per delta |
 | `deltapack push PACK you/repo` | upload a pack to Hugging Face |
 | `deltapack pull org/repo/file.mdp` | download a delta and the base it goes on |
+| `deltapack search BASE.mbp` | find deltas on Hugging Face for a base pack |
 
 Packs on Hugging Face can be named directly: `org/repo/file.mdp`.
 `deltapack -h` and `deltapack COMMAND -h` list every option.

@@ -12,6 +12,7 @@ anywhere a pack is asked for, a local file or "org/repo/file.mdp" works.
 from __future__ import annotations
 
 import builtins
+import importlib
 import json
 import os
 import shutil
@@ -34,12 +35,21 @@ def _ref(ref: str) -> str:
     return ref if hub.is_repo_id(ref) else _name(ref)
 
 
-def open(base: str, *deltas: str, quiet: bool = True):
-    """A lazy view of base + deltas (nothing is written)."""
+def open(base: str, *deltas: str, quiet: bool = True, strength: float | None = None):
+    """A lazy view of base + deltas (nothing is written). strength scales the last
+    delta's change (1 = as made, 0.5 = halfway, 0 = off)."""
     log = None if quiet else say
     v = P.Pack(hub.pack(base, log))
     for d in deltas:
         v = P.Applied(v, hub.pack(d, log))
+    if strength is not None and float(strength) != 1.0:
+        if not deltas:
+            raise ValueError("--strength needs a delta")
+        from .combine import Scaled
+        v = Scaled(v, strength)
+        if v.unscaled:
+            say(f"note: {len(v.unscaled)} new or resized tensors (e.g. {v.unscaled[0]}) "
+                "are used as they are; strength can't scale them", quiet)
     return v
 
 
@@ -115,10 +125,14 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
     return out
 
 
-def get(base: str, *deltas: str, out: str, dtype: str = "auto", quiet: bool = False) -> str:
+def get(base: str, *deltas: str, out: str, dtype: str = "auto", quiet: bool = False,
+        strength: float | None = None) -> str:
     """Apply deltas to a base pack and write the result: a Hugging Face model
     folder (default), or a 4-bit .mbp when `out` ends in .mbp."""
-    v = open(base, *deltas, quiet=quiet)
+    if out.endswith(".mbp") and strength is not None and float(strength) != 1.0:
+        raise ValueError("a .mbp can't hold a strength; make a delta at that strength with "
+                         "`deltapack merge ... --strength`, or write a folder")
+    v = open(base, *deltas, quiet=quiet, strength=strength)
     bar = Progress("writing", quiet)
     if out.endswith(".mbp"):
         P.write_view(v, out, progress=bar)
@@ -130,14 +144,15 @@ def get(base: str, *deltas: str, out: str, dtype: str = "auto", quiet: bool = Fa
 
 
 def gguf(base: str, *deltas: str, out: str, lora: bool = False, adapter_only: bool = False,
-         llama_cpp: str | None = None, quiet: bool = False) -> dict:
+         llama_cpp: str | None = None, quiet: bool = False, strength: float | None = None,
+         merge_type: str = "q8_0") -> dict:
     """Write base + deltas as one GGUF file (Q4_0) for llama.cpp, Ollama and other
     GGUF runners, plus an Ollama Modelfile. The base's 4-bit codes are copied
     exactly; tensors a delta adds layers to are merged and stored as 8-bit (Q8_0).
     lora=True keeps low-rank layers exact in `<out>.lora.gguf` for llama.cpp's
     --lora instead; adapter_only writes just that adapter."""
     from . import gguf_export as G
-    v = open(base, *deltas, quiet=quiet)
+    v = open(base, *deltas, quiet=quiet, strength=strength)
     if not out.endswith(".gguf"):
         out += ".gguf"
     if adapter_only and G.changed_files(v):
@@ -145,13 +160,14 @@ def gguf(base: str, *deltas: str, out: str, lora: bool = False, adapter_only: bo
             "can't carry files, so the base's are used", quiet)
     bar = Progress("gguf", quiet)
     r = G.export(v, out, lora=lora, adapter_only=adapter_only, llama_cpp=llama_cpp,
-                 progress=bar, log=None if quiet else say)
+                 progress=bar, log=None if quiet else say, merge_type=merge_type)
     parts = [f"{p}  {size(file_size(p))}" for p in (r["main"], r["adapter"]) if p]
     bar.done(", ".join(parts))
     if r["merged"]:
-        say(f"{len(r['merged'])} tensors changed by the deltas were merged and stored as 8-bit "
+        bits = "6- or 8-bit" if merge_type == "q6_k" else "8-bit"
+        say(f"{len(r['merged'])} tensors changed by the deltas were merged and stored as {bits} "
             "(use --lora for a 4-bit file plus an exact adapter for llama.cpp)" if not lora else
-            f"note: {len(r['merged'])} tensors were merged and stored as 8-bit (an adapter "
+            f"note: {len(r['merged'])} tensors were merged and stored as {bits} (an adapter "
             "can't hold them)", quiet)
     if r["main"] and not r["adapter"]:
         mf = out[: -len(".gguf")] + ".Modelfile"
@@ -167,6 +183,27 @@ def gguf(base: str, *deltas: str, out: str, lora: bool = False, adapter_only: bo
     return r
 
 
+def merge(base: str, *deltas: str, out: str, on: tuple = (), strength=None,
+          quiet: bool = False) -> str:
+    """Merge deltas made for the same parent (base + `on`) into one delta.
+    strength: None (every delta at 1), or one number per delta."""
+    from . import combine as MG
+    parent = open(base, *on, quiet=quiet)
+    paths = [hub.pack(d, None if quiet else say) for d in deltas]
+    if strength is not None and not isinstance(strength, (list, tuple)):
+        strength = [strength] * len(paths)
+    bar = Progress("merge", quiet)
+    r = MG.merge(parent, paths, out, strengths=strength, parent_id=P._label(parent),
+                 progress=bar)
+    counts = json.loads(r["meta"]["kinds"])
+    mix = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
+    bar.done(f"{out}  {size(file_size(out))}  ({mix})")
+    if r["file_notes"]:
+        say("note: more than one delta changes " + ", ".join(r["file_notes"]) +
+            "; the last one's version is used", quiet)
+    return out
+
+
 def push(pack_path: str, repo: str, *, private: bool = False, quiet: bool = False) -> str:
     """Upload a pack to a Hugging Face repo and list it on the repo's card, tagged so
     `pull` can find it as the base of other deltas. Returns 'repo/file'."""
@@ -174,6 +211,13 @@ def push(pack_path: str, repo: str, *, private: bool = False, quiet: bool = Fals
     ref = hub.push(pack_path, repo, private=private, log=None if quiet else say)
     say(f"pushed: https://huggingface.co/{repo}", quiet)
     return ref
+
+
+def search(ref: str | None = None, *, limit: int = 50) -> list[dict]:
+    """Packs on Hugging Face: the deltas that go on `ref` (a pack file, a Hub pack
+    'org/repo/file' or a root), or with no ref every deltapack repo's packs.
+    Finds packs uploaded with `push` from deltapack 0.4 on."""
+    return hub.search(ref, limit=limit)
 
 
 def pull(ref: str, *, quiet: bool = False) -> list[str]:
@@ -212,7 +256,8 @@ def info(path: str) -> dict:
     return r
 
 
-def load(base: str, *deltas: str, dtype=None, device: str | None = None, quiet: bool = True):
+def load(base: str, *deltas: str, dtype=None, device: str | None = None, quiet: bool = True,
+         strength: float | None = None):
     """Load base + deltas as a transformers model and tokenizer.
 
     device defaults to "cuda" when PyTorch sees a GPU, else "cpu"; dtype defaults to
@@ -220,13 +265,19 @@ def load(base: str, *deltas: str, dtype=None, device: str | None = None, quiet: 
     nothing is written to disk."""
     try:
         import torch
-        import transformers
+        importlib.import_module("transformers")
     except ImportError:
         raise ValueError("load and chat need PyTorch and transformers: "
                          "pip install 'deltapack[torch]'") from None
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     dtype = dtype or (torch.float16 if device != "cpu" else torch.float32)
-    v = open(base, *deltas, quiet=quiet)
+    v = open(base, *deltas, quiet=quiet, strength=strength)
+    return load_view(v, dtype, device, quiet)
+
+
+def load_view(v, dtype, device: str, quiet: bool = True):
+    """load() for a pack view; dtype is a torch dtype."""
+    import transformers
     if "config.json" not in getattr(v, "files", {}):
         raise ValueError("this pack has no config.json (packs made before deltapack 0.2 "
                          "don't carry model files); remake it with `deltapack base`")

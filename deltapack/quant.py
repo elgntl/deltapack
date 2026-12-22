@@ -127,10 +127,11 @@ def digest_raw(dtype: str, shape, data: bytes) -> str:
 ESC_LIMIT = 9    # codes up to this far from 0 are clipped to -8..7, not escaped (v1.6)
 RESCALE = 0.9    # in a shrunken tensor, escape groups whose range is below this × the base's
 SHRUNK = 0.95    # a tensor has shrunk when its median range ratio to the base is below this
+OWN_ESCAPE = 0.0  # escape a group when its own scale's error is below this × the base grid's
 
 
 def grid_plan(sB: np.ndarray, f32: np.ndarray, group: int, rescale: float | None = None,
-              qB: np.ndarray | None = None):
+              qB: np.ndarray | None = None, own_escape: float | None = None):
     """Escape groups and the scale map the fine-tune is coded on: base scales,
     except escape groups, which get their own scale (rule of §3.1). A group escapes
     when a code lands beyond ±ESC_LIMIT, the reach of the base grid itself (the
@@ -151,10 +152,21 @@ def grid_plan(sB: np.ndarray, f32: np.ndarray, group: int, rescale: float | None
         ratio = np.divide(own, base, out=np.ones_like(own), where=base > 0)
         if np.median(ratio) < SHRUNK:
             esc |= ratio < np.float32(rescale)
+    own_escape = OWN_ESCAPE if own_escape is None else own_escape
+    sF = None
+    if own_escape > 0:
+        g = _groups(f32, group)
+        sF = scales_for(f32, group)
+        err = lambda s_: np.square(np.clip(np.rint(g / s_.astype(np.float32)[..., None]),
+                                           QMIN, QMAX) * s_.astype(np.float32)[..., None] - g).sum(axis=2)
+        esc |= err(sF) < np.float32(own_escape) * err(sB)
     smap = sB.copy()
     if esc.any():
-        fg = _groups(f32, group)[esc]                        # [n_esc, group]
-        smap[esc] = scales_for(fg, group).reshape(-1)
+        if sF is not None:
+            smap[esc] = sF[esc]
+        else:
+            fg = _groups(f32, group)[esc]                    # [n_esc, group]
+            smap[esc] = scales_for(fg, group).reshape(-1)
     return esc, smap
 
 
@@ -293,21 +305,32 @@ def unpack_q8(codes: bytes, scales: bytes, shape):
     return q.reshape(m, k), s.reshape(m, k // Q8_GROUP)
 
 
-def grid8_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, codec: str = "lzma") -> dict:
+GRID8_STEP = 1         # code differences are rounded to multiples of this (encoder only)
+GRID8_LIMIT = Q8MAX    # a group escapes when a code would land beyond this (clipped to ±127)
+
+
+def grid8_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, codec: str = "lzma",
+                 step: int | None = None, limit: int | None = None) -> dict:
     """grid4's 8-bit twin: the fine-tune coded on the base's q8g scales, stored as
     code differences (int16, compressed). A group escapes, with its own scale and
     codes, when a code would land beyond ±127, or when it shrank below RESCALE × the
     base group's range in a tensor that shrank as a whole (as grid4)."""
     G = Q8_GROUP
+    step = GRID8_STEP if step is None else int(step)
+    limit = GRID8_LIMIT if limit is None else int(limit)
     raw = codes_raw(f32, sB, G)
-    esc = (np.abs(raw) > Q8MAX).any(axis=2)
+    esc = (np.abs(raw) > limit).any(axis=2)
     own = np.abs(_groups(f32, G)).max(axis=2)
     base = np.abs(_groups(qB, G)).max(axis=2).astype(np.float32) * np.abs(sB.astype(np.float32))
     ratio = np.divide(own, base, out=np.ones_like(own), where=base > 0)
     if np.median(ratio) < SHRUNK:
         esc |= ratio < np.float32(RESCALE)
     q = np.clip(raw, -Q8MAX, Q8MAX).astype(np.int16)
-    dq = q - _groups(qB, G).astype(np.int16)
+    gB = _groups(qB, G).astype(np.int16)
+    dq = q - gB
+    if step > 1:                       # coarser: fewer distinct differences to store
+        dq = (step * np.rint(dq / step)).astype(np.int16)
+        dq = np.clip(gB + dq, -Q8MAX, Q8MAX) - gB
     dq[esc] = 0
     esc_idx = np.flatnonzero(esc.reshape(-1)).astype("<i4")
     if esc_idx.size:

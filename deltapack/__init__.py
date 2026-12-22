@@ -9,7 +9,8 @@ See README.md and SPEC.md.
 """
 __version__ = "0.3.0"
 
-__all__ = ["base", "make", "get", "gguf", "info", "load", "open", "pull", "push", "IntegrityError"]
+__all__ = ["base", "make", "get", "gguf", "info", "load", "merge", "open", "pull", "push",
+           "search", "IntegrityError"]
 
-from .api import base, get, gguf, info, load, make, open, pull, push  # noqa: E402
+from .api import base, get, gguf, info, load, make, merge, open, pull, push, search  # noqa: E402
 from .pack import IntegrityError  # noqa: E402

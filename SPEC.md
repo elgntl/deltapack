@@ -1,6 +1,6 @@
 # deltapack — Specification v1
 
-Status: draft v1.7 (2026-12-22): 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+Status: draft v1.7 (2026-12-22): 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -321,6 +321,56 @@ puts most weights back on their base values. Measured on Qwen2.5-0.5B-Instruct
 merge 0.025 vs Q8_0 0.0025 (no delta at all: 0.034); a rank-16 LoRA delta, Q4_0
 0.020 vs Q8_0 0.0032 (no delta: 0.021).
 
+`--merge-type q6_k` stores merged tensors as GGML `Q6_K` (6.5625 bits per weight;
+ggml's `quantize_row_q6_K_ref`, 96–98% of blocks byte-identical to ggml's own, the
+rest differing in float summation order) where rows are a multiple of 256 values,
+and `Q8_0` elsewhere. On TinyLlama-1.1B-Chat with a rank-32 LoRA on q/v (KL to the
+exact merge in llama.cpp): no delta 0.0082, Q8_0 merge 0.00049 (704.5 MB), Q6_K merge
+0.0029 (679.4 MB), base + `--lora` adapter 0.00040. Q6_K saves 3.6% of the file and
+loses about a third of the delta's effect, so `Q8_0` stays the default.
+
+Architectures (v1.7), each checked tensor by tensor against llama.cpp's converter on
+small random models (`tests/test_gguf.py`): Llama and Mistral (q/k rows and biases
+reordered), Qwen2/Qwen3, Gemma/Gemma 2/Gemma 3 (norm weights stored as `1 + w`;
+`lm_head` dropped; Gemma 3's token embedding cut to the tokenizer's real size, which
+takes whole rows), Phi-3 (fused qkv and gate/up kept as they are; for long-context
+models the `rope_factors_long/short` tensors and the attention factor computed from
+config.json, as the converter does).
+
+### 4.6 Strength and merging (v1.7)
+
+**Strength** (`--strength α`, `load(..., strength=α)`) is a view, not a file: the last
+delta of a chain applied at α, `W = P + α·(A − P)` where `P` is the parent's tensor and
+`A` the delta's. `lowrank` layers the delta adds are scaled exactly (`U' = fp16(α·U)`);
+other changed tensors are blended in fp32 and served as fp16 (GGUF: §4.5's merged
+type). Tensors the delta adds or reshapes are used as they are. α = 0 is the parent,
+α = 1 the delta as made, α > 1 extrapolates. A strength view's root is
+`sha256("<delta root>:strength=<repr(α)>")`, an identifier, not a content hash.
+
+**Merge** (`deltapack merge BASE D1 D2 … [--strength a,b,…]`) writes one ordinary
+delta equal to deltas made for the same parent applied together, each at an
+optional strength (default 1: their changes add up). Per tensor:
+- changed by none: `same`;
+- only `lowrank` layers, on a `q4g` parent: one `lowrank` layer, `U = [a·U₁ | b·U₂ …]`,
+  `V = [V₁; V₂ …]` (rank = the sum): exact;
+- otherwise: `P + Σ αᵢ(Aᵢ − P)` in fp32, coded on the parent's grid (`grid4` /
+  `grid8`), or written `raw`;
+- added or reshaped (new tokens): taken whole from the one delta that does it, at
+  strength 1 only; two deltas reshaping the same tensor is an error.
+A model file changed by several deltas comes from the last one. The output carries
+`method: "merge"` and `merged_from` (each input's target, root and strength); it is
+verified like any delta. One delta with a strength writes that delta at that strength.
+
+### 4.7 Hugging Face cards (v1.7)
+
+`push` keeps a JSON table of the repo's packs between `<!-- deltapack:packs` markers
+in the model card, and tags the repo `deltapack`, `deltapack-root-<first 16 hex of
+each pack's root>` and, for each delta, `deltapack-on-<first 16 hex of the root it
+needs>`. `pull` follows `base_root_sha256` through the `root` tags; `search` lists the
+repos tagged `deltapack-on-<root>` and keeps the packs whose full `needs_root` matches
+(then the deltas on those, to a depth of 3). Tags are hints; the card's full roots and
+every hash are checked.
+
 ## 5. Encoder pipeline
 
 1. Align tensors (§4 rules).
@@ -368,6 +418,14 @@ merge 0.025 vs Q8_0 0.0025 (no delta at all: 0.034); a rank-16 LoRA delta, Q4_0
   checking each tensor's `sha256_out` as it is read, without writing the applied
   pack (`verify()` reads all and checks the root). Used by the 7B eval, where the
   applied 4 GB file did not fit the disk.
+- **Server** (`deltapack serve`, `deltapack/serve.py`): an OpenAI-compatible HTTP
+  server (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, with SSE
+  streaming) over transformers. One model in memory; each delta or chain is a model
+  name. A request for another name copies in the tensors that differ (decoded and
+  hash-checked from the packs) and restores the base's for tensors the previous
+  model changed; the live weights are then bit-identical to `load()` of that chain.
+  Requests run one at a time. Deltas that reshape or delete tensors are refused
+  (serve them from their own base pack).
 - **Fingerprint check** (`deltapack check`): top-5 token IDs at every position of
   3 fixed prompts on the delivered model, compared with tolerance (≥ 90% equal
   top-1, ≥ 70% mean top-5 overlap).

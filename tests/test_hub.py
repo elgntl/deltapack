@@ -28,7 +28,7 @@ class FakeHub:
             self.tags[repo_id] = [l[2:].strip().strip('"') for l in head.splitlines()
                                   if l.startswith("- ")]
 
-    def list_models(self, filter, limit=50):
+    def list_models(self, filter, limit=50, sort=None):
         return [types.SimpleNamespace(id=r) for r, t in self.tags.items() if filter in t]
 
     # hf_hub_download
@@ -111,3 +111,41 @@ def test_pull_reports_missing_base(tmp_path, fake, monkeypatch):
 def test_push_rejects_bad_repo_name(tmp_path):
     with pytest.raises(ValueError, match="not a Hugging Face repo name"):
         dp.push(__file__, "no-slash", quiet=True)
+
+
+def test_search_finds_deltas_by_fingerprint(tmp_path, fake, monkeypatch, capsys):
+    rng = np.random.default_rng(10)
+    B = make_base(rng)
+    I = finetune_of(B, rng, lr=0.2, vocab_grow=0)
+    A = finetune_of(I, rng, lr=0.05, rank=1, vocab_grow=0)
+    O = finetune_of(B, rng, lr=0.1, vocab_grow=0)
+    monkeypatch.chdir(tmp_path)
+    b = dp.base(_model(tmp_path / "Base", B), quiet=True)
+    i = dp.make(b, _model(tmp_path / "Inst", I), method="grid4", quiet=True)
+    a = dp.make(b, _model(tmp_path / "Abl", A), on=(i,), method="grid4", quiet=True)
+    o = dp.make(b, _model(tmp_path / "Other", O), method="grid4", quiet=True)
+    other_base = dp.base(_model(tmp_path / "Unrelated", make_base(np.random.default_rng(1))),
+                         quiet=True)
+    for path, repo in ((b, "alice/toy"), (i, "alice/toy"), (a, "bob/abl"), (o, "carol/x"),
+                       (other_base, "dan/other")):
+        dp.push(path, repo, quiet=True)
+    assert hub.on_tag(dp.info(b)["root"]) in fake.tags["alice/toy"]
+
+    found = dp.search(b)
+    got = [(p["ref"], p["level"]) for p in found]
+    assert sorted(got) == [("alice/toy/Inst.mdp", 0), ("bob/abl/Abl.mdp", 1),
+                           ("carol/x/Other.mdp", 0)]
+    i_at = got.index(("alice/toy/Inst.mdp", 0))
+    assert got[i_at + 1] == ("bob/abl/Abl.mdp", 1)              # listed under its parent
+    # by Hub reference (root read from the card) or by root: the same
+    assert dp.search("alice/toy/Base.mbp") == found
+    assert dp.search(dp.info(b)["root"]) == found
+    assert [p["ref"] for p in dp.search(i)] == ["bob/abl/Abl.mdp"]
+    assert dp.search(other_base) == []
+    # everything, no ref
+    assert {p["ref"] for p in dp.search()} >= {"alice/toy/Base.mbp", "dan/other/Unrelated.mbp"}
+
+    assert cli.main(["search", b]) == 0
+    out = capsys.readouterr().out
+    assert "alice/toy/Inst.mdp" in out and "    bob/abl/Abl.mdp" in out
+    assert "deltapack pull alice/toy/Inst.mdp" in out
