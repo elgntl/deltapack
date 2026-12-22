@@ -7,7 +7,10 @@
     model, tok = dp.load("Qwen2.5-0.5B-Instruct.mbp", "my-finetune.mdp")
 
 Anywhere a model is asked for, a local folder or a Hugging Face name works;
-anywhere a pack is asked for, a local file or "org/repo/file.mdp" works.
+anywhere a pack is asked for, a local file, "org/repo/file.mdp" or "org/repo"
+works. Given a delta alone, the base it goes on is found by fingerprint:
+
+    model, tok = dp.load("org/some-delta")      # downloads the delta and its base
 """
 from __future__ import annotations
 
@@ -36,14 +39,15 @@ def _ref(ref: str) -> str:
 
 
 def open(base: str, *deltas: str, quiet: bool = True, strength: float | None = None):
-    """A lazy view of base + deltas (nothing is written). strength scales the last
-    delta's change (1 = as made, 0.5 = halfway, 0 = off)."""
-    log = None if quiet else say
-    v = P.Pack(hub.pack(base, log))
-    for d in deltas:
-        v = P.Applied(v, hub.pack(d, log))
+    """A lazy view of base + deltas (nothing is written). `base` may also be a delta:
+    the packs under it are found by fingerprint (hub.resolve). strength scales the
+    last delta's change (1 = as made, 0.5 = halfway, 0 = off)."""
+    paths = hub.resolve([base, *deltas], None if quiet else say)
+    v = P.Pack(paths[0])
+    for d in paths[1:]:
+        v = P.Applied(v, d)
     if strength is not None and float(strength) != 1.0:
-        if not deltas:
+        if len(paths) < 2:
             raise ValueError("--strength needs a delta")
         from .combine import Scaled
         v = Scaled(v, strength)
@@ -85,7 +89,8 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
     a Hugging Face name, or given with base_weights=. Without them, "auto"
     falls back to "grid4" (always works, deltas are larger)."""
     log = None if quiet else say
-    parent = open(base, *on, quiet=quiet)
+    chain = hub.resolve([base, *on], log)
+    parent = open(*chain, quiet=True)
     ft = hub.model(finetune, log)
     out = out or _name(finetune) + ".mdp"
     from . import lora
@@ -117,7 +122,7 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
     counts = json.loads(meta.get("kinds", "{}"))
     mix = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
     bar.done(f"{out}  {size(file_size(out))}" + (f"  ({mix})" if mix else ""))
-    base_bytes = file_size(hub.pack(base))
+    base_bytes = file_size(chain[0])
     if file_size(out) > 0.75 * base_bytes:
         say(f"note: this delta is {file_size(out) / base_bytes:.0%} of the base pack's size. "
             "The model changed almost everywhere (a retrain?); a new base pack "
@@ -145,7 +150,7 @@ def get(base: str, *deltas: str, out: str, dtype: str = "auto", quiet: bool = Fa
 
 def gguf(base: str, *deltas: str, out: str, lora: bool = False, adapter_only: bool = False,
          llama_cpp: str | None = None, quiet: bool = False, strength: float | None = None,
-         merge_type: str = "q8_0") -> dict:
+         merge_type: str = "q8_0", hints: bool = True) -> dict:
     """Write base + deltas as one GGUF file (Q4_0) for llama.cpp, Ollama and other
     GGUF runners, plus an Ollama Modelfile. The base's 4-bit codes are copied
     exactly; tensors a delta adds layers to are merged and stored as 8-bit (Q8_0).
@@ -174,13 +179,40 @@ def gguf(base: str, *deltas: str, out: str, lora: bool = False, adapter_only: bo
         with builtins.open(mf, "w") as f:
             f.write(G.modelfile(r["main"]))
         r["modelfile"] = mf
-        say(f"llama.cpp: llama-cli -m {out}", quiet)
-        say(f"Ollama:    ollama create NAME -f {mf}", quiet)
+        say(f"llama.cpp: llama-cli -m {out}", quiet or not hints)
+        say(f"Ollama:    ollama create NAME -f {mf}  (or: deltapack ollama ...)", quiet or not hints)
     elif r["adapter"]:
         m = r["main"] or "BASE.gguf"
         say(f"llama.cpp: llama-cli -m {m} --lora {r['adapter']}", quiet)
         say("(Ollama no longer loads LoRA adapters: export without --lora for Ollama)", quiet)
     return r
+
+
+def ollama(base: str, *deltas: str, name: str | None = None, strength: float | None = None,
+           merge_type: str = "q8_0", keep: str | None = None, llama_cpp: str | None = None,
+           quiet: bool = False) -> str:
+    """Put base + deltas into Ollama as one model; returns its name (`ollama run NAME`).
+    Exports a GGUF file (as gguf() does), runs `ollama create`, and deletes the file,
+    since Ollama keeps its own copy (keep=DIR keeps it there). The default name comes
+    from the fine-tune, e.g. 'qwen2.5-0.5b-instruct-abliterated-v3'."""
+    from . import to_ollama as O
+    exe = O.binary()
+    O.check_running(exe)
+    v = open(base, *deltas, quiet=quiet, strength=strength)
+    name = O.check_name(name or O.default_name(v, strength))
+    folder = keep or tempfile.mkdtemp(prefix="deltapack-ollama-")
+    os.makedirs(folder, exist_ok=True)
+    try:
+        out = os.path.join(folder, name.replace(":", "-").replace("/", "-") + ".gguf")
+        r = gguf(base, *deltas, out=out, strength=strength, merge_type=merge_type,
+                 llama_cpp=llama_cpp, quiet=quiet, hints=False)
+        say(f"adding {name} to Ollama", quiet)
+        O.create(exe, name, folder, r["modelfile"], quiet)
+    finally:
+        if not keep:
+            shutil.rmtree(folder, ignore_errors=True)
+    say(f"ready: ollama run {name}", quiet)
+    return name
 
 
 def merge(base: str, *deltas: str, out: str, on: tuple = (), strength=None,
@@ -189,7 +221,7 @@ def merge(base: str, *deltas: str, out: str, on: tuple = (), strength=None,
     strength: None (every delta at 1), or one number per delta."""
     from . import combine as MG
     parent = open(base, *on, quiet=quiet)
-    paths = [hub.pack(d, None if quiet else say) for d in deltas]
+    paths = [hub.fetch(d, None if quiet else say)[0] for d in deltas]
     if strength is not None and not isinstance(strength, (list, tuple)):
         strength = [strength] * len(paths)
     bar = Progress("merge", quiet)
@@ -204,12 +236,15 @@ def merge(base: str, *deltas: str, out: str, on: tuple = (), strength=None,
     return out
 
 
-def push(pack_path: str, repo: str, *, private: bool = False, quiet: bool = False) -> str:
-    """Upload a pack to a Hugging Face repo and list it on the repo's card, tagged so
-    `pull` can find it as the base of other deltas. Returns 'repo/file'."""
+def push(pack_path: str, repo: str | None = None, *, private: bool = False,
+         quiet: bool = False) -> str:
+    """Upload a pack to a Hugging Face repo (default '<you>/<pack name>-deltapack')
+    and list it on the repo's card, tagged so its deltas and bases can be found.
+    Returns 'repo/file'."""
     from . import hub
     ref = hub.push(pack_path, repo, private=private, log=None if quiet else say)
-    say(f"pushed: https://huggingface.co/{repo}", quiet)
+    repo = ref.rsplit("/", 1)[0]
+    say(f"pushed: https://huggingface.co/{repo}   (try it: deltapack chat {repo})", quiet)
     return ref
 
 
@@ -221,8 +256,9 @@ def search(ref: str | None = None, *, limit: int = 50) -> list[dict]:
 
 
 def pull(ref: str, *, quiet: bool = False) -> list[str]:
-    """Download 'org/repo/file.mdp' and the base (and deltas) it goes on, found by
-    their fingerprints. Returns local paths, base first, ready for open/get/chat."""
+    """Download a pack ('org/repo' or 'org/repo/file.mdp') and the base (and deltas)
+    it goes on, found by their fingerprints. Returns local paths, base first. (open,
+    get, load and chat do this by themselves.)"""
     from . import hub
     paths = hub.pull(ref, log=None if quiet else say)
     open(*paths, quiet=True)          # checks the chain fits together
@@ -231,7 +267,7 @@ def pull(ref: str, *, quiet: bool = False) -> list[str]:
 
 def info(path: str) -> dict:
     """What a pack holds, without reading its tensors."""
-    f = st.SafeFile(hub.pack(path))
+    f = st.SafeFile(hub.fetch(path)[0])
     m = f.metadata
     tensors = json.loads(m.get("tensors", "{}"))
     kinds = {}
@@ -256,6 +292,29 @@ def info(path: str) -> dict:
     return r
 
 
+def packs(folder: str = ".") -> list[dict]:
+    """Packs on this computer: those in `folder`, then those downloaded from the Hub
+    (each with `ref`, its Hub name). Every entry is info() plus `where`."""
+    out = []
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        names = []
+    for f in names:
+        p = os.path.join(folder, f)
+        if f.endswith(hub.PACK_EXT) and os.path.isfile(p):
+            try:
+                out.append(dict(info(p), where="here", ref=p))
+            except Exception:
+                continue
+    for ref, p in hub.cached_packs():
+        try:
+            out.append(dict(info(p), where="downloaded", ref=ref, path=p))
+        except Exception:
+            continue
+    return out
+
+
 def load(base: str, *deltas: str, dtype=None, device: str | None = None, quiet: bool = True,
          strength: float | None = None):
     """Load base + deltas as a transformers model and tokenizer.
@@ -267,8 +326,9 @@ def load(base: str, *deltas: str, dtype=None, device: str | None = None, quiet: 
         import torch
         importlib.import_module("transformers")
     except ImportError:
-        raise ValueError("load and chat need PyTorch and transformers: "
-                         "pip install 'deltapack[torch]'") from None
+        raise ValueError("load, chat and serve need PyTorch and transformers: "
+                         "pip install 'deltapack[torch]'  (`deltapack doctor` checks your "
+                         "setup)") from None
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     dtype = dtype or (torch.float16 if device != "cpu" else torch.float32)
     v = open(base, *deltas, quiet=quiet, strength=strength)

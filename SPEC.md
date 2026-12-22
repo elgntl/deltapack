@@ -1,6 +1,6 @@
 # deltapack — Specification v1
 
-Status: draft v1.7 (2026-12-22): 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+Status: draft v1.8 (2026-12-22): pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -402,6 +402,22 @@ repos tagged `deltapack-on-<root>` and keeps the packs whose full `needs_root` m
 (then the deltas on those, to a depth of 3). Tags are hints; the card's full roots and
 every hash are checked.
 
+**Pack names (v1.8).** Tools take a pack as a file path, `org/repo/file.mdp`, or
+`org/repo` (the repo's only `.mdp`, else its only `.mbp`; an error names the files
+when there are several). Given a delta first, the packs below it are found by root,
+in order: the delta's folder and the working folder; packs in the Hugging Face cache
+(`models--org--repo/snapshots/*/`, which also works offline); then the Hub through
+the `root` tags. Every candidate's root is checked against `base_root_sha256`.
+
+**Card fields (v1.8).** `push` with no repo uses `<user>/<pack stem>-deltapack`. The
+card's YAML header carries `library_name: deltapack`, the tags above, `base_model:`
+the original models' Hub IDs (the packs' `source`/`target_id`) with
+`base_model_relation: quantized`, and `license` when the packs share one license
+(read from the original model's card; recorded in the pack table as `license`). The
+generated text says how to use the repo (`chat`, `get`, `ollama`), lists the packs
+with sizes, and names the original model and its license. A card's own text outside
+the `<!-- deltapack:packs` … `<!-- deltapack:end -->` block is kept.
+
 ## 5. Encoder pipeline
 
 1. Align tensors (§4 rules).
@@ -456,7 +472,12 @@ every hash are checked.
   hash-checked from the packs) and restores the base's for tensors the previous
   model changed; the live weights are then bit-identical to `load()` of that chain.
   Requests run one at a time. Deltas that reshape or delete tensors are refused
-  (serve them from their own base pack).
+  (serve them from their own base pack). v1.8: a request may carry `strength` (0–4,
+  §4.6) for its model's last delta (views are cached, at most 16); `/v1/models`
+  entries carry `deltapack: {delta, model, max_tokens}`; `--max-tokens` caps every
+  request; a client that disconnects stops its generation at the next token; `/`
+  serves a chat page (no key needed for the page itself; the API calls it makes
+  send the key).
 - **Fingerprint check** (`deltapack check`): top-5 token IDs at every position of
   3 fixed prompts on the delivered model, compared with tolerance (≥ 90% equal
   top-1, ≥ 70% mean top-5 overlap).

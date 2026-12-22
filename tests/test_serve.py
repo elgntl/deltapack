@@ -142,3 +142,70 @@ def test_endpoints(url):
     st, body = _call(url, "/v1/chat/completions", {"model": "nope", "messages": msgs})
     assert st == 404 and "unknown model" in json.loads(body)["error"]["message"]
     assert _call(url, "/v1/chat/completions", {"model": "ft", "messages": []})[0] == 400
+
+
+def _post(url, body, key="k"):
+    st, text = _call(url, "/v1/chat/completions", body, key)
+    return st, json.loads(text)
+
+
+def test_strength_per_request(url):
+    msgs = [{"role": "user", "content": "the cat sat on"}]
+    ask = {"messages": msgs, "max_tokens": 6, "temperature": 0}
+    texts = {}
+    for name, s in (("base", None), ("ft", None), ("ft", 0.0), ("ft", 1.0), ("ft", 0.5)):
+        body = dict(ask, model=name, **({} if s is None else {"strength": s}))
+        st, r = _post(url, body)
+        assert st == 200, r
+        texts[(name, s)] = r["choices"][0]["message"]["content"]
+    assert texts[("ft", 0.0)] == texts[("base", None)]       # strength 0: the base model
+    assert texts[("ft", 1.0)] == texts[("ft", None)]         # strength 1: as made
+    st, r = _post(url, dict(ask, model="base", strength=0.5))
+    assert st == 400 and "strength needs a delta" in r["error"]["message"]
+    st, r = _post(url, dict(ask, model="ft", strength="lots"))
+    assert st == 400 and "strength must be a number" in r["error"]["message"]
+
+
+def test_chat_page_needs_no_key(url):
+    with urllib.request.urlopen(url + "/", timeout=30) as r:
+        page = r.read().decode()
+        assert r.status == 200 and r.headers["Content-Type"].startswith("text/html")
+    assert "<title>deltapack chat</title>" in page and "/v1/chat/completions" in page
+    st, body = _call(url, "/v1/models")
+    assert [m["deltapack"]["delta"] for m in json.loads(body)["data"]] == [False, True]
+
+
+def test_stopping_frees_the_server_and_cap(packs):
+    from http.server import ThreadingHTTPServer
+    base, delta = packs
+    srv = S.Server(None, [delta], device="cpu", quiet=True)     # the base is found by itself
+    assert list(srv.views) == ["base", "f"]
+    calls = []
+
+    def gone(piece):
+        calls.append(piece)
+        raise BrokenPipeError("client left")
+    ids = srv.chat_ids("f", [{"role": "user", "content": "hello"}])
+    with pytest.raises(BrokenPipeError):
+        srv.generate("f", ids, 400, 1.0, 1.0, [], stream_cb=gone)
+    assert len(calls) == 1 and not srv.lock.locked()
+    text, _, n, _ = srv.generate("f", ids, 3, 0.0, 1.0, [])
+    assert n <= 3
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), S.make_handler(srv, max_tokens_cap=2))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        u = f"http://127.0.0.1:{httpd.server_address[1]}"
+        st, r = _post(u, {"model": "f", "messages": [{"role": "user", "content": "hello"}],
+                          "max_tokens": 50, "temperature": 0}, key=None)
+        assert st == 200 and r["usage"]["completion_tokens"] <= 2
+        st, body = _call(u, "/v1/models", key=None)
+        assert json.loads(body)["data"][0]["deltapack"]["max_tokens"] == 2
+    finally:
+        httpd.shutdown()
+
+
+def test_one_server_one_base(packs, tmp_path):
+    base, delta = packs
+    other = dp.base(_model(tmp_path / "O", 5), str(tmp_path / "o.mbp"), quiet=True)
+    with pytest.raises(ValueError, match="different base packs"):
+        S.Server(other, [delta], device="cpu", quiet=True)

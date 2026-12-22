@@ -5,11 +5,13 @@ name; a request for another name swaps in only the tensors that differ, decoded
 from the packs (and hash-checked) on the way. Requests run one at a time.
 
 Endpoints: GET /v1/models, POST /v1/chat/completions, POST /v1/completions
-(both with "stream": true), GET /health.
+(both with "stream": true), GET /health, and a chat page at GET /. A request may
+carry "strength" (a number; 1 = the delta as made) to scale a delta's change.
 """
 from __future__ import annotations
 
 import builtins
+import importlib
 import json
 import os
 import shutil
@@ -20,6 +22,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import api
+from . import hub
 from . import torch_backend as TB
 from .ui import info as say
 
@@ -52,26 +55,55 @@ def parse_model(spec: str) -> tuple[str, list[str]]:
 
 
 class Server:
-    def __init__(self, base: str, models: list[str], device: str | None = None,
+    def __init__(self, base: str | None, models: list[str], device: str | None = None,
                  dtype=None, base_name: str = "base", quiet: bool = False):
-        import torch
+        """base: a base pack, or None (or a delta) to take the base the models share.
+        models: [NAME=]PACK[,PACK...] specs; a pack can be a file or a Hub name."""
+        try:
+            import torch
+            importlib.import_module("transformers")
+        except ImportError:
+            raise ValueError("serve needs PyTorch and transformers: pip install "
+                             "'deltapack[torch]'  (`deltapack doctor` checks your setup)") from None
         self.torch = torch
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.dtype = dtype or (torch.float16 if self.device != "cpu" else torch.float32)
-        self.base_ref, self.base_name = base, base_name
-        self.base = api.open(base, quiet=quiet)
+        entries = []                              # (name or "", local paths base first)
+        for spec in ([base] if base else []) + list(models):
+            name, refs = parse_model(spec)
+            paths = hub.resolve(refs, None if quiet else say)
+            explicit = "=" in spec
+            if len(paths) == 1:                   # the base itself
+                if explicit:
+                    base_name = name
+                name = base_name
+            elif not explicit:
+                name = os.path.splitext(os.path.basename(paths[-1]))[0]
+            entries.append((name, paths))
+        if not entries:
+            raise ValueError("nothing to serve: give a base pack or a delta")
+        bases = {}
+        for name, paths in entries:
+            bases.setdefault(hub.out_root(paths[0]), []).append(name)
+        if len(bases) > 1:
+            raise ValueError("these go on different base packs, and one server holds one base: "
+                             + "; ".join(", ".join(v) for v in bases.values()))
+        self.base_ref, self.base_name = entries[0][1][0], base_name
+        self.base = api.open(self.base_ref, quiet=True)
         self.model, tok = api.load_view(self.base, self.dtype, self.device, quiet)
         if tok is None:
             raise ValueError("the base pack has no tokenizer files, so it can't serve chat")
         self.params = dict(self.model.state_dict(keep_vars=True))
         self.views = {base_name: self.base}
         self.toks = {base_name: (tok, self.model.generation_config)}
-        for spec in models:
-            name, refs = parse_model(spec)
+        for name, paths in entries:
+            if len(paths) == 1:
+                continue
             if name in self.views:
                 raise ValueError(f"model name {name!r} is used twice")
-            self.add(name, refs, quiet)
-        self.current, self.live = base_name, set()      # live: names that differ from base
+            self.add(name, paths[1:], quiet)
+        self.current, self.live = (base_name, 1.0), set()   # live: names that differ from base
+        self.scaled = {}                                     # (name, strength) -> view
         self.lock = threading.Lock()
         self.created = int(time.time())
 
@@ -109,26 +141,42 @@ class Server:
 
     # ---------------------------------------------------------------- weights
 
-    def activate(self, name: str) -> float:
-        """Make the live weights `name`'s; returns seconds spent (0 if already)."""
-        if name == self.current:
+    def view(self, name: str, strength: float | None = None):
+        """The view for a model, its last delta at `strength` (None or 1: as made)."""
+        if strength is None or float(strength) == 1.0:
+            return self.views[name]
+        if not hasattr(self.views[name], "dtensors"):
+            raise ValueError(f"{name} is a base pack: strength needs a delta")
+        key = (name, float(strength))
+        if key not in self.scaled:
+            from .combine import Scaled
+            if len(self.scaled) >= 16:
+                self.scaled.pop(next(iter(self.scaled)))
+            self.scaled[key] = Scaled(self.views[name], strength)
+        return self.scaled[key]
+
+    def activate(self, name: str, strength: float | None = None) -> float:
+        """Make the live weights `name`'s (at `strength`); returns seconds spent."""
+        key = (name, 1.0 if strength is None else float(strength))
+        if key == self.current:
             return 0.0
         t0 = time.time()
-        v = self.views[name]
+        v = self.view(name, strength)
         want = changed_names(v)
         with self.torch.no_grad():
             for n in sorted(self.live - want):           # back to the base
                 self.params[n].copy_(TB.tensor(self.base, n, self.device, self.params[n].dtype))
             for n in sorted(want):
                 self.params[n].copy_(TB.tensor(v, n, self.device, self.params[n].dtype))
-        self.live, self.current = want, name
+        self.live, self.current = want, key
         return time.time() - t0
 
     # ------------------------------------------------------------- generation
 
     def generate(self, name: str, prompt_ids, max_tokens: int, temperature: float,
-                 top_p: float, stop, stream_cb=None):
-        """Returns (text, prompt_tokens, completion_tokens, finish_reason)."""
+                 top_p: float, stop, stream_cb=None, strength: float | None = None):
+        """Returns (text, prompt_tokens, completion_tokens, finish_reason). If stream_cb
+        raises (the client went away), generation stops and the error is re-raised."""
         import transformers
         torch = self.torch
         tok, gen = self.toks[name]
@@ -143,8 +191,15 @@ class Server:
             kw.update(do_sample=False, temperature=None, top_p=None, top_k=None)
         if stop:
             kw.update(stop_strings=stop, tokenizer=tok)
+        halt = threading.Event()
+
+        class Halt(transformers.StoppingCriteria):
+            def __call__(self, input_ids, scores, **kwargs):
+                return torch.full((input_ids.shape[0],), halt.is_set(), dtype=torch.bool,
+                                  device=input_ids.device)
+        kw["stopping_criteria"] = transformers.StoppingCriteriaList([Halt()])
         with self.lock:
-            self.activate(name)
+            self.activate(name, strength)
             if stream_cb is None:
                 with torch.no_grad():
                     out = self.model.generate(**kw)
@@ -163,10 +218,17 @@ class Server:
                         streamer.end()
                 t = threading.Thread(target=run, daemon=True)
                 t.start()
+                gone = None
                 for piece in streamer:
-                    if piece:
-                        stream_cb(piece)
+                    if piece and gone is None:
+                        try:
+                            stream_cb(piece)
+                        except Exception as e:  # noqa: BLE001 - stop, then re-raise
+                            gone = e
+                            halt.set()
                 t.join()
+                if gone is not None:
+                    raise gone
                 if "err" in res:
                     raise res["err"]
                 new = res["out"][0, ids.shape[1]:].tolist()
@@ -201,7 +263,13 @@ class BadRequest(Exception):
         self.status, self.code = status, code
 
 
-def make_handler(srv: Server, api_key: str | None = None):
+GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+
+
+def make_handler(srv: Server, api_key: str | None = None, max_tokens_cap: int | None = None):
+    from .webui import PAGE
+    page = PAGE.encode("utf-8")
+
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -226,13 +294,23 @@ def make_handler(srv: Server, api_key: str | None = None):
 
         def do_GET(self):  # noqa: N802
             try:
+                if self.path.split("?")[0] in ("/", "/index.html"):   # no secrets in it
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(page)))
+                    self.end_headers()
+                    return self.wfile.write(page)
                 self._auth()
                 if self.path.rstrip("/") == "/health":
-                    return self._send(200, {"status": "ok", "model": srv.current})
+                    return self._send(200, {"status": "ok", "model": srv.current[0]})
                 if self.path.rstrip("/") == "/v1/models":
                     return self._send(200, {"object": "list", "data": [
                         {"id": n, "object": "model", "created": srv.created,
-                         "owned_by": "deltapack", "root": v.root}
+                         "owned_by": "deltapack", "root": v.root,
+                         "deltapack": {"delta": hasattr(v, "dtensors"),
+                                       "model": v.meta.get("target_id") or
+                                       v.meta.get("source") or "",
+                                       "max_tokens": max_tokens_cap}}
                         for n, v in srv.views.items()]})
                 raise BadRequest(f"no route {self.path}", 404, "not_found")
             except BadRequest as e:
@@ -253,6 +331,8 @@ def make_handler(srv: Server, api_key: str | None = None):
                 self._complete(req, chat=path.endswith("chat/completions"))
             except BadRequest as e:
                 self._error(e)
+            except GONE:
+                pass
             except Exception as e:  # noqa: BLE001
                 self._error(BadRequest(f"{type(e).__name__}: {e}", 500, "server_error"))
 
@@ -270,6 +350,17 @@ def make_handler(srv: Server, api_key: str | None = None):
                 raise BadRequest("max_tokens, temperature and top_p must be numbers") from None
             if max_tokens < 1:
                 raise BadRequest("max_tokens must be at least 1")
+            if max_tokens_cap:
+                max_tokens = min(max_tokens, max_tokens_cap)
+            strength = req.get("strength")
+            if strength is not None:
+                try:
+                    strength = float(strength)
+                    assert 0 <= strength <= 4
+                except (TypeError, ValueError, AssertionError):
+                    raise BadRequest("strength must be a number from 0 to 4") from None
+                if not hasattr(srv.views[name], "dtensors"):
+                    raise BadRequest(f"{name} is the base model: strength needs a delta")
             stop = req.get("stop")
             stop = [stop] if isinstance(stop, str) else list(stop or [])
             if chat:
@@ -288,7 +379,8 @@ def make_handler(srv: Server, api_key: str | None = None):
             obj = "chat.completion" if chat else "text_completion"
             created = int(time.time())
             if not req.get("stream"):
-                text, pt, ct, finish = srv.generate(name, ids, max_tokens, temperature, top_p, stop)
+                text, pt, ct, finish = srv.generate(name, ids, max_tokens, temperature, top_p,
+                                                    stop, strength=strength)
                 choice = ({"index": 0, "message": {"role": "assistant", "content": text},
                            "finish_reason": finish} if chat else
                           {"index": 0, "text": text, "finish_reason": finish, "logprobs": None})
@@ -316,27 +408,36 @@ def make_handler(srv: Server, api_key: str | None = None):
             if chat:
                 event({"delta": {"role": "assistant", "content": ""}, "finish_reason": None})
             try:
-                _, pt, ct, finish = srv.generate(name, ids, max_tokens, temperature, top_p,
-                                                 stop, stream_cb=piece)
-            except Exception as e:  # noqa: BLE001 - headers are sent: report in the stream
-                self.wfile.write(b"data: " + json.dumps({"error": {
-                    "message": f"{type(e).__name__}: {e}", "type": "server_error"}}).encode()
-                    + b"\n\n")
-            else:
-                usage = {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
-                event({"delta": {}, "finish_reason": finish} if chat else
-                      {"text": "", "finish_reason": finish, "logprobs": None}, usage=usage)
-            self.wfile.write(b"data: [DONE]\n\n")
-            self.wfile.flush()
+                try:
+                    _, pt, ct, finish = srv.generate(name, ids, max_tokens, temperature, top_p,
+                                                     stop, stream_cb=piece, strength=strength)
+                except GONE:
+                    raise
+                except Exception as e:  # noqa: BLE001 - headers are sent: report in the stream
+                    self.wfile.write(b"data: " + json.dumps({"error": {
+                        "message": f"{type(e).__name__}: {e}", "type": "server_error"}}).encode()
+                        + b"\n\n")
+                else:
+                    usage = {"prompt_tokens": pt, "completion_tokens": ct,
+                             "total_tokens": pt + ct}
+                    event({"delta": {}, "finish_reason": finish} if chat else
+                          {"text": "", "finish_reason": finish, "logprobs": None}, usage=usage)
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except GONE:                       # the client stopped reading: nothing to say
+                return
     return H
 
 
-def run(base: str, models: list[str], host: str = "127.0.0.1", port: int = 8000,
-        device: str | None = None, api_key: str | None = None, quiet: bool = False):
+def run(base: str | None, models: list[str], host: str = "127.0.0.1", port: int = 8000,
+        device: str | None = None, api_key: str | None = None, quiet: bool = False,
+        max_tokens: int | None = None):
     srv = Server(base, models, device=device, quiet=quiet)
-    httpd = ThreadingHTTPServer((host, port), make_handler(srv, api_key))
+    httpd = ThreadingHTTPServer((host, port), make_handler(srv, api_key, max_tokens))
     names = ", ".join(srv.views)
-    say(f"serving {names} at http://{host}:{httpd.server_address[1]}/v1  (Ctrl-C to stop)")
+    shown = "localhost" if host in ("127.0.0.1", "0.0.0.0", "::") else host
+    say(f"serving {names}\n  chat in your browser: http://{shown}:{httpd.server_address[1]}/\n"
+        f"  OpenAI API:           http://{shown}:{httpd.server_address[1]}/v1  (Ctrl-C to stop)")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

@@ -51,20 +51,26 @@ def _size(p):
 DESCRIPTION = """Ship a base model once, then each fine-tune as a small delta pack.
 
 everyday commands:
+  chat   PACK...                  try it in the terminal
+  get    PACK... -o DIR           rebuild the fine-tune as a normal model folder
   base   MODEL                    make a 4-bit base pack (.mbp)
-  make   BASE.mbp FINETUNE        make a delta pack (.mdp) for a fine-tune
-  get    BASE.mbp DELTA... -o DIR rebuild the fine-tune as a normal model folder
+  make   BASE FINETUNE            make a delta pack (.mdp) for a fine-tune
   info   PACK                     show what a pack holds
-  chat   BASE.mbp [DELTA...]      try it in the terminal
+  list                            packs on this computer
+  doctor                          check your setup
 
-MODEL and FINETUNE can be a local folder or a Hugging Face name.
+A PACK is a .mbp/.mdp file or a pack on Hugging Face ("org/repo" or
+"org/repo/file.mdp"). Give a delta alone and the base it goes on is found and
+downloaded. MODEL and FINETUNE can be a local folder or a Hugging Face name.
 """
 
 EXAMPLES = """examples:
   deltapack base Qwen/Qwen2.5-0.5B-Instruct
   deltapack make Qwen2.5-0.5B-Instruct.mbp huihui-ai/Qwen2.5-0.5B-Instruct-abliterated
   deltapack get  Qwen2.5-0.5B-Instruct.mbp Qwen2.5-0.5B-Instruct-abliterated.mdp -o abliterated/
-  deltapack chat Qwen2.5-0.5B-Instruct.mbp Qwen2.5-0.5B-Instruct-abliterated.mdp
+  deltapack chat Qwen2.5-0.5B-Instruct-abliterated.mdp     (finds the base pack by itself)
+  deltapack serve Qwen2.5-0.5B-Instruct-abliterated.mdp    (chat page at http://localhost:8000/)
+  deltapack ollama Qwen2.5-0.5B-Instruct-abliterated.mdp
 
 Run `deltapack COMMAND -h` for a command's options."""
 
@@ -83,7 +89,7 @@ def _simple_commands(sub):
     m = sub.add_parser("make", help="make a delta pack (.mdp) for a fine-tune",
                        description="Make a delta pack that turns BASE (plus any --on deltas) "
                                    "into FINETUNE.")
-    m.add_argument("base", help="base pack (.mbp)")
+    m.add_argument("base", help="base pack: a .mbp file or one on Hugging Face (org/repo)")
     m.add_argument("finetune", help="fine-tuned model: folder or Hugging Face name")
     m.add_argument("-o", "--out", help="output file (default: <fine-tune name>.mdp)")
     m.add_argument("--on", action="append", default=[], metavar="DELTA",
@@ -104,8 +110,7 @@ def _simple_commands(sub):
                                    "normal Hugging Face model folder (loads with "
                                    "transformers, vLLM, diffusers...), or as a 4-bit .mbp if "
                                    "the output ends in .mbp. Every hash is checked.")
-    g.add_argument("base", help="base pack (.mbp)")
-    g.add_argument("deltas", nargs="*", metavar="DELTA", help="delta packs, in order")
+    g.add_argument("packs", nargs="+", metavar="PACK", help="a delta (its base is found and downloaded), or base + deltas in order: files or Hugging Face names (org/repo)")
     g.add_argument("-o", "--out", required=True, help="output folder (or file.mbp)")
     g.add_argument("--dtype", choices=("auto", "fp16", "bf16", "fp32"), default="auto",
                    help="weights dtype in the folder (auto: fp16 for 4-bit-coded weights, "
@@ -135,8 +140,7 @@ def _simple_commands(sub):
                                     "tensors the deltas change with layers on top are merged "
                                     "and stored as 8-bit (Q8_0). Supports Llama and Qwen2/Qwen3 "
                                     "models.")
-    gg.add_argument("base", help="base pack (.mbp)")
-    gg.add_argument("deltas", nargs="*", metavar="DELTA", help="delta packs, in order")
+    gg.add_argument("packs", nargs="+", metavar="PACK", help="a delta (its base is found and downloaded), or base + deltas in order: files or Hugging Face names (org/repo)")
     gg.add_argument("-o", "--out", required=True, help="output file (.gguf)")
     gg.add_argument("--lora", action="store_true",
                     help="keep low-rank layers exact in OUT.lora.gguf, for llama.cpp's --lora")
@@ -153,29 +157,49 @@ def _simple_commands(sub):
                          "pinned copy, downloaded once)")
     gg.add_argument("-q", "--quiet", action="store_true")
 
-    sv = sub.add_parser("serve", help="OpenAI-compatible server: one base, deltas as models",
-                        description="Serve a base pack and its deltas over an OpenAI-compatible "
+    ol = sub.add_parser("ollama", help="put base + deltas into Ollama in one step",
+                        description="Export to GGUF (as `deltapack gguf` does) and add the result "
+                                    "to Ollama with `ollama create`; then `ollama run NAME`. The "
+                                    "GGUF file is deleted afterwards (Ollama keeps a copy). "
+                                    "Needs Ollama, running.")
+    ol.add_argument("packs", nargs="+", metavar="PACK", help="a delta (its base is found and downloaded), or base + deltas in order: files or Hugging Face names (org/repo)")
+    ol.add_argument("--name", help="Ollama model name (default: the fine-tune's name, e.g. "
+                                   "qwen2.5-0.5b-instruct-abliterated-v3)")
+    ol.add_argument("--strength", type=float, metavar="X",
+                    help="apply the last delta at strength X (the name gets a :strength-X tag)")
+    ol.add_argument("--merge-type", choices=("q8_0", "q6_k"), default="q8_0",
+                    help="how tensors the deltas change are stored (see gguf -h)")
+    ol.add_argument("--keep", metavar="DIR", help="also keep the GGUF file and Modelfile in DIR")
+    ol.add_argument("--llama-cpp", metavar="DIR", help="see gguf -h")
+    ol.add_argument("-q", "--quiet", action="store_true")
+
+    sv = sub.add_parser("serve", help="chat page and OpenAI-compatible server: deltas as models",
+                        description="Serve a base pack and its deltas: a chat page in the "
+                                    "browser (http://localhost:8000/) and an OpenAI-compatible "
                                     "API (/v1/chat/completions, /v1/completions, /v1/models, with "
                                     "streaming). The model stays in memory once; each delta is a "
                                     "model name, and a request for it swaps in only the tensors "
                                     "it changes. Needs torch + transformers.")
-    sv.add_argument("base", help="base pack (.mbp)")
-    sv.add_argument("models", nargs="*", metavar="[NAME=]DELTA[,DELTA]",
-                    help="a delta to serve (a chain: comma-separated, bottom first); the name "
-                         "defaults to the file name")
+    sv.add_argument("models", nargs="+", metavar="[NAME=]PACK[,PACK]",
+                    help="what to serve: deltas (files or Hugging Face names; a chain is "
+                         "comma-separated, bottom first) and optionally their base pack. The "
+                         "name defaults to the file name; the base is served as 'base'.")
     sv.add_argument("--host", default="127.0.0.1", help="default 127.0.0.1 (this computer only)")
     sv.add_argument("--port", type=int, default=8000)
     sv.add_argument("--device", help="cpu, cuda, mps (default: cuda if available)")
     sv.add_argument("--api-key", default=os.environ.get("DELTAPACK_API_KEY"),
                     help="require this bearer key (default: $DELTAPACK_API_KEY, or none)")
+    sv.add_argument("--max-tokens", type=int, metavar="N",
+                    help="cap every reply at N tokens (for a server others use)")
     sv.add_argument("-q", "--quiet", action="store_true")
 
     pu = sub.add_parser("push", help="upload a pack to Hugging Face",
                         description="Upload a pack to a Hugging Face model repo (made if "
                                     "needed) and list it on the repo's card. Needs a write "
-                                    "token: `huggingface-cli login` or HF_TOKEN.")
+                                    "token: `hf auth login` or HF_TOKEN.")
     pu.add_argument("pack", help="a .mbp or .mdp file")
-    pu.add_argument("repo", help="Hugging Face repo, e.g. you/my-deltas")
+    pu.add_argument("repo", nargs="?", help="Hugging Face repo, e.g. you/my-deltas "
+                                            "(default: you/<pack name>-deltapack)")
     pu.add_argument("--private", action="store_true", help="make the repo private if new")
     pu.add_argument("-q", "--quiet", action="store_true")
     se = sub.add_parser("search", help="find deltas on Hugging Face for a base pack",
@@ -191,16 +215,27 @@ def _simple_commands(sub):
     pl = sub.add_parser("pull", help="download a delta and the base it goes on",
                         description="Download a pack from Hugging Face together with the "
                                     "base (and any deltas) it goes on, found by fingerprint.")
-    pl.add_argument("ref", help="org/repo/file.mdp")
+    pl.add_argument("ref", help="org/repo or org/repo/file.mdp")
     pl.add_argument("-q", "--quiet", action="store_true")
 
     i = sub.add_parser("info", help="show what a pack holds")
-    i.add_argument("pack")
+    i.add_argument("pack", help="a .mbp/.mdp file or a pack on Hugging Face")
     i.add_argument("--json", action="store_true", help="print JSON")
 
-    c = sub.add_parser("chat", help="chat with base + deltas (needs torch + transformers)")
-    c.add_argument("base", help="base pack (.mbp)")
-    c.add_argument("deltas", nargs="*", metavar="DELTA", help="delta packs, in order")
+    sub.add_parser("doctor", help="check what is installed and how to fix what is missing",
+                   description="Check Python packages, GPU, the GGUF converter, Ollama and "
+                               "disk space, and print the commands that fix what is missing.")
+
+    ls = sub.add_parser("list", help="packs on this computer",
+                        description="List the packs in this folder and those downloaded from "
+                                    "Hugging Face (they can be used by name, offline too).")
+    ls.add_argument("folder", nargs="?", default=".", help="folder to look in (default: here)")
+    ls.add_argument("--json", action="store_true", help="print JSON")
+
+    c = sub.add_parser("chat", help="chat with base + deltas (needs torch + transformers)",
+                       description="Chat with a model in the terminal. Give a delta and its "
+                                   "base is found by itself, e.g. deltapack chat org/repo.")
+    c.add_argument("packs", nargs="+", metavar="PACK", help="a delta (its base is found and downloaded), or base + deltas in order: files or Hugging Face names (org/repo)")
     c.add_argument("-p", "--prompt", help="answer one message and exit")
     c.add_argument("--system", help="system prompt")
     c.add_argument("--max-new-tokens", type=int, default=256)
@@ -325,6 +360,10 @@ def main(argv=None):
     e.add_argument("pack"); e.add_argument("out")
 
     args = ap.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):     # e.g. a Windows pipe in cp1252: no crash on "—"
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("-", "")
+        if enc and enc != "utf8" and hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     try:
         return _run(args) or 0
     except KeyboardInterrupt:
@@ -356,7 +395,7 @@ def _run(args):
         api.make(args.base, args.finetune, args.out, on=tuple(args.on), method=args.method,
                  base_weights=args.base_weights, opt=_opt(args), quiet=args.quiet)
     elif args.cmd == "get":
-        api.get(args.base, *args.deltas, out=args.out, dtype=args.dtype, quiet=args.quiet,
+        api.get(*args.packs, out=args.out, dtype=args.dtype, quiet=args.quiet,
                 strength=args.strength)
     elif args.cmd == "merge":
         try:
@@ -367,14 +406,18 @@ def _run(args):
         api.merge(args.base, *args.deltas, out=args.out, on=tuple(args.on), strength=strength,
                   quiet=args.quiet)
     elif args.cmd == "gguf":
-        api.gguf(args.base, *args.deltas, out=args.out, lora=args.lora,
+        api.gguf(*args.packs, out=args.out, lora=args.lora,
                  adapter_only=args.adapter_only,
                  llama_cpp=args.llama_cpp, quiet=args.quiet, strength=args.strength,
                  merge_type=args.merge_type)
+    elif args.cmd == "ollama":
+        api.ollama(*args.packs, name=args.name, strength=args.strength,
+                   merge_type=args.merge_type, keep=args.keep, llama_cpp=args.llama_cpp,
+                   quiet=args.quiet)
     elif args.cmd == "serve":
         from .serve import run as serve
-        serve(args.base, args.models, host=args.host, port=args.port, device=args.device,
-              api_key=args.api_key, quiet=args.quiet)
+        serve(None, args.models, host=args.host, port=args.port, device=args.device,
+              api_key=args.api_key, quiet=args.quiet, max_tokens=args.max_tokens)
     elif args.cmd == "search":
         found = api.search(args.pack, limit=args.limit)
         if args.json:
@@ -393,7 +436,7 @@ def _run(args):
                       + (f", {p['method']})" if p.get("method") else ")"))
             first = next((p["ref"] for p in found if p.get("kind") != "base pack"), None)
             if first:
-                print(f"\nget one:  deltapack pull {first}")
+                print(f"\ntry one:  deltapack chat {first}")
     elif args.cmd == "push":
         api.push(args.pack, args.repo, private=args.private, quiet=args.quiet)
     elif args.cmd == "pull":
@@ -405,9 +448,28 @@ def _run(args):
     elif args.cmd == "info":
         r = api.info(args.pack)
         print(json.dumps(r, indent=1)) if args.json else _print_info(r)
+    elif args.cmd == "doctor":
+        from .doctor import run as doctor
+        return doctor()
+    elif args.cmd == "list":
+        found = api.packs(args.folder)
+        if args.json:
+            print(json.dumps(found, indent=1))
+        elif not found:
+            print("no packs here or downloaded yet (try: deltapack search)")
+        else:
+            for where, title in (("here", f"in {os.path.abspath(args.folder)}:"),
+                                 ("downloaded", "downloaded from Hugging Face:")):
+                rows = [r for r in found if r["where"] == where]
+                if rows:
+                    print(title)
+                for r in rows:
+                    what = (f"base pack of {r['model'] or '?'}" if r["kind"] == "base pack"
+                            else f"delta -> {r['model'] or '?'}")
+                    print(f"  {r['ref']}  {what}  ({ui.size(r['bytes'])})")
     elif args.cmd == "chat":
         from .chat import run
-        run(args.base, args.deltas, args.prompt, args.system, args.max_new_tokens,
+        run(args.packs[0], args.packs[1:], args.prompt, args.system, args.max_new_tokens,
             args.temperature, args.device, args.strength)
     elif args.cmd == "measure":
         meths = tuple(x for x in args.methods.split(",") if x)

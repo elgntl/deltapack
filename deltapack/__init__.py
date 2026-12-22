@@ -7,10 +7,11 @@
 
 See README.md and SPEC.md.
 """
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
-__all__ = ["base", "make", "get", "gguf", "info", "load", "merge", "open", "pull", "push",
-           "search", "IntegrityError"]
+__all__ = ["base", "make", "get", "gguf", "info", "load", "merge", "ollama", "open", "packs",
+           "pull", "push", "search", "IntegrityError"]
 
-from .api import base, get, gguf, info, load, make, merge, open, pull, push, search  # noqa: E402
+from .api import (base, get, gguf, info, load, make, merge, ollama, open, packs,  # noqa: E402
+                  pull, push, search)
 from .pack import IntegrityError  # noqa: E402

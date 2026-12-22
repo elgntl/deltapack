@@ -29,9 +29,17 @@ model names in its form fields first.
 pip install "deltapack[torch]"
 ```
 
-`[torch]` adds PyTorch and transformers, which `chat` and `load` need. Without it,
-packing and rebuilding need only NumPy. `[gguf]` adds what the `gguf` export needs,
-and `[all]` adds everything, signing included.
+`[torch]` adds PyTorch and transformers, which `chat`, `serve` and `load` need.
+Without it, packing and rebuilding need only NumPy. `[gguf]` adds what the `gguf` and
+`ollama` exports need, and `[all]` adds everything, signing included. On Linux without
+an NVIDIA GPU, install the CPU build of PyTorch first; it is a much smaller download:
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+```
+
+`deltapack doctor` checks your setup (packages, GPU, Ollama, disk space) and prints the
+command that fixes anything missing.
 
 ## Quick start
 
@@ -226,21 +234,27 @@ for the new one.
 
 ## Sharing on Hugging Face
 
-`push` uploads a pack to a Hugging Face repo and lists it on the repo's model card.
-`pull` downloads a delta together with everything it goes on: the base pack, and any
+`push` uploads a pack to a Hugging Face repo, `you/<pack name>-deltapack` unless you
+name one, and writes the repo's model card: how to use it, what it goes on, and the
+original model's license and link. Anyone can then use it by name: `chat`, `get`,
+`serve`, `gguf` and `ollama` take `org/repo` wherever they take a pack file. Given a
+delta, they download it together with everything it goes on: the base pack, and any
 deltas in between. Each piece is found by its fingerprint, so a delta in your repo can
 build on a base pack in someone else's.
 
 ```bash
-huggingface-cli login                 # once, with a write token
-deltapack push Qwen2.5-0.5B-Instruct.mbp you/qwen-packs
-deltapack push Qwen2.5-0.5B-Instruct-abliterated-v3.mdp you/qwen-packs
+hf auth login                 # once, with a write token
+deltapack push Qwen2.5-0.5B-Instruct.mbp                       # -> you/Qwen2.5-0.5B-Instruct-deltapack
+deltapack push Qwen2.5-0.5B-Instruct-abliterated-v3.mdp        # -> you/Qwen2.5-0.5B-Instruct-abliterated-v3-deltapack
 
-deltapack pull you/qwen-packs/Qwen2.5-0.5B-Instruct-abliterated-v3.mdp   # anyone, later
+deltapack chat you/Qwen2.5-0.5B-Instruct-abliterated-v3-deltapack   # anyone, later
 ```
 
-`pull` prints the local paths and the `deltapack chat` command to run them. A card
-you wrote yourself keeps its text: `push` only adds tags and a table of the packs.
+The base pack is downloaded once and reused by every delta that goes on it, offline
+too. A base pack already on your computer (next to the delta, in the current folder,
+or downloaded before) is used instead of downloading it again. `deltapack list` shows
+the packs here and the ones downloaded; `pull` only downloads, and prints the paths.
+A card you wrote yourself keeps its text: `push` only updates its deltapack part.
 
 `search` lists the deltas on Hugging Face that go on a base pack you have, and the
 deltas that go on those:
@@ -255,14 +269,23 @@ looks for).
 
 ## Serving many fine-tunes from one model
 
-`serve` runs an OpenAI-compatible server. The base stays in memory once and each
-delta is a model name; a request for another model swaps in only the tensors that
-delta changes, and the weights are then bit-identical to loading that model alone.
+`serve` runs a chat page and an OpenAI-compatible server. The base stays in memory
+once and each delta is a model name; a request for another model swaps in only the
+tensors that delta changes, and the weights are then bit-identical to loading that model
+alone. Give it deltas (files or Hugging Face names) and it finds their base:
 
 ```bash
 pip install "deltapack[torch]"
-deltapack serve Qwen2.5-0.5B-Instruct.mbp abl=Qwen2.5-0.5B-Instruct-abliterated-v3.mdp py=python-lora.mdp
+deltapack serve abl=Qwen2.5-0.5B-Instruct-abliterated-v3.mdp py=python-lora.mdp
 ```
+
+Open http://localhost:8000/ to chat. Pick a model, turn its **strength** up or down,
+and **compare** two models' answers to the same message side by side, here the
+abliterated delta and the base model it was made from:
+
+![The chat page: a delta and its base answering side by side](https://raw.githubusercontent.com/elgntl/deltapack/main/docs/img/web-chat.png)
+
+From code, it is the OpenAI API:
 
 ```python
 from openai import OpenAI
@@ -271,20 +294,32 @@ r = client.chat.completions.create(model="abl", messages=[{"role": "user", "cont
 ```
 
 The models are `base`, `abl` and `py`; `/v1/chat/completions` and `/v1/completions`
-both stream with `"stream": true`. A chain is one name: `chat=instruct.mdp,abl.mdp`.
-Requests run one at a time, so this suits a few users or testing deltas side by side,
-not heavy traffic. `--api-key` (or `DELTAPACK_API_KEY`) requires a key; `--host
-0.0.0.0` opens it to your network.
+both stream with `"stream": true`. A request can scale a delta with
+`extra_body={"strength": 0.5}` (0 is the base model, 1 the delta as made). A chain is
+one name: `chat=instruct.mdp,abl.mdp`. Requests run one at a time, so this suits a
+few users or testing deltas side by side, not heavy traffic. `--api-key` (or
+`DELTAPACK_API_KEY`) requires a key, which the chat page asks for; `--host 0.0.0.0`
+opens it to your network, and `--max-tokens N` caps every reply.
 
 ## llama.cpp and Ollama
 
-`gguf` writes base + deltas as one GGUF file, ready for llama.cpp, Ollama, LM Studio
-and anything else that reads GGUF, plus an Ollama `Modelfile`:
+With [Ollama](https://ollama.com/download) running, one command adds a fine-tune to it:
 
 ```bash
 pip install "deltapack[gguf]"
-deltapack gguf Qwen2.5-0.5B-Instruct.mbp Qwen2.5-0.5B-Instruct-abliterated-v3.mdp -o qwen-abl.gguf
-ollama create qwen-abl -f qwen-abl.Modelfile
+deltapack ollama Qwen2.5-0.5B-Instruct-abliterated-v3.mdp     # a file, or a Hugging Face name
+ollama run qwen2.5-0.5b-instruct-abliterated-v3
+```
+
+It writes a GGUF file, adds it with `ollama create` (the name comes from the
+fine-tune; `--name` picks another, and `--strength 0.5` makes a `:strength-0.5` tag),
+and deletes the file, since Ollama keeps its own copy. Ollama uses the model's own chat
+template. To keep the file, add `--keep DIR`, or write it yourself: `gguf` writes base +
+deltas as one GGUF file for llama.cpp, Ollama, LM Studio and anything else that reads
+GGUF, plus an Ollama `Modelfile`:
+
+```bash
+deltapack gguf Qwen2.5-0.5B-Instruct-abliterated-v3.mdp -o qwen-abl.gguf
 ```
 
 There is no requantizing of the base: the pack's 4-bit numbers are copied straight
@@ -322,20 +357,26 @@ once (pinned version; `--llama-cpp DIR` uses a checkout).
 
 | Command | What it does |
 |---|---|
+| `deltapack chat PACK ...` | chat in the terminal |
+| `deltapack serve [NAME=]PACK ...` | chat page and OpenAI-compatible server, one model per delta |
+| `deltapack ollama PACK ...` | add to Ollama in one step |
+| `deltapack get PACK ... -o OUT` | rebuild as a model folder, or a 4-bit `.mbp` if `OUT` ends in `.mbp` |
+| `deltapack gguf PACK ... -o OUT.gguf` | one GGUF file for llama.cpp / Ollama |
 | `deltapack base MODEL` | 4-bit base pack (`.mbp`) from a folder or Hugging Face name |
-| `deltapack make BASE.mbp FINETUNE [--on DELTA ...]` | delta pack (`.mdp`) |
-| `deltapack get BASE.mbp [DELTA ...] -o OUT` | rebuild as a model folder, or a 4-bit `.mbp` if `OUT` ends in `.mbp` |
+| `deltapack make BASE FINETUNE [--on DELTA ...]` | delta pack (`.mdp`) |
+| `deltapack merge BASE DELTA DELTA ... -o OUT.mdp` | one delta from several (optional `--strength a,b`) |
 | `deltapack info PACK` | what a pack holds and what it goes on |
-| `deltapack chat BASE.mbp [DELTA ...]` | chat in the terminal |
-| `deltapack gguf BASE.mbp [DELTA ...] -o OUT.gguf` | one GGUF file for llama.cpp / Ollama |
-| `deltapack merge BASE.mbp DELTA DELTA ... -o OUT.mdp` | one delta from several (optional `--strength a,b`) |
-| `deltapack serve BASE.mbp [NAME=DELTA ...]` | OpenAI-compatible server, one model per delta |
-| `deltapack push PACK you/repo` | upload a pack to Hugging Face |
-| `deltapack pull org/repo/file.mdp` | download a delta and the base it goes on |
-| `deltapack search BASE.mbp` | find deltas on Hugging Face for a base pack |
+| `deltapack list` | packs here and downloaded |
+| `deltapack push PACK [you/repo]` | upload a pack to Hugging Face |
+| `deltapack search PACK` | find deltas on Hugging Face for a base pack |
+| `deltapack pull PACK` | only download a delta and the base it goes on |
+| `deltapack doctor` | check your setup |
 
-Packs on Hugging Face can be named directly: `org/repo/file.mdp`.
-`deltapack -h` and `deltapack COMMAND -h` list every option.
+A `PACK` is a `.mbp`/`.mdp` file or a pack on Hugging Face (`org/repo`, or
+`org/repo/file.mdp` for a repo with several). `PACK ...` is a delta alone (its base is
+found by itself) or a base pack and deltas, in order. `--strength X` (`chat`, `serve`
+requests, `get`, `gguf`, `ollama`) scales the last delta. `deltapack -h` and
+`deltapack COMMAND -h` list every option.
 
 ### Which method?
 

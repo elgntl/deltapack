@@ -2,11 +2,14 @@
 
 - A model: a local directory / .safetensors file, or a repo id such as
   "Qwen/Qwen2.5-0.5B-Instruct" (optionally "repo@revision").
-- A pack: a local .mbp/.mdp file, or "org/repo/path/file.mdp" on the Hub.
+- A pack: a local .mbp/.mdp file, "org/repo/path/file.mdp" on the Hub, or
+  "org/repo" for a repo that holds one delta (or one base pack).
+- Under a delta, the packs it goes on are found by fingerprint (resolve): next
+  to it, in the current folder, among downloaded packs, then on the Hub.
 
 Only weights (*.safetensors) and the small model files are downloaded, into the
 normal Hugging Face cache. A token is used only if one is already configured
-(HF_TOKEN or `huggingface-cli login`); deltapack never asks for one.
+(HF_TOKEN or `hf auth login`); deltapack never asks for one.
 """
 from __future__ import annotations
 
@@ -17,6 +20,7 @@ from .files import SUFFIXES
 
 REPO = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+$")
 HUB_FILE = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+/(.+\.(mbp|mdp))$")
+PACK_EXT = (".mbp", ".mdp")
 
 
 def _hub():
@@ -48,7 +52,7 @@ def model(path_or_id: str, log=None) -> str:
         path = hub.snapshot_download(repo, revision=rev or None, allow_patterns=patterns)
     except hub.errors.RepositoryNotFoundError:
         raise ValueError(f"{repo}: not found on Hugging Face (private models need "
-                         "`huggingface-cli login` first)") from None
+                         "`hf auth login` first)") from None
     if not any(f.endswith(".safetensors") for f in os.listdir(path)):
         raise ValueError(f"{path_or_id}: no .safetensors weights in this repo "
                          "(older .bin checkpoints are not supported)")
@@ -68,6 +72,145 @@ def pack(path_or_id: str, log=None) -> str:
     if log:
         log(f"downloading {path_or_id} from Hugging Face")
     return hub.hf_hub_download(repo, m.group(1))
+
+
+# ---------- packs by name: fetch / resolve / cached ------------------------------
+
+def _cache_dir() -> str:
+    try:
+        from huggingface_hub import constants
+        return constants.HF_HUB_CACHE
+    except ImportError:
+        return os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
+
+
+def cached_packs() -> list[tuple[str, str]]:
+    """Packs downloaded from the Hub: [('org/repo/file', local path)], one per file
+    (the newest snapshot's)."""
+    import glob
+    out = {}
+    for d in glob.glob(os.path.join(_cache_dir(), "models--*--*", "snapshots", "*")):
+        repo = os.path.basename(os.path.dirname(os.path.dirname(d)))[len("models--"):]
+        repo = repo.replace("--", "/", 1)
+        for root, _, files in os.walk(d):
+            for f in files:
+                if f.endswith(PACK_EXT):
+                    p = os.path.join(root, f)
+                    ref = f"{repo}/{os.path.relpath(p, d).replace(os.sep, '/')}"
+                    if os.path.exists(p) and (ref not in out or
+                                              os.path.getmtime(p) > os.path.getmtime(out[ref])):
+                        out[ref] = p
+    return sorted(out.items())
+
+
+def _repo_packs(repo: str) -> list[str]:
+    """The pack files in a Hub repo; from the download cache when offline."""
+    _hub()                                     # a clear error if the client is missing
+    try:
+        files = _api().list_repo_files(repo)
+    except Exception as e:
+        if type(e).__name__ in ("RepositoryNotFoundError", "GatedRepoError"):
+            raise ValueError(f"{repo}: not found on Hugging Face (private repos need "
+                             "`hf auth login` first)") from None
+        files = [r[len(repo) + 1:] for r, _ in cached_packs() if r.startswith(repo + "/")]
+        if not files:
+            raise ValueError(f"{repo}: can't reach Hugging Face ({type(e).__name__}) and "
+                             "nothing from this repo was downloaded before") from None
+    return sorted(f for f in files if f.endswith(PACK_EXT))
+
+
+def fetch(ref: str, log=None) -> tuple[str, str | None]:
+    """One pack, named any way -> (local path, the Hub repo it came from or None).
+    'org/repo' means the repo's one delta (or, with no delta, its one base pack)."""
+    if os.path.isfile(ref):
+        return ref, None
+    if os.path.isdir(ref):
+        raise ValueError(f"{ref} is a folder: give a .mbp or .mdp file (to make a base pack "
+                         f"from a model folder: deltapack base {ref})")
+    m = HUB_FILE.match(ref)
+    if m:
+        return pack(ref, log), ref[: -len(m.group(1)) - 1]
+    if ref.endswith(PACK_EXT) or not REPO.match(ref):
+        raise ValueError(f"{ref}: no such file (a pack on Hugging Face is written "
+                         "'org/repo' or 'org/repo/file.mdp')")
+    packs = _repo_packs(ref)
+    pick = [p for p in packs if p.endswith(".mdp")] or packs
+    if not pick:
+        raise ValueError(f"{ref} has no deltapack packs. If it is a model, make a base pack "
+                         f"from it with: deltapack base {ref}")
+    if len(pick) > 1:
+        raise ValueError(f"{ref} holds {len(pick)} packs; name one: "
+                         + ", ".join(f"{ref}/{p}" for p in pick))
+    return pack(f"{ref}/{pick[0]}", log), ref
+
+
+_ROOTS: dict = {}
+
+
+def out_root(path: str) -> str | None:
+    """The root of the model a pack makes (a base pack's own, a delta's output)."""
+    from . import pack as P
+    from . import st
+    key = (os.path.abspath(path), os.path.getmtime(path))
+    if key not in _ROOTS:
+        try:
+            m = st.SafeFile(path).metadata
+            _ROOTS[key] = m.get("root_sha256") if m.get("format") == P.MBP \
+                else m.get("root_sha256_out")
+        except Exception:
+            _ROOTS[key] = None
+    return _ROOTS[key]
+
+
+def find_local(root: str, dirs=()) -> str | None:
+    """A pack on this computer that makes `root`: in `dirs`, then among downloads."""
+    seen = set()
+    for d in dirs:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for f in names:
+            p = os.path.abspath(os.path.join(d, f))
+            if f.endswith(PACK_EXT) and p not in seen and os.path.isfile(p):
+                seen.add(p)
+                if out_root(p) == root:
+                    return p
+    for _, p in cached_packs():
+        if out_root(p) == root:
+            return p
+    return None
+
+
+def resolve(refs, log=None) -> list[str]:
+    """Packs named any way -> local paths, base first. When the first is a delta,
+    the packs under it (its base, and any deltas it goes on) are added, found by
+    fingerprint: next to it, in the current folder, among downloaded packs, then
+    on the Hub."""
+    from . import pack as P
+    from . import st
+    refs = list(refs)
+    if not refs:
+        raise ValueError("no pack given")
+    got = [fetch(r, log) for r in refs]
+    path, repo = got[0]
+    below = []
+    for _ in range(P.MAX_LAYERS + 64):
+        meta = st.SafeFile(path).metadata
+        if meta.get("format") != P.MDP:
+            return below[::-1] + [p for p, _ in got]
+        root = meta["base_root_sha256"]
+        local = find_local(root, [os.path.dirname(os.path.abspath(path)), os.getcwd()])
+        if local:
+            path = local
+        else:
+            ref = _find_root(root, repo, log, meta.get("parent_id"))
+            path = pack(ref, log)
+            repo = ref[: -len(HUB_FILE.match(ref).group(1)) - 1]
+        if log:
+            log(f"goes on: {path}")
+        below.append(path)
+    raise ValueError(f"{refs[0]}: chain too long")
 
 
 # ---------- push / pull ----------------------------------------------------------
@@ -115,33 +258,60 @@ def _read_card(repo: str) -> str | None:
 
 
 def _card(repo: str, packs: dict, old: str | None) -> str:
-    """A model card: YAML header with tags (merged into an existing card's), and a
-    table of the repo's packs. A card the user wrote keeps its text; only the
-    deltapack part (between markers) is replaced."""
+    """A model card: YAML header with tags (merged into an existing card's), how to
+    use the packs, and a table of them. A card the user wrote keeps its text; only
+    the deltapack part (between markers) is replaced."""
     import json
+    from .ui import size
     tags = {TAG}
-    base_models = set()
+    sources, licenses = set(), set()
     for p in packs.values():
         tags.add(root_tag(p["root"]))
         if p.get("needs_root"):
             tags.add(on_tag(p["needs_root"]))
-        if p.get("goes_on") and REPO.match(p["goes_on"]):
-            base_models.add(p["goes_on"])
-        elif p.get("model") and p["kind"] == "base pack" and REPO.match(p["model"]):
-            base_models.add(p["model"])
-    rows = ["| file | what it is | how to use |", "|---|---|---|"]
-    for name, p in sorted(packs.items()):
-        if p["kind"] == "base pack":
-            what = f"4-bit base pack of `{p.get('model', '?')}`"
-            use = f"`deltapack chat {repo}/{name}`"
-        else:
-            what = f"delta: `{p.get('goes_on', '?')}` → `{p.get('model', '?')}`"
-            use = f"`deltapack pull {repo}/{name}`"
-        rows.append(f"| `{name}` | {what} | {use} |")
+        if p.get("model") and REPO.match(p["model"]):
+            sources.add(p["model"])
+        if p.get("license"):
+            licenses.add(p["license"])
+    names = sorted(packs)
+    deltas = [n for n in names if packs[n]["kind"] != "base pack"]
+    one = len(names) == 1
+    ref = repo if one else f"{repo}/{(deltas or names)[0]}"
+    lines = []
+    if one and deltas:
+        p = packs[names[0]]
+        lines.append(f"A [deltapack](https://github.com/elgntl/deltapack) delta: "
+                     f"`{p.get('model', '?')}` as a {size(p.get('bytes', 0))} change to the 4-bit "
+                     f"base pack of `{p.get('goes_on', '?')}`. deltapack downloads the base "
+                     "pack once and every fine-tune of it as a small delta.")
+    elif one:
+        p = packs[names[0]]
+        lines.append(f"The 4-bit [deltapack](https://github.com/elgntl/deltapack) base pack of "
+                     f"`{p.get('model', '?')}`. Fine-tunes of it ship as small deltas that "
+                     f"go on this pack: `deltapack search {repo}` lists them.")
+    else:
+        lines.append("Packs for [deltapack](https://github.com/elgntl/deltapack): a 4-bit base "
+                     "pack is downloaded once, and each fine-tune of it as a small delta.")
+    lines += ["", "```bash", 'pip install "deltapack[torch]"',
+              f"deltapack chat {ref}" + ("            # downloads the base it goes on too"
+                                          if deltas else ""),
+              f"deltapack get {ref} -o model/    # a normal Hugging Face model folder",
+              f"deltapack ollama {ref}          # into Ollama", "```", ""]
+    rows = ["| file | what it is | size |", "|---|---|---|"]
+    for name in names:
+        p = packs[name]
+        what = (f"4-bit base pack of `{p.get('model', '?')}`" if p["kind"] == "base pack"
+                else f"delta: `{p.get('goes_on', '?')}` → `{p.get('model', '?')}`")
+        rows.append(f"| `{name}` | {what} | {size(p['bytes']) if p.get('bytes') else '?'} |")
+    lic = (f", under its license ({', '.join(sorted(licenses))})" if licenses else
+           ", under its license")
+    owners = ", ".join(f"`{m}`" for m in sorted(sources)) or "the original model"
     block = (f"{CARD_START}\n{json.dumps(packs, indent=1, sort_keys=True)}\n{CARD_END}\n"
-             "## deltapack packs\n\n" + "\n".join(rows) + "\n\n"
-             "Made with [deltapack](https://github.com/elgntl/deltapack). `deltapack pull` "
-             "downloads a delta together with the base it goes on.\n<!-- deltapack:end -->\n")
+             "## Use it\n\n" + "\n".join(lines) + "\n".join(rows) + "\n\n"
+             f"The weights are those of {owners}{lic}. Made with "
+             "[deltapack](https://github.com/elgntl/deltapack): its packs check every tensor "
+             "against hashes, and a delta only goes on the exact base pack it was made for.\n"
+             "<!-- deltapack:end -->\n")
     head, body = {}, ""
     if old:
         if old.startswith("---\n"):
@@ -157,8 +327,11 @@ def _card(repo: str, packs: dict, old: str | None) -> str:
     old_tags = head.get("tags") or []
     head["tags"] = sorted(set(old_tags) | tags)
     head.setdefault("library_name", TAG)
-    if base_models and "base_model" not in head:
-        head["base_model"] = sorted(base_models)
+    if sources and "base_model" not in head:
+        head["base_model"] = sorted(sources)
+        head["base_model_relation"] = "quantized"
+    if len(licenses) == 1 and "license" not in head:
+        head["license"] = next(iter(licenses))
     if not body.strip():
         body = f"# {repo.split('/')[-1]}\n\n"
     return "---\n" + _yaml_dump(head) + "---\n\n" + body.rstrip("\n") + "\n\n" + block
@@ -188,23 +361,51 @@ def _yaml_dump(d: dict) -> str:
         return "\n".join(out) + "\n"
 
 
-def push(path: str, repo: str, private: bool = False, log=None) -> str:
-    """Upload a pack to a Hugging Face model repo (made if needed) and update its
-    card. Needs a token with write access (HF_TOKEN or `huggingface-cli login`)."""
+def _license(model: str) -> str | None:
+    """The license on a Hub model's card ('apache-2.0', ...), if it has one."""
+    if not model or not REPO.match(model):
+        return None
+    try:
+        cd = getattr(_api().model_info(model), "card_data", None)
+        cd = cd.to_dict() if hasattr(cd, "to_dict") else (cd or {})
+        return cd.get("license_name") if cd.get("license") == "other" and \
+            cd.get("license_name") else cd.get("license")
+    except Exception:
+        return None
+
+
+def default_repo(path: str) -> str:
+    """'<your user name>/<pack name>-deltapack'."""
+    try:
+        user = _api().whoami()["name"]
+    except Exception:
+        raise ValueError("give a repo name (you/name), or log in first so it can be your user "
+                         "name: `hf auth login` or HF_TOKEN") from None
+    return f"{user}/{os.path.splitext(os.path.basename(path))[0]}-deltapack"
+
+
+def push(path: str, repo: str | None = None, private: bool = False, log=None) -> str:
+    """Upload a pack to a Hugging Face model repo (made if needed; default
+    '<you>/<pack name>-deltapack') and update its card. Needs a token with write
+    access (HF_TOKEN or `hf auth login`)."""
     from . import api as A
+    repo = repo or default_repo(path)
     if not REPO.match(repo):
         raise ValueError(f"{repo}: not a Hugging Face repo name like 'you/my-deltas'")
     i = A.info(path)
     name = os.path.basename(path)
     meta = {k: i[k] for k in ("kind", "model", "goes_on", "root", "needs_root", "bytes", "method")
             if i.get(k) is not None}
+    lic = _license(i.get("model", ""))
+    if lic:
+        meta["license"] = lic
     hf = _api()
     try:
         hf.create_repo(repo, private=private, exist_ok=True)
     except Exception as e:
         if "401" in str(e) or "403" in str(e) or "token" in str(e).lower():
             raise ValueError("Hugging Face refused: log in with a write token first "
-                             "(`huggingface-cli login`, or set HF_TOKEN)") from None
+                             "(`hf auth login`, or set HF_TOKEN)") from None
         raise
     if log:
         log(f"uploading {name} to {repo}")
@@ -219,7 +420,7 @@ def push(path: str, repo: str, private: bool = False, log=None) -> str:
     return f"{repo}/{name}"
 
 
-def _find_root(root: str, near: str | None, log=None) -> str:
+def _find_root(root: str, near: str | None, log=None, label: str | None = None) -> str:
     """A Hub pack 'org/repo/file' whose output root is `root`: in `near` first,
     then in any repo tagged with that root."""
     repos = [near] if near else []
@@ -232,9 +433,12 @@ def _find_root(root: str, near: str | None, log=None) -> str:
         for name, p in _card_packs(_read_card(r) or "").items():
             if p.get("root") == root:
                 return f"{r}/{name}"
-    raise ValueError(f"no pack on Hugging Face makes root {root[:16]}… (looked in "
-                     f"{', '.join(repos) or 'repos tagged ' + root_tag(root)}); "
-                     "download the base yourself and give it first")
+    hint = (f" If it is the base pack of {label}, `deltapack base {label}` remakes it "
+            "(with the deltapack version that made the delta)." if label and REPO.match(label)
+            else "")
+    raise ValueError(f"the pack this delta goes on (root {root[:16]}…) is not on this computer "
+                     f"or on Hugging Face (looked in {', '.join(repos) or 'repos tagged ' + root_tag(root)}"
+                     "); give it first, e.g. deltapack chat BASE.mbp DELTA.mdp." + hint)
 
 
 def _list(filter: str, limit: int, sort: str | None = None) -> list[str]:
@@ -290,20 +494,4 @@ def search(ref: str | None = None, limit: int = 50, depth: int = 3) -> list[dict
 def pull(ref: str, log=None) -> list[str]:
     """Download a Hub pack and everything under it (its base and any deltas it goes
     on). Returns local paths, base first, ready for get / chat / open."""
-    from . import pack as P
-    from . import st
-    m = HUB_FILE.match(ref)
-    if not m:
-        raise ValueError(f"{ref}: give a pack on Hugging Face as 'org/repo/file.mdp'")
-    chain = []
-    cur = ref
-    for _ in range(P.MAX_LAYERS + 64):
-        local = pack(cur, log)
-        chain.append(local)
-        meta = st.SafeFile(local).metadata
-        if meta.get("format") == P.MDP:
-            repo = cur[: -len(HUB_FILE.match(cur).group(1)) - 1]
-            cur = _find_root(meta["base_root_sha256"], repo, log)
-            continue
-        return chain[::-1]
-    raise ValueError(f"{ref}: chain too long")
+    return resolve([ref], log)

@@ -26,7 +26,7 @@ def pip(*args):
 
 if not os.environ.get("DELTAPACK_SKIP_INSTALL"):
     # from PyPI, or straight from GitHub if this version isn't on PyPI yet
-    if not pip("deltapack[{extras}]>=0.4.0"{pkgs}):
+    if not pip("deltapack[{extras}]>=0.5.0"{pkgs}):
         pip("deltapack[{extras}] @ git+https://github.com/{REPO}"{pkgs})
 
 import deltapack as dp
@@ -205,9 +205,10 @@ if not (save_to_google_drive or download_to_this_computer):
     print("tick a box above and run this cell again to save", os.path.basename(delta))'''),
     code('''# @title Share on Hugging Face { display-mode: "form" }
 # @markdown Needs a Hugging Face **write** token: add it in Colab's 🔑 Secrets panel as `HF_TOKEN`
-# @markdown (or paste it when asked). Others can then run `deltapack pull your-name/repo/file.mdp`.
+# @markdown (or paste it when asked). Each pack gets its own repo, `your-name/<pack name>-deltapack`,
+# @markdown unless you name one below; then anyone can run `deltapack chat your-name/<repo>`.
 share = False  # @param {type:"boolean"}
-hf_repo = "your-name/my-deltas"  # @param {type:"string"}
+hf_repo = ""  # @param {type:"string"}
 if share:
     token = None
     try:
@@ -218,9 +219,9 @@ if share:
     from huggingface_hub import login
     login(token=token) if token else login()
     for p in (base, delta):
-        print("pushed", dp.push(p, hf_repo))
+        dp.push(p, hf_repo or None)
 else:
-    print("tick 'share' and set hf_repo, then run this cell again")'''),
+    print("tick 'share', then run this cell again")'''),
     md("""
 ## What next
 
