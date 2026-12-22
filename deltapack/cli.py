@@ -110,6 +110,23 @@ def _simple_commands(sub):
                         "others as stored)")
     g.add_argument("-q", "--quiet", action="store_true")
 
+    gg = sub.add_parser("gguf", help="export to GGUF for llama.cpp and Ollama (no requantizing)",
+                        description="Write base + deltas as one GGUF file (Q4_0) and an Ollama "
+                                    "Modelfile. The base's 4-bit codes are copied exactly; "
+                                    "tensors the deltas change with layers on top are merged "
+                                    "and requantized. Supports Llama and Qwen2/Qwen3 models.")
+    gg.add_argument("base", help="base pack (.mbp)")
+    gg.add_argument("deltas", nargs="*", metavar="DELTA", help="delta packs, in order")
+    gg.add_argument("-o", "--out", required=True, help="output file (.gguf)")
+    gg.add_argument("--lora", action="store_true",
+                    help="keep low-rank layers exact in OUT.lora.gguf, for llama.cpp's --lora")
+    gg.add_argument("--adapter-only", action="store_true",
+                    help="write only that adapter (for a delta made only of low-rank layers)")
+    gg.add_argument("--llama-cpp", metavar="DIR",
+                    help="a llama.cpp checkout to take the converter from (default: a "
+                         "pinned copy, downloaded once)")
+    gg.add_argument("-q", "--quiet", action="store_true")
+
     i = sub.add_parser("info", help="show what a pack holds")
     i.add_argument("pack")
     i.add_argument("--json", action="store_true", help="print JSON")
@@ -261,6 +278,10 @@ def _run(args):
                  base_weights=args.base_weights, opt=_opt(args), quiet=args.quiet)
     elif args.cmd == "get":
         api.get(args.base, *args.deltas, out=args.out, dtype=args.dtype, quiet=args.quiet)
+    elif args.cmd == "gguf":
+        api.gguf(args.base, *args.deltas, out=args.out, lora=args.lora,
+                 adapter_only=args.adapter_only,
+                 llama_cpp=args.llama_cpp, quiet=args.quiet)
     elif args.cmd == "info":
         r = api.info(args.pack)
         print(json.dumps(r, indent=1)) if args.json else _print_info(r)

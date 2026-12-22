@@ -16,7 +16,8 @@ pip install "deltapack[torch]"
 ```
 
 `[torch]` adds PyTorch and transformers, which `chat` and `load` need. Without it,
-packing and rebuilding need only NumPy. Use `[all]` to add signing as well.
+packing and rebuilding need only NumPy. `[gguf]` adds what the `gguf` export needs,
+and `[all]` adds everything, signing included.
 
 ## Quick start
 
@@ -128,6 +129,38 @@ rounding. Base pack + delta is as close to the adapter on the original model as 
 on other deltas with `--on`. DoRA and bias-training adapters are refused, because
 they can't be stored exactly.
 
+## llama.cpp and Ollama
+
+`gguf` writes base + deltas as one GGUF file, ready for llama.cpp, Ollama, LM Studio
+and anything else that reads GGUF, plus an Ollama `Modelfile`:
+
+```bash
+pip install "deltapack[gguf]"
+deltapack gguf Qwen2.5-0.5B-Instruct.mbp Qwen2.5-0.5B-Instruct-abliterated-v3.mdp -o qwen-abl.gguf
+ollama create qwen-abl -f qwen-abl.Modelfile
+```
+
+There is no requantizing of the base: the pack's 4-bit numbers are copied straight
+into GGUF's `Q4_0` type, so every one of them is identical. Only tensors that a delta
+changes with a low-rank update on top are merged and requantized. With `--lora`, those
+updates stay exact instead, in a separate `qwen-abl.lora.gguf` for llama.cpp's `--lora`
+(Ollama no longer loads LoRA adapters). `--adapter-only` writes just that small file,
+so one base GGUF can serve many deltas.
+
+Tested on Qwen2.5-0.5B-Instruct (llama.cpp perplexity, WikiText-2, 30 × 512 tokens):
+
+| | llama.cpp | deltapack (same weights) |
+|---|---|---|
+| base pack | 18.80 | 18.72 |
+| + abliterated delta, merged file | 19.22 | 19.16 |
+| + abliterated delta, `--lora` adapter (354 KB) | 19.24 | 19.16 |
+| + Python LoRA delta, `--lora` adapter (17.6 MB) | 18.92 | 18.85 |
+
+The small, even gap is llama.cpp's own 8-bit activation math. In Ollama, the base file
+refuses a lock-picking question and the merged abliterated file answers it. Llama and Qwen2/Qwen3 models are supported.
+Settings and the tokenizer come from llama.cpp's own converter, which `gguf` downloads
+once (pinned version; `--llama-cpp DIR` uses a checkout).
+
 ## Commands
 
 | Command | What it does |
@@ -137,6 +170,7 @@ they can't be stored exactly.
 | `deltapack get BASE.mbp [DELTA ...] -o OUT` | rebuild as a model folder, or a 4-bit `.mbp` if `OUT` ends in `.mbp` |
 | `deltapack info PACK` | what a pack holds and what it goes on |
 | `deltapack chat BASE.mbp [DELTA ...]` | chat in the terminal |
+| `deltapack gguf BASE.mbp [DELTA ...] -o OUT.gguf` | one GGUF file for llama.cpp / Ollama |
 
 Packs on Hugging Face can be named directly: `org/repo/file.mdp`.
 `deltapack -h` and `deltapack COMMAND -h` list every option.
