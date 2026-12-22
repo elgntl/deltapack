@@ -11,6 +11,7 @@ anywhere a pack is asked for, a local file or "org/repo/file.mdp" works.
 """
 from __future__ import annotations
 
+import builtins
 import json
 import os
 import shutil
@@ -75,6 +76,20 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
     parent = open(base, *on, quiet=quiet)
     ft = hub.model(finetune, log)
     out = out or _name(finetune) + ".mdp"
+    from . import lora
+    if lora.is_adapter(ft):
+        with builtins.open(os.path.join(ft, "adapter_config.json")) as f:
+            cfg = json.load(f)
+        want, have = cfg.get("base_model_name_or_path", ""), P._label(parent)
+        if want and _name(want) != _name(have):
+            say(f"warning: this adapter was trained on {want}, but the base is {have}", quiet)
+        bar = Progress("delta pack (LoRA adapter)", quiet)
+        meta = lora.pack_lora(parent, ft, out, target_id=_ref(finetune), parent_id=have,
+                              progress=bar)
+        counts = json.loads(meta.get("kinds", "{}"))
+        mix = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
+        bar.done(f"{out}  {size(file_size(out))}  ({mix})")
+        return out
     bw = base_weights or _parent_weights(parent)
     if method != "grid4" and not bw:
         if method != "auto":
