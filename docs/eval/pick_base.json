@@ -1,0 +1,52 @@
+{
+ "recommended_base": "models/Qwen__Qwen2.5-0.5B-Instruct",
+ "candidates": [
+  {
+   "base": "models/Qwen__Qwen2.5-0.5B",
+   "total_delta_bytes": 240267079.68000013,
+   "mean_update_kept": 0.828479974743209,
+   "deltas": {
+    "models/Qwen__Qwen2.5-0.5B-Instruct": 80089026.56000005,
+    "models/huihui-ai__Qwen2.5-0.5B-Instruct-abliterated-v3": 80089026.56000005,
+    "models/Nanthasit__sakthai-context-0.5b-merged-v4": 80089026.56000005
+   }
+  },
+  {
+   "base": "models/Qwen__Qwen2.5-0.5B-Instruct",
+   "total_delta_bytes": 97848770.56000005,
+   "mean_update_kept": 0.9421406753525337,
+   "deltas": {
+    "models/Qwen__Qwen2.5-0.5B": 80089026.56000005,
+    "models/huihui-ai__Qwen2.5-0.5B-Instruct-abliterated-v3": 347392.0,
+    "models/Nanthasit__sakthai-context-0.5b-merged-v4": 17412352.0
+   }
+  },
+  {
+   "base": "models/huihui-ai__Qwen2.5-0.5B-Instruct-abliterated-v3",
+   "total_delta_bytes": 98158018.56000005,
+   "mean_update_kept": 0.9422228564566332,
+   "deltas": {
+    "models/Qwen__Qwen2.5-0.5B": 80089026.56000005,
+    "models/Qwen__Qwen2.5-0.5B-Instruct": 347392.0,
+    "models/Nanthasit__sakthai-context-0.5b-merged-v4": 17721600.0
+   }
+  },
+  {
+   "base": "models/Nanthasit__sakthai-context-0.5b-merged-v4",
+   "total_delta_bytes": 115222978.56000005,
+   "mean_update_kept": 0.9427714763840597,
+   "deltas": {
+    "models/Qwen__Qwen2.5-0.5B": 80089026.56000005,
+    "models/Qwen__Qwen2.5-0.5B-Instruct": 17412352.0,
+    "models/huihui-ai__Qwen2.5-0.5B-Instruct-abliterated-v3": 17721600.0
+   }
+  }
+ ],
+ "sample_rows": 0.25,
+ "options": {
+  "energy": 0.99,
+  "max_rank": 64,
+  "outliers": 0.01,
+  "seed": 0
+ }
+}

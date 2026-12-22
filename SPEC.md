@@ -1,0 +1,299 @@
+# Model Delta — Specification v1
+
+Status: draft v1.4 (2026-12-22): delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+
+## 1. What it is
+
+A distribution and serving format for **collections of fine-tunes of one base model**.
+
+```
+base pack (.mbp, once)  +  delta pack (.mdp, per fine-tune)  →  fine-tune
+```
+
+It is a *collection* format. For a single model it loses slightly to plain 4-bit
+(≈0.9×). It wins from two fine-tunes up. Every published number states this.
+
+What it is not: a way to beat ~4× on one dense model; a generator; DRM; a
+compressor for API-only models.
+
+## 2. Key decisions (changed from v0)
+
+| # | Decision | Why |
+|---|---|---|
+| D1 | Deltas are defined against the **dequantized 4-bit base pack**, not the fp16 base. Each delta pins one exact base pack by its root hash. | Reconstruction targets what the user actually has on disk. |
+| D2 | **Shared-grid patch deltas**: the fine-tune is quantized *on the base's grid* (same group scales); the delta is the integer code difference `ΔQ = codes(F) − codes(B)`. | Mostly zeros → compresses well; apply is an exact integer add; result is a normal 4-bit model (1× VRAM, no re-quantization); output bytes are identical on every machine. |
+| D3 | The delta never stores the base's quantization error `B − deq(Q(B))`. | That term is dense, ~one rounding step, often larger than a LoRA update. Storing it would collapse compression. |
+| D4 | Groups where the fine-tune leaves the base grid's range use an **escape**: new scale + full codes for that group. | Correctness without giving up the common case. |
+| D5 | **Adapter deltas** (low-rank `A, B`) are re-fit against `deq(Q(B))` (LoftQ-style): minimize `‖(F − deq(Q(B)) − A·B)·X‖`. | Fixes the QLoRA base-mismatch drift; zero runtime cost. |
+| D6 | Integrity = **exact hashes of stored bytes** (per tensor + root). Behaviour fingerprint = **top-k token IDs** on fixed prompts, compared with tolerance, never a hash of logits. | Logits are not bit-reproducible across GPUs/kernels; stored bytes are. |
+| D7 | "Bit-exact" means **deterministic decode** (same output bytes everywhere). Only `raw` is lossless w.r.t. the original fine-tune. | Lossy modes cannot round-trip exactly. |
+| D8 | Container = **safetensors-compatible layout** with JSON metadata; no pickle. | mmap, zero-copy, existing tooling. |
+| D9 | **No delta chains** in v1: a delta always targets a base pack. | No error accumulation; trivial lookup. |
+| D10 | Sparse indices are coded as a **bitmask** (1 bit/weight) + values, then entropy-coded; never raw int32 indices. | int32 indices only beat dense fp16 below ~40% density. |
+
+## 3. Numeric definitions (normative)
+
+All decode math is integer or a single IEEE rounding. The NumPy reference
+decoder in `modeldelta/` is the source of truth; faster decoders must match it
+byte for byte.
+
+### 3.1 Base quantization (`q4g`)
+
+For a float tensor `W` of shape `[out, in]`, group size `G` (default 64)
+along `in` (`in % G == 0`; otherwise the tensor is stored `raw`).
+A tensor of rank > 2 (a conv kernel `[out, in, kh, kw]`) is coded through its
+**matrix view** `[out, in·kh·kw]` (row-major flatten; v1.3). Every method, digest
+input and stream works on the view; the metadata `shape` stays the true shape,
+and so does the shape bound into the digest. A conv lowrank delta exports as a
+PEFT conv LoRA (`lora_A` = `V` as `[r, in, kh, kw]`, `lora_B` = `U` as `[out, r, 1, 1]`).
+
+```
+amax  = max |W[group]|                      (computed in fp32)
+s     = fp16( amax / 7 )                    (s == 0 → s = 1, all codes 0)
+q     = clip( round_half_even( fp32(W) / fp32(s) ), -8, 7 )   int8 storage
+deq   = fp16( fp32(q) * fp32(s) )           single multiply, single rounding
+```
+
+Rank-0/1 tensors, non-float tensors and tensors whose view `in` is not divisible
+by `G` (e.g. SD's `conv_in`, `4·3·3 = 36`) are stored `raw` in their original dtype.
+
+### 3.2 Shared-grid delta (`grid4`)
+
+Given base codes `qB`, scales `s`, and fine-tune `F`:
+
+```
+qF_raw = round_half_even( fp32(F) / fp32(s) )
+in-range group  (all qF_raw in [-8, 7]):   ΔQ = qF_raw − qB         (int8, in [-15, 15])
+escape group    (any outside):             new scale s' per 3.1 on F's group,
+                                           new codes q' stored whole for that group
+```
+
+Apply: `q = qB + ΔQ` (in-range groups), `q = q', s = s'` (escape groups).
+Result is again a `q4g` tensor.
+
+Rounding mode is round-to-nearest in v1. Calibrated rounding (GPTQ-style error
+feedback on the shared grid, §5) is a Phase 2 encoder option; it changes only
+the encoder, never the decoder.
+
+### 3.3 Payload coding
+
+Per tensor: `mask` = packed bitmask of nonzero `ΔQ`; `vals` = nonzero `ΔQ` as
+int8; `esc` = escape group indices (int32), scales (fp16), codes (int8).
+Each stream is compressed with **lzma (xz)** by default, or zlib (`--codec`).
+Streams identify themselves by magic bytes, so decoders need no flag; every
+decompression is capped at the stream's maximum legal size.
+
+Measured on a real merged-LoRA delta: lzma is 8.4% smaller than zlib, and the
+order-0 entropy bound is only 12% below zlib; conditioning on the base code
+adds < 1%. A dedicated context coder is therefore worth ~1.1×, not the 1.3–1.8×
+estimated in v0, and is deferred.
+
+Other tensor kinds: `raw` (original dtype bytes, used for norms, new tokens,
+shape mismatches); `same` (identical to base, no payload); `lowrank` and
+`sign1` (§3.4).
+
+### 3.4 Delta methods (user-selectable, `--method`)
+
+| Method | Result | Stored per tensor | Size | Serving |
+|---|---|---|---|---|
+| `grid4` | plain `q4g` tensor | ΔQ codes + escapes (§3.2) | data-dependent | patch mode, zero runtime cost |
+| `lowrank` | `q4g+lowrank` | `U` fp16 `[out, r]`, `V` fp16 `[r, in]` | `2r(out+in)` bytes | adapter: `y = deq(W)x + U(Vx)` |
+| `sign1` | `q4g+sign1` | sign bits, fp16 scale per row, optional exact outliers | ~1 bit/weight; ~1.3 with 1% outliers | adapter: `y = deq(W)x + Δ̂x` |
+| `auto` | per tensor | v1.3: `lowrank` when the `energy` target is reachable within `max_rank` (`sign1` if that lowrank would cost > 8× `sign1`); `grid4` when it is not | | |
+
+`lowrank`, `sign1` and `auto` encode the **true** update `Δ = F − B` and need
+the original base weights at pack time (`--base-weights`); the base's own
+quantization error is never shipped (D3). Tensors bit-identical to the base are
+shipped as `same` (no payload).
+
+**lowrank**: rank `r` = smallest rank whose singular values hold `energy`
+(default 0.99) of `‖Δ‖²`, capped at `max_rank` (default 64); randomized SVD
+(encoder only). `U = U_r·√σ`, `V = √σ·V_rᵀ`. Decode: `Δ̂ = fp32(U) @ fp32(V)`.
+
+**sign1**: the `k = round(outliers·n)` largest `|Δ|` (default `outliers =
+0.01`) are stored exactly (fp16; flat indices as uint32 gaps, zlib). For the
+rest, `Δ̂ᵢⱼ = αᵢ·(+1 if Δᵢⱼ ≥ 0 else −1)` with `αᵢ = mean |Δᵢⱼ|` over the row's
+non-outliers (the L2-optimal scale). Decode is elementwise and exact.
+
+**Materialization** (export, eval): `fp16( fp32(deq(qB, sB)) + Δ̂ )`. For
+`sign1` this is bit-deterministic; for `lowrank` it depends on matmul rounding,
+like any model. Integrity hashes cover stored bytes only (D6), never products.
+
+Unmerged results must not be re-quantized into 4-bit: that rounds the update
+away again (Phase 0 finding).
+
+**Why `auto` prefers lowrank** (docs/eval-results.md): on all three real pairs
+calibrated `lowrank` + absorb beat `sign1` end-to-end at similar size, even for a
+heavy full fine-tune where rank 64 holds little of the update's weight energy,
+and even on tensors where `sign1` had the lower per-layer output error.
+Choosing per tensor by bytes, or by per-layer error, both lost quality.
+
+**Why capped tensors go to `grid4`** (v1.3, docs/eval3-results.md): at 7B and on
+SD1.5 the rank cap binds on heavy fine-tunes. On SD1.5 merges (96% of weights
+moved, rank 64 keeps 34% of the update's energy), capped lowrank lost the
+fine-tune's style; grid4 kept it at plain-4-bit quality in 2.2× fewer bytes.
+On a 7B SFT+DPO fine-tune, capped lowrank cost 323 MB for the quality grid4
+reaches in 22.6 MB. A pack containing `grid4` tensors serves in patch mode only;
+`--method lowrank` gives an all-adapter pack.
+
+### 3.5 Base picker (`pick-base`)
+
+The collection's base need not be the pretrained model. `pick-base` estimates,
+for every candidate `c` and every other model `j`, the `auto` cost of `j`
+relative to `c` (on a deterministic row sample, default 25%) and recommends
+`argmin_c Σ_j cost(c → j)`. It also reports how much of each update the chosen
+representation keeps.
+
+## 4. File format
+
+Both files are valid safetensors files: 8-byte little-endian header length,
+JSON header, byte buffer. Every stream of every tensor is a separate uint8
+entry named `<tensor>::<stream>`. Format metadata lives in `__metadata__`
+(string → string, values are JSON):
+
+`.mbp` metadata:
+```
+format = "MBP1", group_size, quant = "q4g",
+tensors = {name: {kind, shape, dtype, sha256}}, root_sha256, source
+```
+
+`.mdp` metadata:
+```
+format = "MDP1", base_root_sha256, target_id, parent_id, created_at,
+tensors = {name: {kind, shape, dtype, sha256_out}}, root_sha256_out,
+fingerprint (optional), eval (optional), signature (optional, ed25519)
+```
+
+`sha256_out` is the hash of the tensor **after apply** (codes ‖ scales, or raw
+bytes). The loader recomputes it; mismatch → reject.
+
+**Root hash**: sha256 over the sorted list of `name ‖ 0x00 ‖ sha256` lines.
+Independent of sharding and file order.
+
+**Alignment rules**: same name + same shape → delta; shape mismatch (vocab
+growth) → `raw`; tensor only in fine-tune → `raw`; tensor only in base →
+listed as `deleted`; non-float → `raw`. Never silently misaligned.
+
+**Non-weight files** (tokenizer, config, chat template) are carried as `raw`
+uint8 entries under `__files__/<path>`.
+
+### 4.3 Delta chains and stacked layers (v1.4)
+
+A delta's parent is any applied model, named by `base_root_sha256`: a base pack,
+or a base pack plus earlier deltas (`base → instruct → abliterated`). Nothing in
+the `.mdp` changes; only its parent does.
+
+- **Unmerged on unmerged.** When a `lowrank`/`sign1` delta lands on a tensor that
+  already carries unmerged layers, the applied tensor becomes
+  `kind = "q4g+stack"` with `layers = [{kind, delta_meta, streams}, …]`, bottom
+  first, at most 8 (`MAX_LAYERS`). Layer `i`'s streams are stored as
+  `<tensor>::d::<stream>` for `i = 0` and `<tensor>::d<i>::<stream>` above.
+  A single layer keeps the v1 form `q4g+<method>`.
+- **Digest chain.** `d₀ = digest(q4g base part)`,
+  `dᵢ₊₁ = digest_unmerged(kindᵢ, dᵢ, streamsᵢ, metaᵢ)`; the tensor's `sha256` is
+  the last one. Layer order and the parent are therefore bound by the hash: a
+  delta applied to the wrong parent, a missing middle delta, or reordered layers
+  are all rejected. One layer gives exactly the v1 digest.
+- **Materialization.** `fp16( fp32(deq) + Σᵢ Δ̂ᵢ )`, summed in fp32 in layer
+  order; one rounding, as for a single layer.
+- **`grid4` on a stack flattens it**: the fine-tune is coded on the parent's base
+  grid and the result is a plain `q4g` tensor (its layers are gone).
+- **Encoding against a chain.** `lowrank`/`sign1` code `Δ = F − P` where `P` is
+  the parent's *original* weights (`--base-weights`, e.g. the Instruct model),
+  so nothing is re-rounded into 4-bit; `--absorb` fits `F − materialized(P)`,
+  absorbing the whole chain's error so far.
+- Packing and applying read the parent lazily (`open_chain(base, d1, …)`):
+  intermediate packs need not exist on disk. CLI: `pack … --on d1.mdp`,
+  `apply base.mbp d1.mdp d2.mdp out.mbp`.
+
+Composing deltas that were each made from the *same* parent (instruct + an
+unrelated style tune) is not a chain: it has no defined output hash and is an
+approximation, like merging two LoRAs. v1.4 does not offer it.
+
+## 5. Encoder pipeline
+
+1. Align tensors (§4 rules).
+2. Choose the method (§3.4); `auto` decides per tensor.
+3. **Calibration** (optional, `mdelta calibrate` → `--calib`): per-layer input
+   statistics `H = XᵀX/N` from chat text (UltraChat rows 0–2000; evaluation
+   uses disjoint rows). With `H`, every encoder minimizes the layer's *output*
+   error `tr(ΔH Δᵀ)` instead of weight error:
+   - `q4g` base and `grid4`: GPTQ error feedback on the fixed scale grid;
+   - `sign1`: outliers chosen by `|Δ|·√diag(H)`, row scale `α = (rHsᵀ)/(sHsᵀ)`;
+   - `lowrank`: SVD of `Δ·L` with `H = LLᵀ`, then `V ← V·L⁻¹`;
+   - `--absorb` (LoftQ): lowrank fitted to `F − deq(Q(B))` at the rank chosen
+     for `F − B`, so the adapter also cancels the base's 4-bit error in its
+     directions.
+   Calibration changes encoder choices only; the decoder and format are unchanged.
+4. **Quality gate and stamp** (`--gate-kl`, `--stamp`): apply the delta, measure
+   KL(fine-tune ‖ delivered) on held-out chat text, refuse to write the delta if
+   above the threshold, record `eval` and the behaviour `fingerprint`.
+5. **Signature** (`mdelta sign`): ed25519 over the canonical JSON of the
+   metadata without the signature fields. Metadata holds every payload hash
+   and the root, so the signature covers all bytes.
+
+## 6. Runtime (prototype: `modeldelta/runtime.py`)
+
+- **Patch mode**: apply `grid4` deltas tensor by tensor (integer add). Swap is
+  either double-buffered (2× during swap) or in-place with a short drain
+  (~100 ms pause); the operator picks. Rollback = reload base codes for touched
+  tensors from the pristine `.mbp` (mmap).
+- **Adapter mode**: base resident once; `y = deq(W)x + B(Ax)`; batched
+  multi-adapter kernels reused from Punica / S-LoRA / vLLM, not written anew.
+  `export-lora` writes `lowrank` deltas as a standard PEFT adapter folder
+  (`lora_A = V`, `lora_B = U`, `alpha = r` per module) for those servers.
+- The prototype verifies every tensor before touching live weights (phase 1),
+  then copies in one critical section (phase 2, the only pause), and routes
+  each batch row to its own adapter.
+- **Chains in patch mode**: `activate(d1, d2, …)` makes the live weights the
+  whole chain with one pause; `push(d)`/`pop()` move the top; rollback is
+  `activate()`. The runtime tracks the current root.
+- **Stacked adapters**: an adapter whose parent is another loaded adapter's
+  output (root match) serves as a stack; a request for the top adapter gets its
+  parents too (`route(["abliterated"])` → instruct + abliterated), or names an
+  explicit stack. An adapter can also sit on a patched state (heavy step patched
+  with grid4, light step as an adapter). Roots are checked at load and per batch.
+- **Lazy apply** (`pack.Applied`): reads base pack + delta one tensor at a time,
+  checking each tensor's `sha256_out` as it is read, without writing the applied
+  pack (`verify()` reads all and checks the root). Used by the 7B eval, where the
+  applied 4 GB file did not fit the disk.
+- **Fingerprint check** (`mdelta check`): top-5 token IDs at every position of
+  3 fixed prompts on the delivered model, compared with tolerance (≥ 90% equal
+  top-1, ≥ 70% mean top-5 overlap).
+
+## 7. Safety
+
+Parser: bounds checks on every offset and header field, decompression caps,
+no pickle, mutation-fuzzed (`tests/test_fuzz.py`); malformed metadata raises
+`FormatError`, and a failed apply leaves no output or temp files. Packs are
+written by a streaming writer (bounded memory) and published atomically.
+A matching hash proves the bytes are the ones published, **not** that the
+model is safe; deltas can carry backdoors. Signatures identify the publisher.
+
+## 8. Phase plan and gates
+
+| Phase | Work | Gate |
+|---|---|---|
+| 0 | Measurement tool on real pairs: delta RMS, fraction moved, codes changed on base grid, escape rate, estimated size | G0: ≥1 real pair with estimated delta < 20% of 4-bit model |
+| 1 | `q4g` base pack, `grid4` delta pack, apply, verify, CLI, conformance vectors | G1: deterministic decode; tamper detected; delta < 30% of 4-bit model on a low-LR pair |
+| 2 | Calibrated shared-grid rounding + lm-eval | G2: within 1% of fine-tune's own 4-bit quality; small-update erasure measured |
+| 3 | Signatures, fingerprints, quality gate, GGUF/LoRA export | G3: pack/apply/verify on laptop |
+| 4 | Patch runtime + swap | G4: <200 ms swap, rollback tested |
+| 5 | Adapter mode, LoftQ re-fit, multi-adapter serving | G5: 10 fine-tunes in 8 GB |
+| 6 | Demo, benchmark vs plain 4-bit / BitDelta / DeltaZip, write-up | Ship |
+
+## 9. Known risks
+
+- **Small-update erasure**: fine-tune changes below one grid step round away.
+  Measured in Phase 0 (`codes changed` metric) and Phase 2 (quality). If it
+  bites, those fine-tunes go to adapter mode.
+- Full fine-tunes with high LR: high escape rates, deltas approach full 4-bit
+  size. Reported honestly.
+- Base re-quantization invalidates all its deltas (by design, D1).
+
+## 10. Prior art
+
+LoRA, QLoRA, LoftQ, S-LoRA, Punica, vLLM multi-LoRA, LoRAX, GPTQ, AWQ,
+BitDelta, DeltaZip, Delta-CoMe, ComPEFT, DARE, TIES-merging, task arithmetic,
+Hugging Face Xet storage. Novelty claimed: the shared-grid integer delta,
+the format, integrity model and safe hot-swap — not delta compression itself.
