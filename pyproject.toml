@@ -8,6 +8,15 @@ version = "0.2.0"
 description = "Ship a base model once, then each fine-tune as a small delta pack"
 readme = "README.md"
 requires-python = ">=3.10"
+authors = [{ name = "elgntl" }]
+keywords = ["llm", "fine-tuning", "quantization", "delta", "safetensors", "huggingface"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = ["numpy>=1.24", "huggingface_hub>=0.20"]
 
 [project.optional-dependencies]
@@ -15,6 +24,10 @@ torch = ["torch>=2.1", "transformers>=4.40"]
 sign = ["cryptography>=41"]
 all = ["torch>=2.1", "transformers>=4.40", "cryptography>=41"]
 test = ["pytest"]
+
+[project.urls]
+Homepage = "https://github.com/elgntl/deltapack"
+Specification = "https://github.com/elgntl/deltapack/blob/main/SPEC.md"
 
 [project.scripts]
 deltapack = "deltapack.cli:main"
