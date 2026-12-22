@@ -1,10 +1,10 @@
 """Calibrated encoders must lower *output* error ‖ΔX‖ versus their plain versions."""
 import numpy as np
 
-from modeldelta import calib as C
-from modeldelta import methods as M
-from modeldelta import pack as P
-from modeldelta import quant as Q
+from deltapack import calib as C
+from deltapack import methods as M
+from deltapack import pack as P
+from deltapack import quant as Q
 
 from conftest import finetune_of, make_base, save
 

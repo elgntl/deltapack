@@ -273,7 +273,7 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
                log=None, hess: dict | None = None, calib_path: str | None = None) -> dict:
     """method: grid4 | lowrank | sign1 | auto (SPEC §3.4).
     lowrank/sign1/auto need base_weights (the original, unquantized base).
-    hess: name -> XᵀX/N of the fine-tune's layer inputs (from `mdelta calibrate`);
+    hess: name -> XᵀX/N of the fine-tune's layer inputs (from `deltapack calibrate`);
     when given every method minimizes output error instead of weight error."""
     if method not in M.METHODS:
         raise ValueError(f"unknown method {method}; choose from {M.METHODS}")

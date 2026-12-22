@@ -4,7 +4,7 @@ import os
 import numpy as np
 import pytest
 
-from modeldelta import st
+from deltapack import st
 
 
 @pytest.mark.parametrize("chunk", [1, 7, 64, 1000, 1 << 24])

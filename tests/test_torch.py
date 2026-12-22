@@ -8,9 +8,9 @@ import pytest
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 
-from modeldelta import methods as M  # noqa: E402
-from modeldelta import pack as P  # noqa: E402
-from modeldelta import st  # noqa: E402
+from deltapack import methods as M  # noqa: E402
+from deltapack import pack as P  # noqa: E402
+from deltapack import st  # noqa: E402
 from conftest import bf16  # noqa: E402
 
 
@@ -41,8 +41,8 @@ def tiny(tmp_path_factory):
 
 def test_peft_export_matches_our_delta(tiny, tmp_path):
     from peft import PeftModel
-    from modeldelta.export import export_lora
-    from modeldelta import tlm
+    from deltapack.export import export_lora
+    from deltapack import tlm
     d, cfg = tiny
     bp, dp = str(tmp_path / "b.mbp"), str(tmp_path / "d.mdp")
     P.pack_base(str(d / "base"), bp)
@@ -68,7 +68,7 @@ def test_peft_export_matches_our_delta(tiny, tmp_path):
 
 
 def test_export_refuses_non_lowrank(tiny, tmp_path):
-    from modeldelta.export import export_lora
+    from deltapack.export import export_lora
     d, _ = tiny
     bp, dp = str(tmp_path / "b.mbp"), str(tmp_path / "d.mdp")
     P.pack_base(str(d / "base"), bp)
@@ -95,8 +95,8 @@ def _variant(d, tmp_path, scale, seed):
 
 
 def test_runtime_patch_swap_and_rollback(tiny, tmp_path):
-    from modeldelta.runtime import Runtime
-    from modeldelta import tlm
+    from deltapack.runtime import Runtime
+    from deltapack import tlm
     d, _ = tiny
     bp = str(tmp_path / "b.mbp")
     P.pack_base(str(d / "base"), bp)
@@ -121,8 +121,8 @@ def test_runtime_patch_swap_and_rollback(tiny, tmp_path):
 
 
 def test_runtime_multi_adapter_mixed_batch(tiny, tmp_path):
-    from modeldelta.runtime import Runtime
-    from modeldelta import tlm
+    from deltapack.runtime import Runtime
+    from deltapack import tlm
     d, _ = tiny
     bp = str(tmp_path / "b.mbp")
     P.pack_base(str(d / "base"), bp)
@@ -176,7 +176,7 @@ def _chain_packs(d, tmp_path, m1, m2):
 
 
 def _ref_logits(d, view, x):
-    from modeldelta import tlm
+    from deltapack import tlm
     m = tlm.build_model(str(d / "base"))
     tlm.set_weights(m, tlm.weights_from_pack(view))
     with torch.no_grad():
@@ -187,7 +187,7 @@ X = torch.tensor([[1, 5, 9, 33, 70, 2], [7, 7, 3, 1, 0, 4], [3, 2, 1, 9, 9, 9]])
 
 
 def test_runtime_adapter_stack(tiny, tmp_path):
-    from modeldelta.runtime import Runtime
+    from deltapack.runtime import Runtime
     d, _ = tiny
     bp, d1, d2 = _chain_packs(d, tmp_path, "lowrank", "lowrank")
     rt = Runtime(bp, str(d / "base"))
@@ -210,7 +210,7 @@ def test_runtime_adapter_stack(tiny, tmp_path):
 
 
 def test_runtime_patch_chain_push_pop(tiny, tmp_path):
-    from modeldelta.runtime import Runtime
+    from deltapack.runtime import Runtime
     d, _ = tiny
     bp, d1, d2 = _chain_packs(d, tmp_path, "grid4", "lowrank")
     rt = Runtime(bp, str(d / "base"))
@@ -232,7 +232,7 @@ def test_runtime_patch_chain_push_pop(tiny, tmp_path):
 
 def test_runtime_adapter_on_patched_model(tiny, tmp_path):
     """Heavy step patched in (grid4), light step served as an adapter on top."""
-    from modeldelta.runtime import Runtime
+    from deltapack.runtime import Runtime
     d, _ = tiny
     bp, d1, d2 = _chain_packs(d, tmp_path, "grid4", "lowrank")
     rt = Runtime(bp, str(d / "base"))

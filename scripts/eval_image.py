@@ -21,7 +21,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from modeldelta import methods as M, pack as P, st  # noqa: E402
+from deltapack import methods as M, pack as P, st  # noqa: E402
 
 ROOT = "models"
 SD = f"{ROOT}/stable-diffusion-v1-5__stable-diffusion-v1-5"

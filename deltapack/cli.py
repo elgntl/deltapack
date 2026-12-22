@@ -1,4 +1,4 @@
-"""mdelta: measure | pick-base | calibrate | pack-base | pack | apply | verify | check |
+"""deltapack: measure | pick-base | calibrate | pack-base | pack | apply | verify | check |
 export | keygen | sign"""
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def _size(p):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="mdelta")
+    ap = argparse.ArgumentParser(prog="deltapack")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     m = sub.add_parser("measure", help="Phase 0 stats for a base/fine-tune pair")
@@ -74,7 +74,7 @@ def main(argv=None):
     b.add_argument("model"); b.add_argument("out")
     b.add_argument("--group", type=int, default=64)
     b.add_argument("--source", default="")
-    b.add_argument("--calib", help="statistics of the BASE model (mdelta calibrate) -> GPTQ codes")
+    b.add_argument("--calib", help="statistics of the BASE model (deltapack calibrate) -> GPTQ codes")
 
     d = sub.add_parser("pack", help="base.mbp + fine-tune -> delta.mdp")
     d.add_argument("base_pack"); d.add_argument("finetune"); d.add_argument("out")
@@ -90,7 +90,7 @@ def main(argv=None):
     d.add_argument("--base-weights", help="original base model: needed for lowrank/sign1/auto; "
                                           "for grid4 it lets unchanged tensors ship as 'same'")
     d.add_argument("-v", "--verbose", action="store_true")
-    d.add_argument("--calib", help="statistics of the FINE-TUNE (mdelta calibrate): "
+    d.add_argument("--calib", help="statistics of the FINE-TUNE (deltapack calibrate): "
                                    "calibrated encoding for every method")
     d.add_argument("--stamp", action="store_true",
                    help="measure KL vs the fine-tune and store eval + fingerprint (needs torch)")

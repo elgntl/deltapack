@@ -16,7 +16,7 @@ import time
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from modeldelta.runtime import Runtime  # noqa: E402
+from deltapack.runtime import Runtime  # noqa: E402
 
 
 def main():

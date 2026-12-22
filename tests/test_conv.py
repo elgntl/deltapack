@@ -2,8 +2,8 @@
 import numpy as np
 import pytest
 
-from modeldelta import measure, methods as M, pack as P, quant as Q, st
-from modeldelta.export import export_lora
+from deltapack import measure, methods as M, pack as P, quant as Q, st
+from deltapack.export import export_lora
 
 from conftest import save
 

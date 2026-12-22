@@ -1,0 +1,8 @@
+Metadata-Version: 2.4
+Name: deltapack
+Version: 0.1.0
+Summary: deltapack: base pack + per-fine-tune delta packs
+Requires-Python: >=3.10
+Requires-Dist: numpy>=1.24
+Provides-Extra: test
+Requires-Dist: pytest; extra == "test"

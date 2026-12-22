@@ -5,9 +5,9 @@ import os
 import numpy as np
 import pytest
 
-from modeldelta import methods as M
-from modeldelta import pack as P
-from modeldelta import st
+from deltapack import methods as M
+from deltapack import pack as P
+from deltapack import st
 
 from conftest import finetune_of, make_base, save
 

@@ -16,7 +16,7 @@ SIG_FIELDS = ("signature", "signer_pubkey")
 
 def _message(metadata: dict) -> bytes:
     body = {k: v for k, v in metadata.items() if k not in SIG_FIELDS}
-    return b"model-delta-manifest-v1\0" + json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    return b"deltapack-manifest-v1\0" + json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
 
 
 def keygen(priv_path: str, pub_path: str) -> str:

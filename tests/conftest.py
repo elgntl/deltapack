@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from modeldelta import st
+from deltapack import st
 
 
 def bf16(x: np.ndarray):
