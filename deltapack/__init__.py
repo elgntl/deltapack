@@ -7,7 +7,7 @@
 
 See README.md and SPEC.md.
 """
-__version__ = "0.2.2"
+__version__ = "0.2.1"
 
 __all__ = ["base", "make", "get", "info", "load", "open", "IntegrityError"]
 
