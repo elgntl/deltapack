@@ -160,6 +160,24 @@ def gguf(base: str, *deltas: str, out: str, lora: bool = False, adapter_only: bo
     return r
 
 
+def push(pack_path: str, repo: str, *, private: bool = False, quiet: bool = False) -> str:
+    """Upload a pack to a Hugging Face repo and list it on the repo's card, tagged so
+    `pull` can find it as the base of other deltas. Returns 'repo/file'."""
+    from . import hub
+    ref = hub.push(pack_path, repo, private=private, log=None if quiet else say)
+    say(f"pushed: https://huggingface.co/{repo}", quiet)
+    return ref
+
+
+def pull(ref: str, *, quiet: bool = False) -> list[str]:
+    """Download 'org/repo/file.mdp' and the base (and deltas) it goes on, found by
+    their fingerprints. Returns local paths, base first, ready for open/get/chat."""
+    from . import hub
+    paths = hub.pull(ref, log=None if quiet else say)
+    open(*paths, quiet=True)          # checks the chain fits together
+    return paths
+
+
 def info(path: str) -> dict:
     """What a pack holds, without reading its tensors."""
     f = st.SafeFile(hub.pack(path))
