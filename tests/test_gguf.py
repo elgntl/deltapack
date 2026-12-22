@@ -167,12 +167,16 @@ def test_model_matches_llama_cpp_converter(tmp_path, gguf, arch):
         merged = ours[n] + lora[n + ".lora_b"] @ lora[n + ".lora_a"]
         np.testing.assert_allclose(merged, ref_ft[n], rtol=2e-3, atol=2e-3, err_msg=n)
 
-    # the merged file: unchanged tensors identical, changed ones requantized (Q4_0)
+    # the merged file: unchanged tensors identical, changed ones merged as Q8_0, which
+    # keeps the change (4-bit requantizing on a group-32 base rounded most of it away)
     single, _ = _read(gguf, "merged.gguf")
+    types = {t.name: t.tensor_type for t in gguf.GGUFReader("merged.gguf").tensors}
     for n in ref:
         if n in changed:
-            err = np.abs(single[n] - ref_ft[n]).max()
-            assert err < 0.6 * np.abs(ref_ft[n]).max() / 7, n    # within one 4-bit step
+            assert types[n] == gguf.GGMLQuantizationType.Q8_0, n
+            err = np.linalg.norm(single[n] - ref_ft[n])
+            assert err < 0.01 * np.linalg.norm(ref_ft[n]), n
+            assert err < 0.1 * np.linalg.norm(ours[n] - ref_ft[n]), n   # the change survives
         else:
             assert np.array_equal(single[n], ours[n]), n
 

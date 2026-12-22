@@ -1,6 +1,6 @@
 # deltapack — Specification v1
 
-Status: draft v1.6 (2026-12-22): encoder escapes groups whose own grid is finer (§3.2); GGUF export (§4.5, informative). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+Status: draft v1.6 (2026-12-22): scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -39,7 +39,8 @@ byte for byte.
 
 ### 3.1 Base quantization (`q4g`)
 
-For a float tensor `W` of shape `[out, in]`, group size `G` (default 64)
+For a float tensor `W` of shape `[out, in]`, group size `G` (default 32 since v1.6;
+64 before)
 along `in` (`in % G == 0`; otherwise the tensor is stored `raw`).
 A tensor of rank > 2 (a conv kernel `[out, in, kh, kw]`) is coded through its
 **matrix view** `[out, in·kh·kw]` (row-major flatten; v1.3). Every method, digest
@@ -48,11 +49,26 @@ and so does the shape bound into the digest. A conv lowrank delta exports as a
 PEFT conv LoRA (`lora_A` = `V` as `[r, in, kh, kw]`, `lora_B` = `U` as `[out, r, 1, 1]`).
 
 ```
-amax  = max |W[group]|                      (computed in fp32)
-s     = fp16( amax / 7 )                    (s == 0 → s = 1, all codes 0)
+s     = scale of the group, fp16            (encoder's rule, below; s == 0 → s = 1)
 q     = clip( round_half_even( fp32(W) / fp32(s) ), -8, 7 )   int8 storage
 deq   = fp16( fp32(q) * fp32(s) )           single multiply, single rounding
 ```
+
+Decoding needs only `q` and `s`; how `s` is chosen is the encoder's rule, recorded
+in the base pack's `scale_rule` (informative):
+
+- `amax7` (v1.0–1.5): `s = fp16(amax / 7)`, `amax = max |W[group]|` in fp32. Codes
+  use −7..7 and the error is at most half a step.
+- `search` (v1.6, default): `m` = the group's value of largest magnitude (signed);
+  for each `d` in 7, 7.25, …, 9, `s = fp16(m / −d)`; keep the `s` with the least
+  squared error after rounding and clipping (ties: the smaller `d`). Codes use all
+  of −8..7 (`m` lands on −8 or just past it), `s` may be negative, and a few values
+  may be clipped (|W| / |s| ≤ 9). This is GGML's Q4_0 choice of sign, plus a search.
+
+On Qwen2.5-0.5B-Instruct (WikiText-2, llama.cpp, 30 × 512 tokens) perplexity goes
+from 18.80 (amax7, G = 64) to 17.09 (search, G = 64) and 16.29 (search, G = 32; the
+original model: 13.85, llama.cpp's own Q4_0 with an 8-bit embedding: 15.83); on
+SmolLM2-360M from 16.45 to 15.33 and 14.50. G = 32 makes base packs 5–6% larger.
 
 Rank-0/1 tensors, non-float tensors and tensors whose view `in` is not divisible
 by `G` (e.g. SD's `conv_in`, `4·3·3 = 36`) are stored `raw` in their original dtype.
@@ -72,13 +88,15 @@ Apply: `q = qB + ΔQ` (in-range groups), `q = q', s = s'` (escape groups).
 Result is again a `q4g` tensor.
 
 Which groups escape is the encoder's choice; the decoder only reads the escape
-list. Since v1.6 the reference encoder also escapes, in a tensor whose weights
-shrank as a whole (median ratio of F's own scales, §3.1, to the base scales below
-0.95), each group whose own scale is below 0.9 × the base scale: the base grid is
-too coarse for it. On SmolLM2-360M, training step 2.40M → 2.56M (every tensor
-shrank, median ratio ≈ 0.74), this takes the update from 106 MB at perplexity 23.6
-to 166 MB at 16.60 (a fresh pack: 196 MB, 16.47). Ordinary fine-tunes are not
-affected (Qwen2.5-0.5B → Instruct: no tensor below 0.95; SD1.5 → DreamShaper: 1%).
+list. Since v1.6 the reference encoder escapes a group only when a code lands
+beyond ±9 (the reach of a `search` scale); codes of 8 or 9 in size are clipped to
+−8..7, as the base's own codes are. It also escapes, in a tensor whose weights
+shrank as a whole (median over groups of max |F| / (max |qB| · |s|) below 0.95),
+each group where that ratio is below 0.9: the base grid is too coarse for it. On
+SmolLM2-360M, training step 2.40M → 2.56M (every tensor shrank, median ratio ≈ 0.74),
+with amax7 / G = 64 packs, this took the update from 106 MB at perplexity 23.6 to
+166 MB at 16.60 (a fresh pack: 196 MB, 16.47). Ordinary fine-tunes are not affected
+(Qwen2.5-0.5B → Instruct: no tensor below 0.95; SD1.5 → DreamShaper: 1%).
 
 Rounding mode is round-to-nearest in v1. Calibrated rounding (GPTQ-style error
 feedback on the shared grid, §5) is a Phase 2 encoder option; it changes only
@@ -258,9 +276,15 @@ Packs without these keys (v1.4 and earlier) stay valid; they carry weights only.
 blocks with `d = s`, `nibble = q + 8`. Q4_0 packs element `j` and `j + 16` of a block
 in byte `j`. llama.cpp's Llama converter reorders q/k rows per head; whole rows move,
 so groups stay intact. `raw` tensors are written as F32. A tensor with stacked layers
-is merged and requantized to Q4_0 (q4g rule, `G = 32`), or, with `--lora`, its
-`lowrank` layers go into a GGUF LoRA adapter (`lora_a = V`, `lora_b = U`, layers
-concatenated, `adapter.lora.alpha = 0` so llama.cpp scales by 1).
+is merged and written as `Q8_0`, or, with `--lora`, its `lowrank` layers go into a
+GGUF LoRA adapter (`lora_a = V`, `lora_b = U`, layers concatenated,
+`adapter.lora.alpha = 0` so llama.cpp scales by 1). Merged tensors are not
+requantized to 4 bits: a typical delta moves weights by about a tenth of a step, and
+the scale search (§3.1) on base + Δ finds the base's own grid again, so rounding
+puts most weights back on their base values. Measured on Qwen2.5-0.5B-Instruct
+(KL to base + exact adapter in llama.cpp, WikiText-2): abliterated delta, Q4_0
+merge 0.025 vs Q8_0 0.0025 (no delta at all: 0.034); a rank-16 LoRA delta, Q4_0
+0.020 vs Q8_0 0.0032 (no delta: 0.021).
 
 ## 5. Encoder pipeline
 

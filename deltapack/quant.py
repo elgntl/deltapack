@@ -28,11 +28,51 @@ def _groups(w: np.ndarray, group: int) -> np.ndarray:
     return w.reshape(out, inn // group, group)
 
 
-def scales_for(w32: np.ndarray, group: int) -> np.ndarray:
-    amax = np.abs(_groups(w32, group)).max(axis=2)
-    s = (amax / np.float32(7)).astype(np.float16)
-    s[s == 0] = np.float16(1)
-    return s  # [out, in/group] fp16
+SCALE_RULE = "search"                                  # reference encoder since v1.6
+SEARCH_DIVS = tuple(7 + 0.25 * i for i in range(9))    # 7, 7.25, ..., 9
+_CHUNK = 1 << 22                                       # elements per search step (memory)
+
+
+def scales_for(w32: np.ndarray, group: int, rule: str | None = None) -> np.ndarray:
+    """Group scales [out, in/group], fp16 (SPEC §3.1). Decoding is q·s whatever the
+    rule; the rule is the encoder's choice.
+    amax7  (v1.0-1.5): s = amax / 7; codes use -7..7.
+    search (v1.6):     s = -m / d for the group's signed extreme m and d in SEARCH_DIVS,
+                       the one with the least squared error; codes use all of -8..7,
+                       and s can be negative (as in GGML's Q4_0)."""
+    rule = rule or SCALE_RULE
+    if rule == "amax7":
+        amax = np.abs(_groups(w32, group)).max(axis=2)
+        s = (amax / np.float32(7)).astype(np.float16)
+        s[s == 0] = np.float16(1)
+        return s
+    if rule != "search":
+        raise ValueError(f"unknown scale rule {rule!r}")
+    m, n = w32.shape
+    out = np.empty((m, n // group), np.float16)
+    rows = max(1, _CHUNK // max(n, 1))
+    for i in range(0, m, rows):
+        out[i:i + rows] = _search(w32[i:i + rows], group)
+    return out
+
+
+def _search(w32: np.ndarray, group: int) -> np.ndarray:
+    g = _groups(np.asarray(w32, np.float32), group)
+    idx = np.abs(g).argmax(axis=2)
+    ext = np.take_along_axis(g, idx[..., None], 2)[..., 0]        # signed extreme
+    best_s = best_e = None
+    for d in SEARCH_DIVS:
+        s = (ext / np.float32(-d)).astype(np.float16)
+        s[s == 0] = np.float16(1)
+        sf = s.astype(np.float32)[..., None]
+        e = np.square(np.clip(np.rint(g / sf), QMIN, QMAX) * sf - g).sum(axis=2)
+        if best_e is None:
+            best_s, best_e = s, e
+        else:
+            better = e < best_e                                       # ties: earlier d
+            best_s = np.where(better, s, best_s)
+            best_e = np.where(better, e, best_e)
+    return best_s
 
 
 def codes_raw(w32: np.ndarray, s: np.ndarray, group: int) -> np.ndarray:
@@ -40,8 +80,8 @@ def codes_raw(w32: np.ndarray, s: np.ndarray, group: int) -> np.ndarray:
     return np.rint(g / s.astype(np.float32)[..., None])  # fp32, unclipped
 
 
-def quantize(w32: np.ndarray, group: int):
-    s = scales_for(w32, group)
+def quantize(w32: np.ndarray, group: int, rule: str | None = None):
+    s = scales_for(w32, group, rule)
     q = np.clip(codes_raw(w32, s, group), QMIN, QMAX).astype(np.int8)
     return q.reshape(w32.shape), s
 
@@ -84,24 +124,33 @@ def digest_raw(dtype: str, shape, data: bytes) -> str:
 
 # ---------- grid4: fine-tune quantized on the base's grid -------------------
 
-RESCALE = 0.9    # in a shrunken tensor, escape groups whose own scale is below this × the base's
-SHRUNK = 0.95    # a tensor has shrunk when its median own/base scale ratio is below this
+ESC_LIMIT = 9    # codes up to this far from 0 are clipped to -8..7, not escaped (v1.6)
+RESCALE = 0.9    # in a shrunken tensor, escape groups whose range is below this × the base's
+SHRUNK = 0.95    # a tensor has shrunk when its median range ratio to the base is below this
 
 
-def grid_plan(sB: np.ndarray, f32: np.ndarray, group: int, rescale: float | None = None):
+def grid_plan(sB: np.ndarray, f32: np.ndarray, group: int, rescale: float | None = None,
+              qB: np.ndarray | None = None):
     """Escape groups and the scale map the fine-tune is coded on: base scales,
     except escape groups, which get their own scale (rule of §3.1). A group escapes
-    when it leaves the base grid's range, or (encoder choice, v1.6) when its own
-    scale is finer than `rescale` × the base scale in a tensor whose weights shrank as a
-    whole (median scale ratio below SHRUNK), e.g. a later training checkpoint."""
+    when a code lands beyond ±ESC_LIMIT, the reach of the base grid itself (the
+    search rule's scales cover values up to 9 steps from 0 and clip them to -8..7,
+    and a fine-tune's codes there are clipped the same way), or
+    (encoder choices, v1.6) when its range
+    (max |w|) is below `rescale` × the base group's range in a tensor whose weights
+    shrank as a whole (median ratio below SHRUNK), e.g. a later training checkpoint.
+    The base range is max|qB|·|s| (7·|s| if qB is not given)."""
     rescale = RESCALE if rescale is None else rescale
     raw = codes_raw(f32, sB, group)
-    esc = ((raw < QMIN) | (raw > QMAX)).any(axis=2)          # [out, ng]
+    esc = (np.abs(raw) > ESC_LIMIT).any(axis=2)              # [out, ng]
     if rescale > 0:
-        own = scales_for(f32, group).astype(np.float32)
-        base = sB.astype(np.float32)
-        if np.median(own / base) < SHRUNK:
-            esc |= own < np.float32(rescale) * base
+        own = np.abs(_groups(f32, group)).max(axis=2)
+        qmax = (np.abs(_groups(qB.reshape(f32.shape), group)).max(axis=2).astype(np.float32)
+                if qB is not None else np.float32(7))
+        base = qmax * np.abs(sB.astype(np.float32))
+        ratio = np.divide(own, base, out=np.ones_like(own), where=base > 0)
+        if np.median(ratio) < SHRUNK:
+            esc |= ratio < np.float32(rescale)
     smap = sB.copy()
     if esc.any():
         fg = _groups(f32, group)[esc]                        # [n_esc, group]
@@ -114,7 +163,7 @@ def grid_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, group: int,
     """Return compressed streams for ΔQ = codes(F on base grid) − qB.
     qF/plan: codes chosen by a calibrated encoder on grid_plan's scale map
     (default: round to nearest)."""
-    esc, smap = plan if plan is not None else grid_plan(sB, f32, group)
+    esc, smap = plan if plan is not None else grid_plan(sB, f32, group, qB=qB)
     if qF is None:
         qF = np.clip(codes_raw(f32, smap, group), QMIN, QMAX).astype(np.int8)
     qFg = _groups(qF.reshape(f32.shape), group)

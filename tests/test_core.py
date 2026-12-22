@@ -35,13 +35,19 @@ def test_safetensors_rejects_bad_offsets(tmp_path):
 def test_q4g_error_bound_and_determinism():
     rng = np.random.default_rng(1)
     w = rng.standard_normal((32, 128)).astype(np.float32)
-    q, s = Q.quantize(w, G)
-    assert q.min() >= -8 and q.max() <= 7
-    deq = Q.dequant(q, s, G).astype(np.float32)
-    step = np.repeat(s.astype(np.float32), G, axis=1)
-    assert np.all(np.abs(w - deq) <= step * 0.5 + np.abs(w) * 2e-3 + 1e-6)
-    q2, s2 = Q.quantize(w.copy(), G)
-    assert Q.digest_q4g(w.shape, q, s, G) == Q.digest_q4g(w.shape, q2, s2, G)
+    errs = {}
+    for rule, bound in (("amax7", 0.5), ("search", 2.0)):   # search may clip: |w|/|s| <= 9 vs codes -8..7
+        q, s = Q.quantize(w, G, rule)
+        assert q.min() >= -8 and q.max() <= 7
+        deq = Q.dequant(q, s, G).astype(np.float32)
+        step = np.abs(np.repeat(s.astype(np.float32), G, axis=1))
+        assert np.all(np.abs(w - deq) <= step * bound + np.abs(w) * 2e-3 + 1e-6), rule
+        q2, s2 = Q.quantize(w.copy(), G, rule)
+        assert Q.digest_q4g(w.shape, q, s, G) == Q.digest_q4g(w.shape, q2, s2, G)
+        errs[rule] = np.square(Q._groups(w - deq, G)).sum(axis=2)
+    # per group, the search never does worse than amax/7 (d = 7 is one of its candidates)
+    assert np.all(errs["search"] <= errs["amax7"] * (1 + 1e-3) + 1e-9)
+    assert errs["search"].sum() < 0.8 * errs["amax7"].sum()
 
 
 def test_nibble_roundtrip_odd_length():
@@ -238,7 +244,8 @@ def test_grid4_rescales_shrunken_groups():
     esc, smap = Q.grid_plan(sB, shrunk, 64)
     assert esc.all()
     q, s = Q.grid_apply(qB, sB, Q.grid_encode(qB, sB, shrunk, 64), 64)
-    err = np.abs(Q.dequant(q, s, 64) - shrunk).max()
-    err_old = np.abs(Q.dequant(*Q.grid_apply(qB, sB, Q.grid_encode(
-        qB, sB, shrunk, 64, plan=Q.grid_plan(sB, shrunk, 64, rescale=0)), 64), 64) - shrunk).max()
+    rms = lambda x: float(np.sqrt(np.mean(np.square(x.astype(np.float32) - shrunk))))
+    err = rms(Q.dequant(q, s, 64))
+    err_old = rms(Q.dequant(*Q.grid_apply(qB, sB, Q.grid_encode(
+        qB, sB, shrunk, 64, plan=Q.grid_plan(sB, shrunk, 64, rescale=0)), 64), 64))
     assert err < 0.6 * err_old

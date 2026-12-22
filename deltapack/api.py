@@ -43,7 +43,7 @@ def open(base: str, *deltas: str, quiet: bool = True):
     return v
 
 
-def base(model: str, out: str | None = None, *, group: int = 64, quiet: bool = False) -> str:
+def base(model: str, out: str | None = None, *, group: int = 32, quiet: bool = False) -> str:
     """Make a 4-bit base pack (.mbp) from a model folder or Hugging Face name."""
     path = hub.model(model, None if quiet else say)
     out = out or _name(model) + ".mbp"
@@ -105,6 +105,11 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
     counts = json.loads(meta.get("kinds", "{}"))
     mix = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
     bar.done(f"{out}  {size(file_size(out))}" + (f"  ({mix})" if mix else ""))
+    base_bytes = file_size(hub.pack(base))
+    if file_size(out) > 0.75 * base_bytes:
+        say(f"note: this delta is {file_size(out) / base_bytes:.0%} of the base pack's size. "
+            "The model changed almost everywhere (a retrain?); a new base pack "
+            "(`deltapack base`) is about as big and a little more accurate.", quiet)
     return out
 
 
@@ -126,7 +131,7 @@ def gguf(base: str, *deltas: str, out: str, lora: bool = False, adapter_only: bo
          llama_cpp: str | None = None, quiet: bool = False) -> dict:
     """Write base + deltas as one GGUF file (Q4_0) for llama.cpp, Ollama and other
     GGUF runners, plus an Ollama Modelfile. The base's 4-bit codes are copied
-    exactly; tensors a delta adds layers to are merged and requantized.
+    exactly; tensors a delta adds layers to are merged and stored as 8-bit (Q8_0).
     lora=True keeps low-rank layers exact in `<out>.lora.gguf` for llama.cpp's
     --lora instead; adapter_only writes just that adapter."""
     from . import gguf_export as G
@@ -142,9 +147,9 @@ def gguf(base: str, *deltas: str, out: str, lora: bool = False, adapter_only: bo
     parts = [f"{p}  {size(file_size(p))}" for p in (r["main"], r["adapter"]) if p]
     bar.done(", ".join(parts))
     if r["merged"]:
-        say(f"{len(r['merged'])} tensors changed by the deltas were merged and requantized "
-            "(use --lora to keep low-rank layers exact for llama.cpp)" if not lora else
-            f"note: {len(r['merged'])} tensors were merged and requantized (an adapter "
+        say(f"{len(r['merged'])} tensors changed by the deltas were merged and stored as 8-bit "
+            "(use --lora for a 4-bit file plus an exact adapter for llama.cpp)" if not lora else
+            f"note: {len(r['merged'])} tensors were merged and stored as 8-bit (an adapter "
             "can't hold them)", quiet)
     if r["main"] and not r["adapter"]:
         mf = out[: -len(".gguf")] + ".Modelfile"
@@ -195,7 +200,8 @@ def info(path: str) -> dict:
     if m.get("format") == P.MBP:
         r.update(kind="base pack", model=m.get("source", ""), root=m["root_sha256"],
                  source_dtype=m.get("source_dtype"), files=sorted(files),
-                 calibrated="calibration" in m)
+                 calibrated="calibration" in m, group=int(m.get("group_size", 0)),
+                 scale_rule=m.get("scale_rule"))
     else:
         r.update(kind="delta pack", model=m.get("target_id", ""), goes_on=m.get("parent_id", ""),
                  method=m.get("method"), needs_root=m.get("base_root_sha256"),
