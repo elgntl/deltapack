@@ -19,12 +19,10 @@ PyPI trusted publishing, so no PyPI token is ever stored.
 ## Each release
 
 1. Set `version` in `pyproject.toml` and `__version__` in `deltapack/__init__.py`.
-2. Commit, then tag and push:
-
-   ```bash
-   git tag v0.2.0
-   git push origin v0.2.0
-   ```
+2. Commit and push to `main`.
+3. On GitHub, open **Releases → Draft a new release**, type the tag (`v` + the
+   version, e.g. `v0.2.1`), choose "Create new tag on publish", target `main`,
+   and click **Publish release**.
 
 The workflow runs the tests, builds, checks that the tag matches the version, and
 publishes. A version can be uploaded to PyPI only once.

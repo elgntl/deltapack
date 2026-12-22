@@ -7,7 +7,7 @@ change little of their base model. deltapack stores that change: download a 4-bi
 **base pack** once, then each fine-tune of it is a **delta pack** of a few megabytes
 that rebuilds it at the same quality as a plain 4-bit copy.
 
-![How deltapack works](docs/img/how-it-works.png)
+![How deltapack works](https://raw.githubusercontent.com/elgntl/deltapack/main/docs/img/how-it-works.png)
 
 ## Install
 
@@ -30,7 +30,7 @@ deltapack get  Qwen2.5-0.5B-Instruct.mbp Qwen2.5-0.5B-Instruct-abliterated-v3.md
 
 This is a real run on a 4-core CPU, with the models already downloaded:
 
-![Terminal: base, make, info, get](docs/img/term-quickstart.png)
+![Terminal: base, make, info, get](https://raw.githubusercontent.com/elgntl/deltapack/main/docs/img/term-quickstart.png)
 
 - `base` makes the 4-bit base pack. It is published once.
 - `make` makes the delta. Here it is **411 KB**: 46 tensors changed (stored as small
@@ -47,7 +47,7 @@ pack and a delta are all a user needs.
 `chat` loads base + deltas and answers. Here the same base pack answers on its own,
 then with the 411 KB delta on top:
 
-![Terminal: chat with and without the delta](docs/img/term-chat.png)
+![Terminal: chat with and without the delta](https://raw.githubusercontent.com/elgntl/deltapack/main/docs/img/term-chat.png)
 
 Drop `-p` for an interactive chat. `--device cuda` uses a GPU.
 
@@ -62,15 +62,15 @@ model, tokenizer = dp.load(base, delta)                             # transforme
 dp.get(base, delta, out="abliterated/")                             # model folder
 ```
 
-See [examples/quickstart.py](examples/quickstart.py).
+See [examples/quickstart.py](https://github.com/elgntl/deltapack/blob/main/examples/quickstart.py).
 
 ## How small, and how good?
 
 Measured on Qwen2.5-7B-Instruct and its abliterated fine-tune, on CPU:
 
-![Download size for one more 7B fine-tune](docs/img/sizes-7b.png)
+![Download size for one more 7B fine-tune](https://raw.githubusercontent.com/elgntl/deltapack/main/docs/img/sizes-7b.png)
 
-![Quality compared with a plain 4-bit copy](docs/img/quality-7b.png)
+![Quality compared with a plain 4-bit copy](https://raw.githubusercontent.com/elgntl/deltapack/main/docs/img/quality-7b.png)
 
 The delta costs 2.0 MB instead of 4.05 GB and is as close to the original fine-tune as
 a plain 4-bit copy. With the base pack alone and no delta, the model is the Instruct
@@ -90,10 +90,10 @@ full fine-tune costs about a third of a 4-bit copy (89.9 MB vs 263 MB at 0.5B).
 Stable Diffusion 1.5's UNet as the base pack, DreamShaper-8 as a 210 MB delta. Same
 prompts and seeds in every column:
 
-![DreamShaper-8: reference, base, plain 4-bit, deltapack](docs/img/sd-dreamshaper.jpg)
+![DreamShaper-8: reference, base, plain 4-bit, deltapack](https://raw.githubusercontent.com/elgntl/deltapack/main/docs/img/sd-dreamshaper.jpg)
 
 The base alone draws in SD1.5's style; with the delta it matches DreamShaper as closely
-as a plain 4-bit copy does. Full results: [docs/eval3-results.md](docs/eval3-results.md).
+as a plain 4-bit copy does. Full results: [docs/eval3-results.md](https://github.com/elgntl/deltapack/blob/main/docs/eval3-results.md).
 
 ## Stacking deltas
 
@@ -107,7 +107,7 @@ deltapack make Qwen2.5-7B.mbp huihui-ai/Qwen2.5-7B-Instruct-abliterated-v2 --on 
 deltapack get  Qwen2.5-7B.mbp Qwen2.5-7B-Instruct.mdp Qwen2.5-7B-Instruct-abliterated-v2.mdp -o abl/
 ```
 
-![Deltas stack](docs/img/chain-7b.png)
+![Deltas stack](https://raw.githubusercontent.com/elgntl/deltapack/main/docs/img/chain-7b.png)
 
 Each delta is bound to its exact parent, so a skipped or reordered delta is refused
 with a clear message.
@@ -156,10 +156,10 @@ These commands are for measuring, tuning and serving:
   - `export-lora` turns a low-rank delta into a PEFT LoRA adapter.
   - `deltapack/runtime.py` swaps deltas on a live model and serves several as stacked adapters.
 
-The file format and every numeric definition are in [SPEC.md](SPEC.md). Evaluation
+The file format and every numeric definition are in [SPEC.md](https://github.com/elgntl/deltapack/blob/main/SPEC.md). Evaluation
 details:
-- [0.5B results](docs/eval-results.md)
-- [7B, image and chain results](docs/eval3-results.md)
+- [0.5B results](https://github.com/elgntl/deltapack/blob/main/docs/eval-results.md)
+- [7B, image and chain results](https://github.com/elgntl/deltapack/blob/main/docs/eval3-results.md)
 
 Models are read from `.safetensors` files, one tensor at a time: a 7B base pack was
 built in 15 GB of RAM.
@@ -180,7 +180,7 @@ measured results in `docs/eval3/`, and the terminal images are real transcripts.
 deltapack is free for **noncommercial** use: personal projects, research,
 study, hobby use, and use by schools, charities, public research organizations
 and government institutions. It is licensed under the
-[PolyForm Noncommercial License 1.0.0](LICENSE).
+[PolyForm Noncommercial License 1.0.0](https://github.com/elgntl/deltapack/blob/main/LICENSE).
 
 **Commercial use needs a separate license.** If your company wants to use
 deltapack commercially, contact me on LinkedIn:
