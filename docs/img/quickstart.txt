@@ -1,6 +1,6 @@
 $ deltapack base Qwen/Qwen2.5-0.5B-Instruct
 downloading Qwen/Qwen2.5-0.5B-Instruct from Hugging Face (cached after the first time)
-base pack: done in 29 s — Qwen2.5-0.5B-Instruct.mbp  289.6 MB
+base pack: done in 34 s — Qwen2.5-0.5B-Instruct.mbp  357.7 MB
 
 $ deltapack make Qwen2.5-0.5B-Instruct.mbp huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3
 downloading huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3 from Hugging Face (cached after the first time)
@@ -11,10 +11,10 @@ $ deltapack info Qwen2.5-0.5B-Instruct-abliterated-v3.mdp
 Qwen2.5-0.5B-Instruct-abliterated-v3.mdp
   delta pack, 411.4 KB, 290 tensors
   model:   huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3
-  goes on: Qwen/Qwen2.5-0.5B-Instruct  (base root 3c2835ce0c33…)
+  goes on: Qwen/Qwen2.5-0.5B-Instruct  (base root 367bb8e76949…)
   files:   config.json (new), generation_config.json (deleted)
   tensors: same 244, lowrank 46
-  root:    45a11e423f2ca133…
+  root:    4ff8fa354f37f710…
 
 $ deltapack get Qwen2.5-0.5B-Instruct.mbp Qwen2.5-0.5B-Instruct-abliterated-v3.mdp -o abliterated/
-writing: done in 9 s — abliterated/  999.6 MB
+writing: done in 8 s — abliterated/  999.6 MB

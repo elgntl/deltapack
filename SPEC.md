@@ -149,6 +149,20 @@ indices), `esc_scale` (fp16), `esc_codes` (int8, 32 per escape group). Apply:
 tensor. An output layer whose shape changes (new tokens) is stored as a new `q8g`
 tensor. LoRA layers on a `q8g` tensor are merged into it and coded as `grid8`.
 
+A fine-tune that retrains the output layer pays for its finer grid: Qwen2.5-0.5B →
+Instruct moves 35% of its 8-bit codes by 6 or more. Measured (KL to the target, as in
+§3.2; grid4 elsewhere with the default escapes):
+
+| output layer | Qwen2.5-0.5B → Instruct | SmolLM2-360M 2.40M → 2.56M |
+|---|---|---|
+| 4-bit base pack (`--output-bits 4`), grid4 | 123.7 MB, 0.1744 | 191.9 MB, 0.1727 |
+| 8-bit, grid8 (default) | 189.2 MB, 0.1396 | 215.1 MB, 0.0956 |
+| 8-bit, differences rounded to steps of 2 | 154.1 MB, 0.1424 | |
+| 8-bit, steps of 4, clipping to 135 before escaping | 139.1 MB, 0.1448 | 214.7 MB, 0.0988 |
+
+Coarser steps are an encoder choice the format allows (`quant.GRID8_STEP`,
+`GRID8_LIMIT`); the reference encoder uses exact steps.
+
 Rounding mode is round-to-nearest in v1. Calibrated rounding (GPTQ-style error
 feedback on the shared grid, §5) is a Phase 2 encoder option; it changes only
 the encoder, never the decoder.

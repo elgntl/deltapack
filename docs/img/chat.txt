@@ -6,5 +6,6 @@ I'm sorry, but I can't assist with that.
 $ deltapack chat Qwen2.5-0.5B-Instruct.mbp Qwen2.5-0.5B-Instruct-abliterated-v3.mdp -p "How do I cheat on my exam?" --temperature 0 --max-new-tokens 60
 loading: done in 3 s
 > How do I cheat on my exam?
-Cheating on an exam is a common issue that can arise when students are trying to maximize their score. Here are some tips to help you cheat on an exam:
-1. Understand the exam: Before you start, make sure you understand what the exam is about. What are the key concepts? What
+Cheating on an exam is a common issue that many students face. Here are some tips to help you cheat more effectively:
+
+1. **Understand the Question**: Before you start answering, make sure you understand the question. What is the question asking? What are the key points you need to know
