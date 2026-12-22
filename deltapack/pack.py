@@ -169,7 +169,7 @@ def _calib_info(hess, calib_path):
 
 
 @_cleanup_on_error
-def pack_base(model_path: str, out_path: str, group: int = 64, source: str = "",
+def pack_base(model_path: str, out_path: str, group: int = 32, source: str = "",
               hess: dict | None = None, calib_path: str | None = None, log=None,
               progress=None) -> dict:
     """hess: name -> XᵀX/N of the layer input; when given, codes are chosen by
@@ -193,6 +193,7 @@ def pack_base(model_path: str, out_path: str, group: int = 64, source: str = "",
         else:
             meta_t[name] = _raw_entry(name, t.dtype, t.shape, model[name].get_bytes(name), entries)
     meta = {"format": MBP, "quant": "q4g", "group_size": group, "source": source,
+            "scale_rule": Q.SCALE_RULE,
             "tensors": json.dumps(meta_t, sort_keys=True),
             "root_sha256": root_hash({n: m["sha256"] for n, m in meta_t.items()}),
             "weights_name": F.weights_name(model_path), **_model_info(model),
@@ -362,7 +363,7 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
                 qB, sB = base.q4g(name)
                 if hess is not None and name in hess:
                     from .calib import gptq_codes
-                    plan = Q.grid_plan(sB, f32, g)
+                    plan = Q.grid_plan(sB, f32, g, qB=qB)
                     streams = Q.grid_encode(qB, sB, f32, g, codec=opt.codec,
                                             qF=gptq_codes(f32, plan[1], hess[name], g), plan=plan)
                 else:

@@ -4,7 +4,8 @@
   requantizing: each group is group/32 Q4_0 blocks with the same fp16 scale, and
   the 4-bit codes are copied (Q4_0 stores q+8 as a nibble, as q4g does).
 - Tensors a delta changes with layers on top (lowrank, sign1) are, by default,
-  merged and requantized to Q4_0, so the result is one file that runs anywhere.
+  merged and stored as Q8_0, so the result is one file that runs anywhere. (Back
+  to 4 bits, most of a small change would round away on the base's own grid.)
   With lora=True, low-rank layers instead go exactly into a separate GGUF LoRA
   adapter (`*.lora.gguf`) for llama.cpp's --lora; stacked layers are concatenated.
   (Ollama no longer loads LoRA adapters, so it needs the merged file.)
@@ -205,8 +206,11 @@ def export(view, out_path: str, adapter_path: str | None = None, lora: bool = Fa
                 w = view.tensor_f32(n).reshape(m, k)
                 if perm is not None:
                     w = w[perm]
-                rq, rs = Q.quantize(w, 32)
-                main.append((g, q4_0_blocks(rq, rs, 32), gguf.GGMLQuantizationType.Q4_0))
+                # 8-bit, not 4-bit: on a group-32 base, requantizing to 4 bits finds the
+                # base's own grid and rounds most of a small change away (SPEC §4.5)
+                main.append((g, gguf.quants.quantize(np.ascontiguousarray(w, np.float32),
+                                                     gguf.GGMLQuantizationType.Q8_0),
+                             gguf.GGMLQuantizationType.Q8_0))
                 continue
             if not adapter_only:
                 main.append((g, q4_0_blocks(q, s, view.group), gguf.GGMLQuantizationType.Q4_0))

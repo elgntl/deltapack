@@ -6,7 +6,7 @@ import deltapack as dp
 BASE = "Qwen/Qwen2.5-0.5B-Instruct"
 FINETUNE = "huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3"
 
-base = dp.base(BASE)                 # -> Qwen2.5-0.5B-Instruct.mbp (274 MB, 4-bit)
+base = dp.base(BASE)                 # -> Qwen2.5-0.5B-Instruct.mbp (290 MB, 4-bit)
 delta = dp.make(base, FINETUNE)      # -> ...-abliterated-v3.mdp (about 0.4 MB)
 print(dp.info(delta)["kinds"])       # e.g. {'same': 244, 'lowrank': 46}
 

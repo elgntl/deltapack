@@ -114,7 +114,8 @@ def _simple_commands(sub):
                         description="Write base + deltas as one GGUF file (Q4_0) and an Ollama "
                                     "Modelfile. The base's 4-bit codes are copied exactly; "
                                     "tensors the deltas change with layers on top are merged "
-                                    "and requantized. Supports Llama and Qwen2/Qwen3 models.")
+                                    "and stored as 8-bit (Q8_0). Supports Llama and Qwen2/Qwen3 "
+                                    "models.")
     gg.add_argument("base", help="base pack (.mbp)")
     gg.add_argument("deltas", nargs="*", metavar="DELTA", help="delta packs, in order")
     gg.add_argument("-o", "--out", required=True, help="output file (.gguf)")
@@ -164,6 +165,8 @@ def _print_info(r):
               + (f"  ({r['source_dtype']} originally)" if r.get("source_dtype") else ""))
         files = ", ".join(r["files"]) or "none (made before 0.2: weights only)"
         print(f"  files:   {files}")
+        rule = {"search": ", scale search", "amax7": ", scale from the largest weight"}
+        print(f"  4-bit:   groups of {r['group']}{rule.get(r.get('scale_rule'), '')}")
     else:
         print(f"  model:   {r['model'] or '(not recorded)'}")
         print(f"  goes on: {r['goes_on'] or '(not recorded)'}  (base root {r['needs_root'][:12]}…)")
@@ -184,7 +187,7 @@ def main(argv=None):
 
     m = sub.add_parser("measure", help="Phase 0 stats for a base/fine-tune pair")
     m.add_argument("base"); m.add_argument("finetune")
-    m.add_argument("--group", type=int, default=64)
+    m.add_argument("--group", type=int, default=32)
     m.add_argument("--svd-rank", type=int, default=0)
     m.add_argument("--json", help="write full per-tensor report here")
     m.add_argument("--methods", default="",
@@ -207,7 +210,7 @@ def main(argv=None):
 
     b = sub.add_parser("pack-base", help="model -> base.mbp (q4g)")
     b.add_argument("model"); b.add_argument("out")
-    b.add_argument("--group", type=int, default=64)
+    b.add_argument("--group", type=int, default=32)
     b.add_argument("--source", default="")
     b.add_argument("--calib", help="statistics of the BASE model (deltapack calibrate) -> GPTQ codes")
 
