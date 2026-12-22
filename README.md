@@ -63,6 +63,11 @@ model, tokenizer = dp.load(base, delta)                             # transforme
 dp.get(base, delta, out="abliterated/")                             # model folder
 ```
 
+`load` (and `chat`) build the weights in memory, straight on the GPU when PyTorch sees
+one (`device="cpu"`, `"cuda"` or `"mps"` to choose), and write nothing to disk. The
+numbers are bit for bit the ones `get` writes. On CPU this loads the 0.5B example in 3 s
+instead of 7 s; GPU speed is not measured yet.
+
 See [examples/quickstart.py](https://github.com/elgntl/deltapack/blob/main/examples/quickstart.py).
 
 ## How small, and how good?

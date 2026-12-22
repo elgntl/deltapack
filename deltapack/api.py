@@ -207,8 +207,9 @@ def info(path: str) -> dict:
 def load(base: str, *deltas: str, dtype=None, device: str | None = None, quiet: bool = True):
     """Load base + deltas as a transformers model and tokenizer.
 
-    dtype defaults to float16 on GPU and float32 on CPU. The model is written to a
-    temporary folder first (deleted after loading)."""
+    device defaults to "cuda" when PyTorch sees a GPU, else "cpu"; dtype defaults to
+    float16 on GPU and float32 on CPU. Weights are built in memory on the device:
+    nothing is written to disk."""
     try:
         import torch
         import transformers
@@ -221,22 +222,33 @@ def load(base: str, *deltas: str, dtype=None, device: str | None = None, quiet: 
     if "config.json" not in getattr(v, "files", {}):
         raise ValueError("this pack has no config.json (packs made before deltapack 0.2 "
                          "don't carry model files); remake it with `deltapack base`")
+    from . import torch_backend as TB
     tmp = tempfile.mkdtemp(prefix="deltapack-")
     try:
-        from .hfout import export_folder
-        bar = Progress("loading", quiet)
-        export_folder(v, os.path.join(tmp, "m"), progress=bar)
-        bar.done()
-        path = os.path.join(tmp, "m")
+        for n in v.files:                      # config and tokenizer only: small
+            with builtins.open(os.path.join(tmp, n), "wb") as f:
+                f.write(v.file_bytes(n))
         transformers.utils.logging.disable_progress_bar()
-        cfg = transformers.AutoConfig.from_pretrained(path)
+        cfg = transformers.AutoConfig.from_pretrained(tmp)
+        bar = Progress("loading", quiet)
+        sd = TB.state_dict(v, device, dtype, progress=bar)
+        bar.done()
         arch = (cfg.architectures or [""])[0]
-        cls = (transformers.AutoModelForCausalLM if arch.endswith("ForCausalLM")
-               else transformers.AutoModel)
-        model = cls.from_pretrained(path, dtype=dtype).to(device).eval()
+        cls = getattr(transformers, arch, None)
+        if cls is None:
+            auto = (transformers.AutoModelForCausalLM if arch.endswith("ForCausalLM")
+                    else transformers.AutoModel)
+            cls = auto._model_mapping[type(cfg)]
+        try:
+            model = cls.from_pretrained(None, config=cfg, state_dict=sd, dtype=dtype,
+                                        device_map={"": device})
+        except (ImportError, ValueError, TypeError):  # no device_map support here
+            model = cls.from_pretrained(None, config=cfg, state_dict=sd, dtype=dtype).to(device)
+        del sd
+        model.eval()
         tok = None
         if any(n.startswith("tokenizer") for n in v.files):
-            tok = transformers.AutoTokenizer.from_pretrained(path)
+            tok = transformers.AutoTokenizer.from_pretrained(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return model, tok
