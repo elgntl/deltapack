@@ -129,6 +129,24 @@ rounding. Base pack + delta is as close to the adapter on the original model as 
 on other deltas with `--on`. DoRA and bias-training adapters are refused, because
 they can't be stored exactly.
 
+## Sharing on Hugging Face
+
+`push` uploads a pack to a Hugging Face repo and lists it on the repo's model card.
+`pull` downloads a delta together with everything it goes on: the base pack, and any
+deltas in between. Each piece is found by its fingerprint, so a delta in your repo can
+build on a base pack in someone else's.
+
+```bash
+huggingface-cli login                 # once, with a write token
+deltapack push Qwen2.5-0.5B-Instruct.mbp you/qwen-packs
+deltapack push Qwen2.5-0.5B-Instruct-abliterated-v3.mdp you/qwen-packs
+
+deltapack pull you/qwen-packs/Qwen2.5-0.5B-Instruct-abliterated-v3.mdp   # anyone, later
+```
+
+`pull` prints the local paths and the `deltapack chat` command to run them. A card
+you wrote yourself keeps its text: `push` only adds tags and a table of the packs.
+
 ## llama.cpp and Ollama
 
 `gguf` writes base + deltas as one GGUF file, ready for llama.cpp, Ollama, LM Studio
@@ -171,6 +189,8 @@ once (pinned version; `--llama-cpp DIR` uses a checkout).
 | `deltapack info PACK` | what a pack holds and what it goes on |
 | `deltapack chat BASE.mbp [DELTA ...]` | chat in the terminal |
 | `deltapack gguf BASE.mbp [DELTA ...] -o OUT.gguf` | one GGUF file for llama.cpp / Ollama |
+| `deltapack push PACK you/repo` | upload a pack to Hugging Face |
+| `deltapack pull org/repo/file.mdp` | download a delta and the base it goes on |
 
 Packs on Hugging Face can be named directly: `org/repo/file.mdp`.
 `deltapack -h` and `deltapack COMMAND -h` list every option.

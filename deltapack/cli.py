@@ -127,6 +127,20 @@ def _simple_commands(sub):
                          "pinned copy, downloaded once)")
     gg.add_argument("-q", "--quiet", action="store_true")
 
+    pu = sub.add_parser("push", help="upload a pack to Hugging Face",
+                        description="Upload a pack to a Hugging Face model repo (made if "
+                                    "needed) and list it on the repo's card. Needs a write "
+                                    "token: `huggingface-cli login` or HF_TOKEN.")
+    pu.add_argument("pack", help="a .mbp or .mdp file")
+    pu.add_argument("repo", help="Hugging Face repo, e.g. you/my-deltas")
+    pu.add_argument("--private", action="store_true", help="make the repo private if new")
+    pu.add_argument("-q", "--quiet", action="store_true")
+    pl = sub.add_parser("pull", help="download a delta and the base it goes on",
+                        description="Download a pack from Hugging Face together with the "
+                                    "base (and any deltas) it goes on, found by fingerprint.")
+    pl.add_argument("ref", help="org/repo/file.mdp")
+    pl.add_argument("-q", "--quiet", action="store_true")
+
     i = sub.add_parser("info", help="show what a pack holds")
     i.add_argument("pack")
     i.add_argument("--json", action="store_true", help="print JSON")
@@ -269,6 +283,11 @@ def main(argv=None):
         return 1
 
 
+def _q(s: str) -> str:
+    import shlex
+    return shlex.quote(s)
+
+
 def _run(args):
     from . import api
     if args.cmd == "base":
@@ -282,6 +301,14 @@ def _run(args):
         api.gguf(args.base, *args.deltas, out=args.out, lora=args.lora,
                  adapter_only=args.adapter_only,
                  llama_cpp=args.llama_cpp, quiet=args.quiet)
+    elif args.cmd == "push":
+        api.push(args.pack, args.repo, private=args.private, quiet=args.quiet)
+    elif args.cmd == "pull":
+        paths = api.pull(args.ref, quiet=args.quiet)
+        for p in paths:
+            print(p)
+        if not args.quiet:
+            print("\nchat with it:\n  deltapack chat " + " ".join(_q(p) for p in paths))
     elif args.cmd == "info":
         r = api.info(args.pack)
         print(json.dumps(r, indent=1)) if args.json else _print_info(r)

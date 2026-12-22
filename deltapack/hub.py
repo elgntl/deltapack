@@ -68,3 +68,185 @@ def pack(path_or_id: str, log=None) -> str:
     if log:
         log(f"downloading {path_or_id} from Hugging Face")
     return hub.hf_hub_download(repo, m.group(1))
+
+
+# ---------- push / pull ----------------------------------------------------------
+
+TAG = "deltapack"
+CARD_START, CARD_END = "<!-- deltapack:packs", "-->"
+TAG_LEN = 16
+
+
+def root_tag(root: str) -> str:
+    return f"deltapack-root-{root[:TAG_LEN]}"
+
+
+def _api():
+    return _hub().HfApi()
+
+
+def _download(repo: str, filename: str) -> str:
+    return _hub().hf_hub_download(repo, filename)
+
+
+def _card_packs(text: str) -> dict:
+    import json
+    i = text.find(CARD_START)
+    if i < 0:
+        return {}
+    j = text.find(CARD_END, i)
+    try:
+        return json.loads(text[i + len(CARD_START): j])
+    except ValueError:
+        return {}
+
+
+def _read_card(repo: str) -> str | None:
+    try:
+        with open(_download(repo, "README.md"), encoding="utf-8") as f:
+            return f.read()
+    except Exception:
+        return None
+
+
+def _card(repo: str, packs: dict, old: str | None) -> str:
+    """A model card: YAML header with tags (merged into an existing card's), and a
+    table of the repo's packs. A card the user wrote keeps its text; only the
+    deltapack part (between markers) is replaced."""
+    import json
+    tags = {TAG}
+    base_models = set()
+    for p in packs.values():
+        tags.add(root_tag(p["root"]))
+        if p.get("goes_on") and REPO.match(p["goes_on"]):
+            base_models.add(p["goes_on"])
+        elif p.get("model") and p["kind"] == "base pack" and REPO.match(p["model"]):
+            base_models.add(p["model"])
+    rows = ["| file | what it is | how to use |", "|---|---|---|"]
+    for name, p in sorted(packs.items()):
+        if p["kind"] == "base pack":
+            what = f"4-bit base pack of `{p.get('model', '?')}`"
+            use = f"`deltapack chat {repo}/{name}`"
+        else:
+            what = f"delta: `{p.get('goes_on', '?')}` → `{p.get('model', '?')}`"
+            use = f"`deltapack pull {repo}/{name}`"
+        rows.append(f"| `{name}` | {what} | {use} |")
+    block = (f"{CARD_START}\n{json.dumps(packs, indent=1, sort_keys=True)}\n{CARD_END}\n"
+             "## deltapack packs\n\n" + "\n".join(rows) + "\n\n"
+             "Made with [deltapack](https://github.com/elgntl/deltapack). `deltapack pull` "
+             "downloads a delta together with the base it goes on.\n<!-- deltapack:end -->\n")
+    head, body = {}, ""
+    if old:
+        if old.startswith("---\n"):
+            k = old.find("\n---", 4)
+            head = _yaml_load(old[4:k])
+            body = old[k + 4:].lstrip("\n")
+        else:
+            body = old
+        i = body.find(CARD_START)
+        if i >= 0:
+            j = body.find("<!-- deltapack:end -->", i)
+            body = body[:i] + body[j + len("<!-- deltapack:end -->") + 1:] if j >= 0 else body[:i]
+    old_tags = head.get("tags") or []
+    head["tags"] = sorted(set(old_tags) | tags)
+    head.setdefault("library_name", TAG)
+    if base_models and "base_model" not in head:
+        head["base_model"] = sorted(base_models)
+    if not body.strip():
+        body = f"# {repo.split('/')[-1]}\n\n"
+    return "---\n" + _yaml_dump(head) + "---\n\n" + body.rstrip("\n") + "\n\n" + block
+
+
+def _yaml_load(s: str) -> dict:
+    try:
+        import yaml
+        return yaml.safe_load(s) or {}
+    except Exception:
+        return {}
+
+
+def _yaml_dump(d: dict) -> str:
+    try:
+        import yaml
+        return yaml.safe_dump(d, sort_keys=False)
+    except ImportError:            # simple fallback: strings and lists of strings
+        import json
+        out = []
+        for k, v in d.items():
+            if isinstance(v, list):
+                out.append(f"{k}:")
+                out += [f"- {json.dumps(x)}" for x in v]
+            else:
+                out.append(f"{k}: {json.dumps(v)}")
+        return "\n".join(out) + "\n"
+
+
+def push(path: str, repo: str, private: bool = False, log=None) -> str:
+    """Upload a pack to a Hugging Face model repo (made if needed) and update its
+    card. Needs a token with write access (HF_TOKEN or `huggingface-cli login`)."""
+    from . import api as A
+    if not REPO.match(repo):
+        raise ValueError(f"{repo}: not a Hugging Face repo name like 'you/my-deltas'")
+    i = A.info(path)
+    name = os.path.basename(path)
+    meta = {k: i[k] for k in ("kind", "model", "goes_on", "root", "needs_root", "bytes", "method")
+            if i.get(k) is not None}
+    hf = _api()
+    try:
+        hf.create_repo(repo, private=private, exist_ok=True)
+    except Exception as e:
+        if "401" in str(e) or "403" in str(e) or "token" in str(e).lower():
+            raise ValueError("Hugging Face refused: log in with a write token first "
+                             "(`huggingface-cli login`, or set HF_TOKEN)") from None
+        raise
+    if log:
+        log(f"uploading {name} to {repo}")
+    hf.upload_file(path_or_fileobj=path, path_in_repo=name, repo_id=repo,
+                   commit_message=f"Add {name}")
+    old = _read_card(repo)
+    packs = _card_packs(old or "")
+    packs[name] = meta
+    hf.upload_file(path_or_fileobj=_card(repo, packs, old).encode("utf-8"),
+                   path_in_repo="README.md", repo_id=repo,
+                   commit_message=f"deltapack: list {name}")
+    return f"{repo}/{name}"
+
+
+def _find_root(root: str, near: str | None, log=None) -> str:
+    """A Hub pack 'org/repo/file' whose output root is `root`: in `near` first,
+    then in any repo tagged with that root."""
+    repos = [near] if near else []
+    try:
+        repos += [m.id for m in _api().list_models(filter=root_tag(root), limit=50)
+                  if m.id != near]
+    except Exception:
+        pass
+    for r in repos:
+        for name, p in _card_packs(_read_card(r) or "").items():
+            if p.get("root") == root:
+                return f"{r}/{name}"
+    raise ValueError(f"no pack on Hugging Face makes root {root[:16]}… (looked in "
+                     f"{', '.join(repos) or 'repos tagged ' + root_tag(root)}); "
+                     "download the base yourself and give it first")
+
+
+def pull(ref: str, log=None) -> list[str]:
+    """Download a Hub pack and everything under it (its base and any deltas it goes
+    on). Returns local paths, base first, ready for get / chat / open."""
+    from . import pack as P
+    from . import st
+    m = HUB_FILE.match(ref)
+    if not m:
+        raise ValueError(f"{ref}: give a pack on Hugging Face as 'org/repo/file.mdp'")
+    chain = []
+    cur = ref
+    for _ in range(P.MAX_LAYERS + 64):
+        local = pack(cur, log)
+        chain.append(local)
+        meta = st.SafeFile(local).metadata
+        if meta.get("format") == P.MDP:
+            repo = cur[: -len(HUB_FILE.match(cur).group(1)) - 1]
+            cur = _find_root(meta["base_root_sha256"], repo, log)
+            continue
+        return chain[::-1]
+    raise ValueError(f"{ref}: chain too long")
