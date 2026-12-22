@@ -1,0 +1,171 @@
+"""The simple way to use deltapack, from Python or through the CLI.
+
+    import deltapack as dp
+    dp.base("Qwen/Qwen2.5-0.5B-Instruct")                     # -> Qwen2.5-0.5B-Instruct.mbp
+    dp.make("Qwen2.5-0.5B-Instruct.mbp", "org/my-finetune")    # -> my-finetune.mdp
+    dp.get("Qwen2.5-0.5B-Instruct.mbp", "my-finetune.mdp", out="my-finetune/")
+    model, tok = dp.load("Qwen2.5-0.5B-Instruct.mbp", "my-finetune.mdp")
+
+Anywhere a model is asked for, a local folder or a Hugging Face name works;
+anywhere a pack is asked for, a local file or "org/repo/file.mdp" works.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+
+from . import hub
+from . import methods as M
+from . import pack as P
+from . import st
+from .ui import Progress, file_size, info as say, size
+
+
+def _name(ref: str) -> str:
+    return os.path.basename(os.path.normpath(ref.split("@")[0])) or "model"
+
+
+def _ref(ref: str) -> str:
+    """What a pack records about where a model came from: a Hub name as given,
+    a local path only by its folder name (never the full path)."""
+    return ref if hub.is_repo_id(ref) else _name(ref)
+
+
+def open(base: str, *deltas: str, quiet: bool = True):
+    """A lazy view of base + deltas (nothing is written)."""
+    log = None if quiet else say
+    v = P.Pack(hub.pack(base, log))
+    for d in deltas:
+        v = P.Applied(v, hub.pack(d, log))
+    return v
+
+
+def base(model: str, out: str | None = None, *, group: int = 64, quiet: bool = False) -> str:
+    """Make a 4-bit base pack (.mbp) from a model folder or Hugging Face name."""
+    path = hub.model(model, None if quiet else say)
+    out = out or _name(model) + ".mbp"
+    bar = Progress("base pack", quiet)
+    P.pack_base(path, out, group, source=_ref(model), progress=bar)
+    bar.done(f"{out}  {size(file_size(out))}")
+    return out
+
+
+def _parent_weights(parent) -> str | None:
+    """The original weights of the model the delta goes on, if known and reachable."""
+    ref = parent.meta.get("target_id") or parent.meta.get("source")
+    if ref and (os.path.exists(ref) or hub.is_repo_id(ref)):
+        return ref
+    return None
+
+
+def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
+         method: str = "auto", base_weights: str | None = None,
+         opt: M.Options | None = None, quiet: bool = False) -> str:
+    """Make a delta pack (.mdp) that turns `base` (plus the deltas in `on`, in
+    order) into `finetune`.
+
+    method "auto" picks per tensor: a small low-rank adapter where the change is
+    low-rank, otherwise new 4-bit codes. It needs the original weights of the
+    model the delta goes on; they are found from the pack when it was made from
+    a Hugging Face name, or given with base_weights=. Without them, "auto"
+    falls back to "grid4" (always works, deltas are larger)."""
+    log = None if quiet else say
+    parent = open(base, *on, quiet=quiet)
+    ft = hub.model(finetune, log)
+    out = out or _name(finetune) + ".mdp"
+    bw = base_weights or _parent_weights(parent)
+    if method != "grid4" and not bw:
+        if method != "auto":
+            raise ValueError(f"method {method} needs the original weights of the model the "
+                             "delta goes on: pass base_weights= (--base-weights)")
+        say("note: original base weights not found, so using grid4 (pass --base-weights "
+            "for smaller deltas)", quiet)
+        method = "grid4"
+    bw_path = hub.model(bw, log) if method != "grid4" else None
+    bar = Progress("delta pack", quiet)
+    meta = P.pack_delta(parent, ft, out, target_id=_ref(finetune), parent_id=P._label(parent),
+                        method=method, base_weights=bw_path, opt=opt, progress=bar)
+    counts = json.loads(meta.get("kinds", "{}"))
+    mix = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
+    bar.done(f"{out}  {size(file_size(out))}" + (f"  ({mix})" if mix else ""))
+    return out
+
+
+def get(base: str, *deltas: str, out: str, dtype: str = "auto", quiet: bool = False) -> str:
+    """Apply deltas to a base pack and write the result: a Hugging Face model
+    folder (default), or a 4-bit .mbp when `out` ends in .mbp."""
+    v = open(base, *deltas, quiet=quiet)
+    bar = Progress("writing", quiet)
+    if out.endswith(".mbp"):
+        P.write_view(v, out, progress=bar)
+    else:
+        from .hfout import export_folder
+        export_folder(v, out, dtype=dtype, progress=bar)
+    bar.done(f"{out}  {size(file_size(out))}")
+    return out
+
+
+def info(path: str) -> dict:
+    """What a pack holds, without reading its tensors."""
+    f = st.SafeFile(hub.pack(path))
+    m = f.metadata
+    tensors = json.loads(m.get("tensors", "{}"))
+    kinds = {}
+    for t in tensors.values():
+        k = t["kind"]
+        if k == "q4g+stack":
+            k = f"stack of {len(t['layers'])}"
+        kinds[k] = kinds.get(k, 0) + 1
+    files = json.loads(m.get("files", "{}"))
+    r = {"path": path, "bytes": os.path.getsize(f.path), "format": m.get("format"),
+         "tensors": len(tensors), "kinds": kinds, "signed": "signature" in m}
+    if m.get("format") == P.MBP:
+        r.update(kind="base pack", model=m.get("source", ""), root=m["root_sha256"],
+                 source_dtype=m.get("source_dtype"), files=sorted(files),
+                 calibrated="calibration" in m)
+    else:
+        r.update(kind="delta pack", model=m.get("target_id", ""), goes_on=m.get("parent_id", ""),
+                 method=m.get("method"), needs_root=m.get("base_root_sha256"),
+                 root=m.get("root_sha256_out"),
+                 files={k: v["kind"] for k, v in files.items()})
+    return r
+
+
+def load(base: str, *deltas: str, dtype=None, device: str | None = None, quiet: bool = True):
+    """Load base + deltas as a transformers model and tokenizer.
+
+    dtype defaults to float16 on GPU and float32 on CPU. The model is written to a
+    temporary folder first (deleted after loading)."""
+    try:
+        import torch
+        import transformers
+    except ImportError:
+        raise ValueError("load and chat need PyTorch and transformers: "
+                         "pip install 'deltapack[torch]'") from None
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = dtype or (torch.float16 if device != "cpu" else torch.float32)
+    v = open(base, *deltas, quiet=quiet)
+    if "config.json" not in getattr(v, "files", {}):
+        raise ValueError("this pack has no config.json (packs made before deltapack 0.2 "
+                         "don't carry model files); remake it with `deltapack base`")
+    tmp = tempfile.mkdtemp(prefix="deltapack-")
+    try:
+        from .hfout import export_folder
+        bar = Progress("loading", quiet)
+        export_folder(v, os.path.join(tmp, "m"), progress=bar)
+        bar.done()
+        path = os.path.join(tmp, "m")
+        transformers.utils.logging.disable_progress_bar()
+        cfg = transformers.AutoConfig.from_pretrained(path)
+        arch = (cfg.architectures or [""])[0]
+        cls = (transformers.AutoModelForCausalLM if arch.endswith("ForCausalLM")
+               else transformers.AutoModel)
+        model = cls.from_pretrained(path, dtype=dtype).to(device).eval()
+        tok = None
+        if any(n.startswith("tokenizer") for n in v.files):
+            tok = transformers.AutoTokenizer.from_pretrained(path)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return model, tok

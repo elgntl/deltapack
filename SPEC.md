@@ -1,6 +1,6 @@
 # deltapack — Specification v1
 
-Status: draft v1.4 (2026-12-22): delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+Status: draft v1.5 (2026-12-22): packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -174,9 +174,6 @@ Independent of sharding and file order.
 growth) → `raw`; tensor only in fine-tune → `raw`; tensor only in base →
 listed as `deleted`; non-float → `raw`. Never silently misaligned.
 
-**Non-weight files** (tokenizer, config, chat template) are carried as `raw`
-uint8 entries under `__files__/<path>`.
-
 ### 4.3 Delta chains and stacked layers (v1.4)
 
 A delta's parent is any applied model, named by `base_root_sha256`: a base pack,
@@ -209,6 +206,29 @@ the `.mdp` changes; only its parent does.
 Composing deltas that were each made from the *same* parent (instruct + an
 unrelated style tune) is not a chain: it has no defined output hash and is an
 approximation, like merging two LoRAs. v1.4 does not offer it.
+
+### 4.4 Model files (v1.5)
+
+A pack also carries the model's small non-weight files, so it is a complete
+model: config, tokenizer, chat template, generation config.
+
+- Taken from the top level of the model folder: names ending in `.json`, `.txt`,
+  `.model`, `.jinja`, `.tiktoken`, at most 64 MiB each. Never code (`*.py`),
+  never the safetensors index. Names must match `[A-Za-z0-9][A-Za-z0-9._-]*`
+  (no paths); a loader rejects any other name.
+- Each file is a uint8 entry `__files__/<name>`.
+- `.mbp`: `files = {name: sha256}`, `files_root = root_hash(files)`.
+- `.mdp`: `files = {name: {kind, sha256}}` with kind `same` (parent's copy,
+  no bytes stored), `new` (bytes stored) or `deleted`; `files_root_out` is the
+  root hash of the resulting `{name: sha256}`. Applying checks every file hash
+  and the files root, like tensors.
+- Also recorded: `weights_name` (the weights file stem, e.g. `model` or
+  `diffusion_pytorch_model`) and `source_dtype` (most common float dtype of the
+  source weights), used when writing a normal model folder.
+- Model names in `source` / `target_id` / `parent_id` are Hugging Face names as
+  given, or only the folder name for local models: never a full local path.
+
+Packs without these keys (v1.4 and earlier) stay valid; they carry weights only.
 
 ## 5. Encoder pipeline
 
