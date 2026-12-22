@@ -174,3 +174,14 @@ python -m pytest -q
 
 The README images are drawn by `docs/img/make_images.py`. Its numbers come from the
 measured results in `docs/eval3/`, and the terminal images are real transcripts.
+
+## License
+
+deltapack is free for **noncommercial** use: personal projects, research,
+study, hobby use, and use by schools, charities, public research organizations
+and government institutions. It is licensed under the
+[PolyForm Noncommercial License 1.0.0](LICENSE).
+
+**Commercial use needs a separate license.** If your company wants to use
+deltapack commercially, contact me on LinkedIn:
+https://www.linkedin.com/in/elgntl/
