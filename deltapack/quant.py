@@ -84,11 +84,24 @@ def digest_raw(dtype: str, shape, data: bytes) -> str:
 
 # ---------- grid4: fine-tune quantized on the base's grid -------------------
 
-def grid_plan(sB: np.ndarray, f32: np.ndarray, group: int):
+RESCALE = 0.9    # in a shrunken tensor, escape groups whose own scale is below this × the base's
+SHRUNK = 0.95    # a tensor has shrunk when its median own/base scale ratio is below this
+
+
+def grid_plan(sB: np.ndarray, f32: np.ndarray, group: int, rescale: float | None = None):
     """Escape groups and the scale map the fine-tune is coded on: base scales,
-    except escape groups, which get their own scale (rule of §3.1)."""
+    except escape groups, which get their own scale (rule of §3.1). A group escapes
+    when it leaves the base grid's range, or (encoder choice, v1.6) when its own
+    scale is finer than `rescale` × the base scale in a tensor whose weights shrank as a
+    whole (median scale ratio below SHRUNK), e.g. a later training checkpoint."""
+    rescale = RESCALE if rescale is None else rescale
     raw = codes_raw(f32, sB, group)
     esc = ((raw < QMIN) | (raw > QMAX)).any(axis=2)          # [out, ng]
+    if rescale > 0:
+        own = scales_for(f32, group).astype(np.float32)
+        base = sB.astype(np.float32)
+        if np.median(own / base) < SHRUNK:
+            esc |= own < np.float32(rescale) * base
     smap = sB.copy()
     if esc.any():
         fg = _groups(f32, group)[esc]                        # [n_esc, group]
