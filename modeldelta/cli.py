@@ -79,9 +79,14 @@ def main(argv=None):
     d = sub.add_parser("pack", help="base.mbp + fine-tune -> delta.mdp")
     d.add_argument("base_pack"); d.add_argument("finetune"); d.add_argument("out")
     d.add_argument("--id", default="")
+    d.add_argument("--on", action="append", default=[], metavar="DELTA",
+                   help="stack on base_pack + these deltas (in order, repeatable): the parent "
+                        "is that chain, read lazily; --base-weights is then the parent's "
+                        "original weights (e.g. the Instruct model)")
     d.add_argument("--method", choices=M.METHODS, default="grid4",
                    help="grid4: patch mode, plain 4-bit result; lowrank / sign1: unmerged "
-                        "adapter-style deltas; auto: lowrank where it fits, else sign1")
+                        "adapter-style deltas; auto: lowrank where the update is low-rank, "
+                        "else grid4")
     d.add_argument("--base-weights", help="original base model: needed for lowrank/sign1/auto; "
                                           "for grid4 it lets unchanged tensors ship as 'same'")
     d.add_argument("-v", "--verbose", action="store_true")
@@ -95,8 +100,10 @@ def main(argv=None):
     d.add_argument("--text", default="models/eval/ultrachat_test_gen.parquet")
     _method_opts(d)
 
-    a = sub.add_parser("apply", help="base.mbp + delta.mdp -> finetune.mbp (verified)")
-    a.add_argument("base_pack"); a.add_argument("delta"); a.add_argument("out")
+    a = sub.add_parser("apply", help="base.mbp + delta.mdp [delta.mdp ...] -> finetune.mbp "
+                                     "(verified; several deltas apply as a chain, in order)")
+    a.add_argument("base_pack"); a.add_argument("deltas", nargs="+", metavar="delta")
+    a.add_argument("out")
 
     v = sub.add_parser("verify", help="check every hash of a .mbp or .mdp (and its signature)")
     v.add_argument("pack")
@@ -159,21 +166,23 @@ def main(argv=None):
                                hess=_hess(args.calib), calib_path=args.calib)
             print(f"wrote {args.out} ({_size(args.out):,} B) root={meta['root_sha256'][:16]}")
         elif args.cmd == "pack":
-            meta = P.pack_delta(args.base_pack, args.finetune, args.out, args.id,
+            parent = P.open_chain(args.base_pack, *args.on) if args.on else args.base_pack
+            meta = P.pack_delta(parent, args.finetune, args.out, args.id,
                                 method=args.method, base_weights=args.base_weights,
                                 opt=_opt(args), log=print if args.verbose else None,
                                 hess=_hess(args.calib), calib_path=args.calib)
             print(f"kinds: {meta['kinds']}")
             if args.stamp or args.gate_kl is not None:
                 from .quality import gate_and_stamp
-                ev = gate_and_stamp(args.base_pack, args.out, args.finetune,
+                ev = gate_and_stamp(parent, args.out, args.finetune,
                                     args.tokenizer or args.finetune, args.text, args.gate_kl)
                 print(f"quality: KL={ev['kl']:.4f} top1={ev['top1_agree']:.3f}"
                       + (f" (gate {args.gate_kl}: pass)" if args.gate_kl is not None else ""))
             r = _size(args.base_pack) / max(_size(args.out), 1)
             print(f"wrote {args.out} ({_size(args.out):,} B, {r:.1f}x smaller than base pack)")
         elif args.cmd == "apply":
-            meta = P.apply_delta(args.base_pack, args.delta, args.out)
+            parent = P.open_chain(args.base_pack, *args.deltas[:-1])
+            meta = P.apply_delta(parent, args.deltas[-1], args.out)
             print(f"wrote {args.out}, all tensor hashes verified, root={meta['root_sha256'][:16]}")
         elif args.cmd == "verify":
             fmt = st.SafeFile(args.pack).metadata.get("format")

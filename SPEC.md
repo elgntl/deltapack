@@ -1,6 +1,6 @@
 # Model Delta — Specification v1
 
-Status: draft v1.3 (2026-12-22): conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+Status: draft v1.4 (2026-12-22): delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -177,6 +177,39 @@ listed as `deleted`; non-float → `raw`. Never silently misaligned.
 **Non-weight files** (tokenizer, config, chat template) are carried as `raw`
 uint8 entries under `__files__/<path>`.
 
+### 4.3 Delta chains and stacked layers (v1.4)
+
+A delta's parent is any applied model, named by `base_root_sha256`: a base pack,
+or a base pack plus earlier deltas (`base → instruct → abliterated`). Nothing in
+the `.mdp` changes; only its parent does.
+
+- **Unmerged on unmerged.** When a `lowrank`/`sign1` delta lands on a tensor that
+  already carries unmerged layers, the applied tensor becomes
+  `kind = "q4g+stack"` with `layers = [{kind, delta_meta, streams}, …]`, bottom
+  first, at most 8 (`MAX_LAYERS`). Layer `i`'s streams are stored as
+  `<tensor>::d::<stream>` for `i = 0` and `<tensor>::d<i>::<stream>` above.
+  A single layer keeps the v1 form `q4g+<method>`.
+- **Digest chain.** `d₀ = digest(q4g base part)`,
+  `dᵢ₊₁ = digest_unmerged(kindᵢ, dᵢ, streamsᵢ, metaᵢ)`; the tensor's `sha256` is
+  the last one. Layer order and the parent are therefore bound by the hash: a
+  delta applied to the wrong parent, a missing middle delta, or reordered layers
+  are all rejected. One layer gives exactly the v1 digest.
+- **Materialization.** `fp16( fp32(deq) + Σᵢ Δ̂ᵢ )`, summed in fp32 in layer
+  order; one rounding, as for a single layer.
+- **`grid4` on a stack flattens it**: the fine-tune is coded on the parent's base
+  grid and the result is a plain `q4g` tensor (its layers are gone).
+- **Encoding against a chain.** `lowrank`/`sign1` code `Δ = F − P` where `P` is
+  the parent's *original* weights (`--base-weights`, e.g. the Instruct model),
+  so nothing is re-rounded into 4-bit; `--absorb` fits `F − materialized(P)`,
+  absorbing the whole chain's error so far.
+- Packing and applying read the parent lazily (`open_chain(base, d1, …)`):
+  intermediate packs need not exist on disk. CLI: `pack … --on d1.mdp`,
+  `apply base.mbp d1.mdp d2.mdp out.mbp`.
+
+Composing deltas that were each made from the *same* parent (instruct + an
+unrelated style tune) is not a chain: it has no defined output hash and is an
+approximation, like merging two LoRAs. v1.4 does not offer it.
+
 ## 5. Encoder pipeline
 
 1. Align tensors (§4 rules).
@@ -212,6 +245,14 @@ uint8 entries under `__files__/<path>`.
 - The prototype verifies every tensor before touching live weights (phase 1),
   then copies in one critical section (phase 2, the only pause), and routes
   each batch row to its own adapter.
+- **Chains in patch mode**: `activate(d1, d2, …)` makes the live weights the
+  whole chain with one pause; `push(d)`/`pop()` move the top; rollback is
+  `activate()`. The runtime tracks the current root.
+- **Stacked adapters**: an adapter whose parent is another loaded adapter's
+  output (root match) serves as a stack; a request for the top adapter gets its
+  parents too (`route(["abliterated"])` → instruct + abliterated), or names an
+  explicit stack. An adapter can also sit on a patched state (heavy step patched
+  with grid4, light step as an adapter). Roots are checked at load and per batch.
 - **Lazy apply** (`pack.Applied`): reads base pack + delta one tensor at a time,
   checking each tensor's `sha256_out` as it is read, without writing the applied
   pack (`verify()` reads all and checks the root). Used by the 7B eval, where the

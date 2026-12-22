@@ -77,6 +77,65 @@ def _raw_entry(name, dtype, shape, data, entries):
             "sha256": Q.digest_raw(dtype, shape, data)}
 
 
+MAX_LAYERS = 8  # unmerged deltas stacked on one tensor (SPEC §4.3)
+
+
+def _prefix(i: int) -> str:
+    """Stream prefix of unmerged layer i in an .mbp: d, d1, d2, ..."""
+    return "d" if i == 0 else f"d{i}"
+
+
+def layers_of(entry: dict) -> list[dict]:
+    """Unmerged layers of an .mbp tensor entry, bottom first: [{kind, delta_meta, streams}]."""
+    k = entry["kind"]
+    if k == "q4g+stack":
+        return entry["layers"]
+    if k.startswith("q4g+"):
+        return [{"kind": k[4:], "delta_meta": entry["delta_meta"], "streams": entry["streams"]}]
+    return []
+
+
+def chain_digest(base_digest: str, layers) -> str:
+    """Digest of base + unmerged layers [(kind, streams, meta)], applied in order.
+    One layer gives exactly the v1 q4g+<method> digest."""
+    d = base_digest
+    for kind, streams, meta in layers:
+        d = M.digest_unmerged(kind, d, streams, meta)
+    return d
+
+
+def _unmerged_entry(name, shape, q, s, group, layers, entries):
+    """q4g base part + unmerged layers [(kind, streams, meta)] -> .mbp entry."""
+    if not 1 <= len(layers) <= MAX_LAYERS:
+        raise st.FormatError(f"tensor {name}: {len(layers)} unmerged layers (max {MAX_LAYERS})")
+    e = _q4g_entry(name, shape, q, s, group, entries)
+    bd = e["sha256"]
+    for i, (kind, streams, meta) in enumerate(layers):
+        if kind not in M.UNMERGED:
+            raise st.FormatError(f"tensor {name}: unknown unmerged kind {kind}")
+        for k, v in streams.items():
+            entries[f"{name}::{_prefix(i)}::{k}"] = _u8(v)
+    if len(layers) == 1:
+        kind, streams, meta = layers[0]
+        e.update({"kind": "q4g+" + kind, "delta_meta": meta, "streams": sorted(streams)})
+    else:
+        e.update({"kind": "q4g+stack",
+                  "layers": [{"kind": k, "delta_meta": m, "streams": sorted(st_)}
+                             for k, st_, m in layers]})
+    e["base_sha256"] = bd
+    e["sha256"] = chain_digest(bd, layers)
+    return e
+
+
+def _sum_layers(layers, shape) -> np.ndarray:
+    """Σ Δ̂_i in fp32, in layer order (SPEC §3.4 materialization)."""
+    tot = None
+    for kind, streams, meta in layers:
+        dh = M.decode(kind, streams, Q.mat(shape), meta)
+        tot = dh if tot is None else tot + dh
+    return tot
+
+
 def _calib_info(hess, calib_path):
     if hess is None:
         return {}
@@ -145,17 +204,17 @@ class Pack:
     def raw(self, name) -> bytes:
         return self.f.get_bytes(f"{name}::raw")
 
-    def delta_streams(self, name) -> dict:
-        m = self.tensors[name]
-        return {k: self.f.get_bytes(f"{name}::d::{k}") for k in m["streams"]}
+    def layers(self, name) -> list[tuple]:
+        """Unmerged layers of a tensor as [(kind, streams, delta_meta)], bottom first."""
+        return [(L["kind"], {k: self.f.get_bytes(f"{name}::{_prefix(i)}::{k}") for k in L["streams"]},
+                 L["delta_meta"]) for i, L in enumerate(layers_of(self.tensors[name]))]
 
     def delta_f32(self, name) -> np.ndarray:
-        """Unmerged delta Δ̂ of a q4g+<method> tensor (what an adapter kernel adds)."""
-        m = self.tensors[name]
-        return M.decode(m["kind"][4:], self.delta_streams(name), Q.mat(m["shape"]), m["delta_meta"])
+        """Σ of the unmerged deltas of a q4g+… tensor (what adapter kernels add)."""
+        return _sum_layers(self.layers(name), self.tensors[name]["shape"])
 
     def tensor_f16(self, name) -> np.ndarray:
-        """Dequantized weights (q4g), materialized base+delta, or the raw tensor."""
+        """Dequantized weights (q4g), materialized base+deltas, or the raw tensor."""
         m = self.tensors[name]
         if m["kind"] == "q4g":
             return Q.dequant(*self.q4g(name), self.group).reshape(m["shape"])
@@ -169,24 +228,40 @@ class Pack:
         m = self.tensors[name]
         return _as_f32(name, self.tensor_f16(name), m["dtype"] if m["kind"] == "raw" else None)
 
+    def digest(self, name) -> str:
+        m = self.tensors[name]
+        if m["kind"] == "q4g":
+            return Q.digest_q4g(m["shape"], *self.q4g(name), self.group)
+        if m["kind"].startswith("q4g+"):
+            bd = Q.digest_q4g(m["shape"], *self.q4g(name), self.group)
+            if bd != m["base_sha256"]:
+                raise IntegrityError(f"tensor {name}: base part hash mismatch")
+            layers = self.layers(name)
+            if not 1 <= len(layers) <= MAX_LAYERS:
+                raise st.FormatError(f"tensor {name}: bad unmerged layer count")
+            return chain_digest(bd, layers)
+        if m["kind"] == "raw":
+            return Q.digest_raw(m["dtype"], m["shape"], self.raw(name))
+        raise st.FormatError(f"tensor {name}: unknown kind {m['kind']}")
+
     @_malformed
     def verify(self) -> None:
         digests = {}
         for name, m in self.tensors.items():
-            if m["kind"] == "q4g":
-                d = Q.digest_q4g(m["shape"], *self.q4g(name), self.group)
-            elif m["kind"].startswith("q4g+"):
-                bd = Q.digest_q4g(m["shape"], *self.q4g(name), self.group)
-                if bd != m["base_sha256"]:
-                    raise IntegrityError(f"tensor {name}: base part hash mismatch")
-                d = M.digest_unmerged(m["kind"][4:], bd, self.delta_streams(name), m["delta_meta"])
-            else:
-                d = Q.digest_raw(m["dtype"], m["shape"], self.raw(name))
+            d = self.digest(name)
             if d != m["sha256"]:
                 raise IntegrityError(f"tensor {name}: hash mismatch")
             digests[name] = d
         if root_hash(digests) != self.root:
             raise IntegrityError("root hash mismatch")
+
+
+def open_chain(base, *deltas):
+    """base.mbp (path or view) + deltas applied in order, as a lazy view (no files written)."""
+    v = base if not isinstance(base, str) else Pack(base)
+    for d in deltas:
+        v = Applied(v, d)
+    return v
 
 
 # --------------------------------------------------------------- delta pack
@@ -205,7 +280,7 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
     if method != "grid4" and not base_weights:
         raise ValueError(f"method {method} needs the original base weights (--base-weights)")
     opt = opt or M.Options()
-    base = Pack(base_pack)
+    base = Pack(base_pack) if isinstance(base_pack, str) else base_pack
     g = base.group
     ft = st.open_model(finetune_path)
     bw = st.open_model(base_weights) if base_weights else None
@@ -221,7 +296,9 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
                 and bw[name].entries[name][0] == t.dtype
                 and bw[name].get_bytes(name) == ft[name].get_bytes(name)):
             meta_t[name] = {"kind": "same", "sha256_out": bm["sha256"]}
-        elif same_shape and bm["kind"] == "q4g" and t.dtype in st.FLOAT_DTYPES:
+        elif same_shape and bm["kind"].startswith("q4g") and t.dtype in st.FLOAT_DTYPES:
+            # parent is q4g, or q4g + unmerged layers (a chain): grid4 re-codes on the
+            # parent's base grid (flattening its layers); lowrank/sign1 push a layer
             mshape = Q.mat(t.shape)
             f32 = st.to_f32(t).reshape(mshape)
             use_grid4, d, plan = method == "grid4", None, None
@@ -283,6 +360,10 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
             log(f"{name:60s} {kind}" + (f" rank={meta_t[name]['delta_meta']['rank']}"
                                          if kind == "lowrank" else ""))
     out_digests = {n: m["sha256_out"] for n, m in meta_t.items() if m["kind"] != "deleted"}
+    for name, m in meta_t.items():
+        if m["kind"] in M.UNMERGED and len(layers_of(base.tensors[name])) >= MAX_LAYERS:
+            raise ValueError(f"{name}: parent already has {MAX_LAYERS} unmerged layers; "
+                             "use --method grid4 to flatten the stack")
     meta = {"format": MDP, "base_root_sha256": base.root, "group_size": g,
             "target_id": target_id, "parent_id": parent_id, "method": method,
             "options": json.dumps(vars(opt)), "kinds": json.dumps(counts),
@@ -296,146 +377,186 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
 
 @_cleanup_on_error
 @_malformed
-def apply_delta(base_pack: str, delta_pack: str, out_path: str) -> dict:
-    """base.mbp + ft.mdp -> ft.mbp. Every tensor is verified before publish."""
-    base = Pack(base_pack)
-    d = st.SafeFile(delta_pack)
-    m = d.metadata
-    if m.get("format") != MDP:
-        raise st.FormatError(f"{delta_pack}: not an {MDP} pack")
-    if m["base_root_sha256"] != base.root:
-        raise IntegrityError("delta was made for a different base pack")
-    g = base.group
-    if int(m["group_size"]) != g:
-        raise IntegrityError("group size mismatch")
-    tmeta = json.loads(m["tensors"])
+def apply_delta(base_pack, delta_pack: str, out_path: str) -> dict:
+    """base.mbp (path or view, e.g. open_chain(...)) + ft.mdp -> ft.mbp.
+    Every tensor is verified before publish."""
+    return write_view(Applied(base_pack, delta_pack), out_path)
+
+
+def write_view(v, out_path: str) -> dict:
+    """Write a pack view (Pack or Applied) as an .mbp, checking every tensor hash."""
+    g = v.group
     entries, out_t = st.Writer(out_path), {}
-    for name, tm in sorted(tmeta.items()):
-        kind = tm["kind"]
-        if kind == "deleted":
-            continue
-        if kind == "grid4":
-            streams = {k: d.get_bytes(f"{name}::{k}")
-                       for k in ("mask", "vals", "esc_idx", "esc_scale", "esc_codes")}
-            if _stream_hash(streams) != tm["payload_sha256"]:
-                raise IntegrityError(f"tensor {name}: payload hash mismatch")
-            q, s = Q.grid_apply(*base.q4g(name), streams, g)
-            e = _q4g_entry(name, tm["shape"], q, s, g, entries)
-        elif kind in M.UNMERGED:
-            streams = {k: d.get_bytes(f"{name}::d::{k}") for k in tm["streams"]}
-            if _stream_hash(streams) != tm["payload_sha256"]:
-                raise IntegrityError(f"tensor {name}: payload hash mismatch")
-            M.decode(kind, streams, Q.mat(tm["shape"]), tm["delta_meta"])  # structural check
-            qB, sB = base.q4g(name)
-            e = _q4g_entry(name, tm["shape"], qB, sB, g, entries)
-            for k, v in streams.items():
-                entries[f"{name}::d::{k}"] = _u8(v)
-            e.update({"kind": "q4g+" + kind, "base_sha256": e["sha256"],
-                      "delta_meta": tm["delta_meta"], "streams": sorted(streams),
-                      "sha256": M.digest_unmerged(kind, e["sha256"], streams, tm["delta_meta"])})
-        elif kind == "same":
-            bm = base.tensors[name]
-            if bm["kind"] == "q4g":
-                e = _q4g_entry(name, bm["shape"], *base.q4g(name), g, entries)
+    try:
+        for name in sorted(v.tensors):
+            tm = v.tensors[name]
+            if tm["kind"] == "q4g":
+                e = _q4g_entry(name, tm["shape"], *v.q4g(name), g, entries)
+            elif tm["kind"].startswith("q4g+"):
+                e = _unmerged_entry(name, tm["shape"], *v.q4g(name), g, v.layers(name), entries)
+            elif tm["kind"] == "raw":
+                e = _raw_entry(name, tm["dtype"], tm["shape"], v.raw(name), entries)
             else:
-                e = _raw_entry(name, bm["dtype"], bm["shape"], base.raw(name), entries)
+                raise st.FormatError(f"tensor {name}: unknown kind {tm['kind']}")
+            if e["sha256"] != tm["sha256"]:
+                raise IntegrityError(f"tensor {name}: output hash mismatch")
+            out_t[name] = e
+        root = root_hash({n: e["sha256"] for n, e in out_t.items()})
+        if root != v.root:
+            raise IntegrityError("output root hash mismatch")
+        meta = {"format": MBP, "quant": "q4g", "group_size": g,
+                "source": v.meta.get("target_id", v.meta.get("source", "")),
+                "tensors": json.dumps(out_t, sort_keys=True), "root_sha256": root}
+        entries.close(meta)
+    except BaseException:
+        entries.abort()
+        raise
+    return meta
+
+
+_GRID4_KEYS = ("mask", "vals", "esc_idx", "esc_scale", "esc_codes")
+
+
+class Applied:
+    """A virtual .mbp: parent (Pack or another Applied) + one .mdp, read one tensor
+    at a time, without writing the applied pack. Chains: open_chain(base, d1, d2).
+
+    `tensors` holds the .mbp entries the applied pack would have (from metadata
+    only). Each tensor is checked against the delta's sha256_out when its data is
+    first read; `verify()` reads all and checks the root."""
+
+    @_malformed
+    def __init__(self, parent, delta_pack: str):
+        self.parent = Pack(parent) if isinstance(parent, str) else parent
+        self.d = st.SafeFile(delta_pack)
+        m = self.d.metadata
+        if m.get("format") != MDP:
+            raise st.FormatError(f"{delta_pack}: not an {MDP} pack")
+        if m["base_root_sha256"] != self.parent.root:
+            raise IntegrityError("delta was made for a different base pack")
+        self.group = self.parent.group
+        if int(m["group_size"]) != self.group:
+            raise IntegrityError("group size mismatch")
+        self.meta = m
+        self.root = m["root_sha256_out"]
+        self.dtensors = json.loads(m["tensors"])
+        self.tensors = {}
+        for name, tm in self.dtensors.items():
+            if tm["kind"] != "deleted":
+                self.tensors[name] = self._entry(name, tm)
+        self._cache = (None, None)
+
+    def _entry(self, name, tm) -> dict:
+        kind = tm["kind"]
+        if kind == "same":
+            return dict(self.parent.tensors[name])
+        if kind in ("grid4", "q4g"):
+            return {"kind": "q4g", "shape": tm["shape"], "sha256": tm["sha256_out"]}
+        if kind == "raw":
+            return {"kind": "raw", "dtype": tm["dtype"], "shape": tm["shape"],
+                    "sha256": tm["sha256_out"]}
+        if kind in M.UNMERGED:
+            pe = self.parent.tensors[name]
+            if not pe["kind"].startswith("q4g"):
+                raise st.FormatError(f"tensor {name}: unmerged delta on a raw tensor")
+            below = layers_of(pe)
+            if len(below) + 1 > MAX_LAYERS:
+                raise st.FormatError(f"tensor {name}: more than {MAX_LAYERS} unmerged layers")
+            new = {"kind": kind, "delta_meta": tm["delta_meta"], "streams": tm["streams"]}
+            e = {"shape": tm["shape"], "sha256": tm["sha256_out"],
+                 "base_sha256": pe.get("base_sha256", pe["sha256"])}
+            if not below:
+                e.update({"kind": "q4g+" + kind, "delta_meta": tm["delta_meta"],
+                          "streams": tm["streams"]})
+            else:
+                e.update({"kind": "q4g+stack", "layers": below + [new]})
+            return e
+        raise st.FormatError(f"tensor {name}: unknown kind {kind}")
+
+    def _resolve(self, name):
+        """(q, s, layers) or raw bytes of one tensor, hash-checked; last one cached."""
+        if self._cache[0] == name:
+            return self._cache[1]
+        tm, e, g, d = self.dtensors[name], self.tensors[name], self.group, self.d
+        kind = tm["kind"]
+        if kind == "same":
+            p = self.parent
+            res = ("raw", p.raw(name)) if e["kind"] == "raw" else \
+                ("q4g", *p.q4g(name), p.layers(name) if e["kind"] != "q4g" else [])
+        elif kind == "grid4":
+            streams = {k: d.get_bytes(f"{name}::{k}") for k in _GRID4_KEYS}
+            if _stream_hash(streams) != tm["payload_sha256"]:
+                raise IntegrityError(f"tensor {name}: payload hash mismatch")
+            res = ("q4g", *Q.grid_apply(*self.parent.q4g(name), streams, g), [])
         elif kind == "q4g":
             shape = Q.mat(tm["shape"])
             q = Q.unpack_nibbles(d.get_bytes(f"{name}::codes"), shape)
             s = np.frombuffer(d.get_bytes(f"{name}::scales"), "<f2").reshape(
                 shape[0], shape[1] // g)
-            e = _q4g_entry(name, tm["shape"], q, s, g, entries)
+            res = ("q4g", q, s, [])
         elif kind == "raw":
-            e = _raw_entry(name, tm["dtype"], tm["shape"], d.get_bytes(f"{name}::raw"), entries)
-        else:
-            raise st.FormatError(f"tensor {name}: unknown kind {kind}")
-        if e["sha256"] != tm["sha256_out"]:
-            raise IntegrityError(f"tensor {name}: output hash mismatch")
-        out_t[name] = e
-    root = root_hash({n: e["sha256"] for n, e in out_t.items()})
-    if root != m["root_sha256_out"]:
-        raise IntegrityError("output root hash mismatch")
-    meta = {"format": MBP, "quant": "q4g", "group_size": g,
-            "source": m.get("target_id", ""), "tensors": json.dumps(out_t, sort_keys=True),
-            "root_sha256": root}
-    entries.close(meta)
-    return meta
-
-
-class Applied:
-    """base.mbp + ft.mdp read lazily, one tensor at a time, without writing ft.mbp.
-
-    Each tensor is checked against the delta's sha256_out as it is read (the root hash
-    is only known to hold once every tensor has been read; `verify()` reads them all)."""
-
-    def __init__(self, base_pack: str, delta_pack: str):
-        self.base = Pack(base_pack)
-        self.d = st.SafeFile(delta_pack)
-        m = self.d.metadata
-        if m.get("format") != MDP:
-            raise st.FormatError(f"{delta_pack}: not an {MDP} pack")
-        if m["base_root_sha256"] != self.base.root:
-            raise IntegrityError("delta was made for a different base pack")
-        self.g = self.base.group
-        self.meta = m
-        self.tensors = {n: tm for n, tm in json.loads(m["tensors"]).items()
-                        if tm["kind"] != "deleted"}
-
-    def _check(self, name, digest):
-        if digest != self.tensors[name]["sha256_out"]:
-            raise IntegrityError(f"tensor {name}: output hash mismatch")
-        return digest
-
-    def digest_and_f16(self, name):
-        tm, g, d = self.tensors[name], self.g, self.d
-        kind = tm["kind"]
-        if kind == "same":
-            bm = self.base.tensors[name]
-            return self._check(name, bm["sha256"]), self.base.tensor_f16(name)
-        if kind == "grid4":
-            streams = {k: d.get_bytes(f"{name}::{k}")
-                       for k in ("mask", "vals", "esc_idx", "esc_scale", "esc_codes")}
-            q, s = Q.grid_apply(*self.base.q4g(name), streams, g)
-            dg = self._check(name, Q.digest_q4g(tm["shape"], q, s, g))
-            return dg, Q.dequant(q, s, g).reshape(tm["shape"])
-        if kind in M.UNMERGED:
+            res = ("raw", d.get_bytes(f"{name}::raw"))
+        else:  # unmerged: push one layer onto the parent's
             streams = {k: d.get_bytes(f"{name}::d::{k}") for k in tm["streams"]}
-            qB, sB = self.base.q4g(name)
-            dg = self._check(name, M.digest_unmerged(
-                kind, Q.digest_q4g(tm["shape"], qB, sB, g), streams, tm["delta_meta"]))
-            dh = M.decode(kind, streams, Q.mat(tm["shape"]), tm["delta_meta"])
-            return dg, M.materialize(qB, sB, g, dh).reshape(tm["shape"])
-        if kind == "q4g":
-            shape = Q.mat(tm["shape"])
-            q = Q.unpack_nibbles(d.get_bytes(f"{name}::codes"), shape)
-            s = np.frombuffer(d.get_bytes(f"{name}::scales"), "<f2").reshape(
-                shape[0], shape[1] // g)
-            dg = self._check(name, Q.digest_q4g(tm["shape"], q, s, g))
-            return dg, Q.dequant(q, s, g).reshape(tm["shape"])
-        if kind == "raw":
-            data = d.get_bytes(f"{name}::raw")
-            dg = self._check(name, Q.digest_raw(tm["dtype"], tm["shape"], data))
-            return dg, np.frombuffer(data, st._NP[tm["dtype"]]).reshape(tm["shape"])
-        raise st.FormatError(f"tensor {name}: unknown kind {kind}")
+            if _stream_hash(streams) != tm["payload_sha256"]:
+                raise IntegrityError(f"tensor {name}: payload hash mismatch")
+            M.decode(kind, streams, Q.mat(tm["shape"]), tm["delta_meta"])  # structural check
+            p = self.parent
+            below = p.layers(name) if p.tensors[name]["kind"] != "q4g" else []
+            res = ("q4g", *p.q4g(name), below + [(kind, streams, tm["delta_meta"])])
+        # hash check against what the delta promised
+        if res[0] == "raw":
+            dg = Q.digest_raw(e["dtype"], e["shape"], res[1])
+        else:
+            dg = Q.digest_q4g(e["shape"], res[1], res[2], g)
+            if res[3]:
+                dg = chain_digest(dg, res[3])
+        if dg != e["sha256"]:
+            raise IntegrityError(f"tensor {name}: output hash mismatch")
+        self._cache = (name, res)
+        return res
+
+    def q4g(self, name):
+        r = self._resolve(name)
+        if r[0] != "q4g":
+            raise st.FormatError(f"tensor {name}: not q4g")
+        return r[1], r[2]
+
+    def raw(self, name) -> bytes:
+        r = self._resolve(name)
+        if r[0] != "raw":
+            raise st.FormatError(f"tensor {name}: not raw")
+        return r[1]
+
+    def layers(self, name):
+        r = self._resolve(name)
+        return r[3] if r[0] == "q4g" else []
+
+    def delta_f32(self, name):
+        return _sum_layers(self.layers(name), self.tensors[name]["shape"])
 
     def tensor_f16(self, name):
-        """Dequantized/materialized weights (raw tensors in their own dtype)."""
-        return self.digest_and_f16(name)[1]
-
-    def raw_dtype(self, name):
-        tm = self.tensors[name]
-        if tm["kind"] == "raw":
-            return tm["dtype"]
-        if tm["kind"] == "same" and self.base.tensors[name]["kind"] == "raw":
-            return self.base.tensors[name]["dtype"]
-        return None
+        e = self.tensors[name]
+        r = self._resolve(name)
+        if r[0] == "raw":
+            return np.frombuffer(r[1], st._NP[e["dtype"]]).reshape(e["shape"])
+        if r[3]:
+            return M.materialize(r[1], r[2], self.group,
+                                 _sum_layers(r[3], e["shape"])).reshape(e["shape"])
+        return Q.dequant(r[1], r[2], self.group).reshape(e["shape"])
 
     def tensor_f32(self, name):
-        return _as_f32(name, self.tensor_f16(name), self.raw_dtype(name))
+        e = self.tensors[name]
+        return _as_f32(name, self.tensor_f16(name), e["dtype"] if e["kind"] == "raw" else None)
 
+    def digest(self, name):
+        self._resolve(name)
+        return self.tensors[name]["sha256"]
+
+    @_malformed
     def verify(self):
-        digests = {n: self.digest_and_f16(n)[0] for n in self.tensors}
-        if root_hash(digests) != self.meta["root_sha256_out"]:
+        digests = {n: self.digest(n) for n in self.tensors}
+        if root_hash(digests) != self.root:
             raise IntegrityError("output root hash mismatch")
 
 

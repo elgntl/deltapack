@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 
 from . import pack as P
 
@@ -52,19 +51,17 @@ def compare(a: dict, b: dict, min_top1=0.9, min_overlap=0.7) -> dict:
 
 def evaluate_delta(base_pack, delta_pack, ref_model_dir, tok_dir, text_parquet,
                    seqs=4, length=256) -> dict:
-    """Apply in a temp dir, then KL(fine-tune || delivered) on chat text, plus
-    the delivered model's fingerprint."""
+    """Apply lazily (base_pack: path or view), then KL(fine-tune || delivered) on
+    chat text, plus the delivered model's fingerprint."""
     from . import tlm
-    with tempfile.TemporaryDirectory() as td:
-        applied = os.path.join(td, "applied.mbp")
-        P.apply_delta(base_pack, delta_pack, applied)
-        toks = tlm.chat_tokens(tok_dir, text_parquet, rows=(2000, 4000), seqs=seqs,
-                               length=length, seed=7)
-        model = tlm.load(ref_model_dir, ref_model_dir)
-        ref = tlm.logprobs(model, toks)
-        tlm.set_weights(model, tlm.weights_from_pack(applied))
-        s = tlm.score(model, toks, ref)
-        fp = fingerprint(model, tok_dir)
+    applied = P.Applied(base_pack, delta_pack)
+    toks = tlm.chat_tokens(tok_dir, text_parquet, rows=(2000, 4000), seqs=seqs,
+                           length=length, seed=7)
+    model = tlm.load(ref_model_dir, ref_model_dir)
+    ref = tlm.logprobs(model, toks)
+    tlm.set_weights(model, tlm.weights_from_pack(applied))
+    s = tlm.score(model, toks, ref)
+    fp = fingerprint(model, tok_dir)
     return {"kl": s["kl"], "top1_agree": s["top1_agree"], "tokens": int(toks.numel())}, fp
 
 

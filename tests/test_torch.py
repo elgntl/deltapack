@@ -145,3 +145,104 @@ def test_runtime_multi_adapter_mixed_batch(tiny, tmp_path):
         # adapter adds Δ̂ in fp32; the materialized pack rounds base+Δ̂ to fp16 once
         assert torch.allclose(mixed[row], want, atol=1e-3), (name, (mixed[row] - want).abs().max())
     assert rt.memory_report()["adapters_total_bytes"] > 0
+
+
+def _child(parent_dir, tmp_path, scale, seed, rank=1):
+    """A fine-tune of the model in parent_dir (e.g. abliterated-like edit of instruct)."""
+    rng = np.random.default_rng(seed)
+    src = st.open_model(str(parent_dir))
+    ws = {}
+    for k in src:
+        w = st.to_f32(src[k].get(k))
+        if w.ndim == 2 and "embed" not in k:
+            upd = rng.standard_normal((w.shape[0], rank)) @ rng.standard_normal((rank, w.shape[1]))
+            w = w + (upd * scale * np.abs(w).mean() / np.abs(upd).mean()).astype(np.float32)
+        ws[k] = w
+    out = tmp_path / f"c{seed}"
+    os.makedirs(out)
+    st.write(str(out / "model.safetensors"), {k: bf16(v) for k, v in ws.items()})
+    return str(out)
+
+
+def _chain_packs(d, tmp_path, m1, m2):
+    bp = str(tmp_path / "b.mbp")
+    P.pack_base(str(d / "base"), bp)
+    inst = _variant(d, tmp_path, 0.2, 31)
+    abl = _child(inst, tmp_path, 0.1, 32)
+    d1, d2 = str(tmp_path / "d1.mdp"), str(tmp_path / "d2.mdp")
+    P.pack_delta(bp, inst, d1, method=m1, base_weights=str(d / "base"))
+    P.pack_delta(P.open_chain(bp, d1), abl, d2, method=m2, base_weights=inst)
+    return bp, d1, d2
+
+
+def _ref_logits(d, view, x):
+    from modeldelta import tlm
+    m = tlm.build_model(str(d / "base"))
+    tlm.set_weights(m, tlm.weights_from_pack(view))
+    with torch.no_grad():
+        return m(x).logits
+
+
+X = torch.tensor([[1, 5, 9, 33, 70, 2], [7, 7, 3, 1, 0, 4], [3, 2, 1, 9, 9, 9]])
+
+
+def test_runtime_adapter_stack(tiny, tmp_path):
+    from modeldelta.runtime import Runtime
+    d, _ = tiny
+    bp, d1, d2 = _chain_packs(d, tmp_path, "lowrank", "lowrank")
+    rt = Runtime(bp, str(d / "base"))
+    with pytest.raises(P.IntegrityError):
+        rt.load_adapter("abl", d2)              # its parent (instruct) is not loaded yet
+    rt.load_adapter("inst", d1)
+    rt.load_adapter("abl", d2)
+    assert rt.stack_for("abl") == ("inst", "abl")
+    out = rt.logits(X, ["abl", "inst", None])  # one batch: stack, single adapter, base
+    want = [_ref_logits(d, P.open_chain(bp, d1, d2), X[0:1])[0],
+            _ref_logits(d, P.open_chain(bp, d1), X[1:2])[0],
+            _ref_logits(d, P.Pack(bp), X[2:3])[0]]
+    for row in range(3):
+        assert torch.allclose(out[row], want[row], atol=1e-3), (row, (out[row] - want[row]).abs().max())
+    # an explicit stack must sit on the right states, in order
+    with pytest.raises(P.IntegrityError):
+        rt.logits(X[:1], [["abl"]])
+    with pytest.raises(P.IntegrityError):
+        rt.logits(X[:1], [["abl", "inst"]])
+
+
+def test_runtime_patch_chain_push_pop(tiny, tmp_path):
+    from modeldelta.runtime import Runtime
+    d, _ = tiny
+    bp, d1, d2 = _chain_packs(d, tmp_path, "grid4", "lowrank")
+    rt = Runtime(bp, str(d / "base"))
+    base_logits = rt.logits(X)
+    t = rt.push(d1)
+    assert t["root"] == P.open_chain(bp, d1).root
+    assert torch.allclose(rt.logits(X), _ref_logits(d, P.open_chain(bp, d1), X), atol=1e-5)
+    rt.push(d2)
+    assert torch.allclose(rt.logits(X), _ref_logits(d, P.open_chain(bp, d1, d2), X), atol=1e-5)
+    rt.pop()
+    assert torch.allclose(rt.logits(X), _ref_logits(d, P.open_chain(bp, d1), X), atol=1e-5)
+    rt.activate(d1, d2)                         # whole chain in one pause
+    assert torch.allclose(rt.logits(X), _ref_logits(d, P.open_chain(bp, d1, d2), X), atol=1e-5)
+    with pytest.raises(P.IntegrityError):
+        rt.activate(d2)                         # d2 alone does not fit the base
+    rt.rollback()
+    assert torch.equal(rt.logits(X), base_logits)
+
+
+def test_runtime_adapter_on_patched_model(tiny, tmp_path):
+    """Heavy step patched in (grid4), light step served as an adapter on top."""
+    from modeldelta.runtime import Runtime
+    d, _ = tiny
+    bp, d1, d2 = _chain_packs(d, tmp_path, "grid4", "lowrank")
+    rt = Runtime(bp, str(d / "base"))
+    with pytest.raises(P.IntegrityError):
+        rt.load_adapter("abl", d2)              # model is still the base
+    rt.activate(d1)
+    rt.load_adapter("abl", d2)
+    out = rt.logits(X[:2], ["abl", None])
+    assert torch.allclose(out[0], _ref_logits(d, P.open_chain(bp, d1, d2), X[0:1])[0], atol=1e-3)
+    assert torch.allclose(out[1], _ref_logits(d, P.open_chain(bp, d1), X[1:2])[0], atol=1e-5)
+    rt.rollback()                               # adapter no longer has its parent
+    with pytest.raises(P.IntegrityError):
+        rt.logits(X[:1], ["abl"])

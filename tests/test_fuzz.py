@@ -68,3 +68,42 @@ def test_mutated_packs_fail_cleanly(packs, which, tmp_path):
         # a mutation that survived must have produced a fully verified pack
         P.Pack(out).verify()
         os.remove(out)
+
+
+@pytest.fixture(scope="module")
+def stack(tmp_path_factory):
+    """An applied pack with two unmerged layers per tensor, and a chained delta."""
+    d = tmp_path_factory.mktemp("fuzzstack")
+    rng = np.random.default_rng(1)
+    B = make_base(rng)
+    I = finetune_of(B, rng, lr=0.2, vocab_grow=0)
+    A = finetune_of(I, rng, lr=0.05, rank=1, vocab_grow=0)
+    b, i, a = save(d / "b.st", B), save(d / "i.st", I), save(d / "a.st", A)
+    bp = str(d / "b.mbp")
+    P.pack_base(b, bp)
+    P.pack_delta(bp, i, str(d / "d1.mdp"), method="lowrank", base_weights=b)
+    P.pack_delta(P.open_chain(bp, str(d / "d1.mdp")), a, str(d / "d2.mdp"), method="sign1",
+                 base_weights=i)
+    P.apply_delta(P.open_chain(bp, str(d / "d1.mdp")), str(d / "d2.mdp"), str(d / "A.mbp"))
+    return {"base": bp, "d1": str(d / "d1.mdp"), "d2": str(d / "d2.mdp"), "stacked": str(d / "A.mbp")}
+
+
+@pytest.mark.parametrize("which", ["stacked", "d2"])
+def test_mutated_chains_fail_cleanly(stack, which, tmp_path):
+    rng = np.random.default_rng(7 if which == "stacked" else 8)
+    src = open(stack[which], "rb").read()
+    bad, out = str(tmp_path / "bad"), str(tmp_path / "out.mbp")
+    for _ in range(int(os.environ.get("FUZZ_ITERS", "60"))):
+        open(bad, "wb").write(_mutate(src, rng))
+        try:
+            if which == "stacked":
+                p = P.Pack(bad)
+                p.verify()
+                P.write_view(p, out)
+            else:
+                P.apply_delta(P.open_chain(stack["base"], stack["d1"]), bad, out)
+        except CLEAN:
+            assert not os.path.exists(out)
+            continue
+        P.Pack(out).verify()
+        os.remove(out)

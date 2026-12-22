@@ -14,7 +14,9 @@ the base B (bf16) disagree, i.e. where the fine-tune changed the answer.
 Variants: B bf16, B 4-bit (the base pack alone), F plain 4-bit (RTN, on its own
 grid), and base pack + each delta, read lazily through pack.Applied.
 
-usage: python scripts/eval_layerwise.py BASE_DIR FT_DIR BASE_PACK OUT.json DELTA.mdp...
+usage: python scripts/eval_layerwise.py BASE_DIR FT_DIR BASE_PACK OUT.json SPEC...
+  SPEC = [OTHER_BASE.mbp:]d1.mdp[+d2.mdp...]   a chain of deltas on BASE_PACK (or on
+         OTHER_BASE.mbp); its row is labelled with the files and their total size.
 """
 from __future__ import annotations
 
@@ -214,14 +216,21 @@ def main():
     tok = AutoTokenizer.from_pretrained(a.base)
     bp = P.Pack(a.base_pack)
     sources = {"F bf16 (reference)": FileSource(a.ft), "B bf16": FileSource(a.base),
-               "B 4-bit (base pack, no delta)": PackSource(bp),
+               f"{os.path.basename(a.base_pack)} alone (no delta)": PackSource(bp),
                "F plain 4-bit (RTN)": RTNSource(a.ft, bp.group)}
     sizes = {"base_pack": os.path.getsize(a.base_pack)}
-    for d in a.deltas:
-        ap_ = P.Applied(a.base_pack, d)
-        name = f"base pack + {os.path.basename(d)} ({os.path.getsize(d) / 1e6:.1f} MB)"
-        sources[name] = PackSource(ap_)
-        sizes[os.path.basename(d)] = os.path.getsize(d)
+    for spec in a.deltas:
+        # [OTHER_BASE.mbp:]d1.mdp[+d2.mdp...]  -> that base + the deltas as a chain
+        bpath, _, chain = spec.rpartition(":") if spec.count(":") else ("", "", spec)
+        ds = chain.split("+")
+        view = P.open_chain(bpath or a.base_pack, *ds)
+        nbytes = sum(os.path.getsize(d) for d in ds)
+        label = " + ".join(os.path.basename(d) for d in ds)
+        if bpath:
+            label = f"{os.path.basename(bpath)} + {label}"
+        name = f"{label} ({nbytes / 1e6:.1f} MB)"
+        sources[name] = PackSource(view)
+        sizes[label] = nbytes
     ref = "F bf16 (reference)"
     wiki = wiki_tokens(tok, a.wiki, a.seqs, a.length)
     chat = tlm.chat_tokens(a.base, a.chat, rows=tlm.EVAL_ROWS, seqs=a.seqs, length=a.length)
