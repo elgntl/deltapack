@@ -62,7 +62,7 @@ def export_lora(delta_path: str, out_dir: str, base_model: str = "",
         "target_modules": sorted({m.split(".")[-1] for m in ranks}),
         "rank_pattern": {m: r for m, r in ranks.items()},
         "alpha_pattern": {m: r for m, r in ranks.items()},
-        "model_delta": {"delta_root_sha256_out": meta.get("root_sha256_out"),
+        "deltapack": {"delta_root_sha256_out": meta.get("root_sha256_out"),
                         "base_root_sha256": meta.get("base_root_sha256")},
     }
     with open(os.path.join(out_dir, "adapter_config.json"), "w") as f:

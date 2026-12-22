@@ -177,7 +177,7 @@ One base pack, the pretrained model, plus two deltas applied in order:
 
 Each was compared with packing the abliterated model directly. Quality is against the
 original abliterated bf16 model (same eval as above). Every chain was also applied to a
-file with `mdelta apply base d1 d2 out` and `verify` passed.
+file with `deltapack apply base d1 d2 out` and `verify` passed.
 
 **Qwen2.5-0.5B** (4 × 512 tokens per set; `docs/eval3/chain_qwen05.json`):
 

@@ -25,10 +25,10 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from modeldelta import methods as M  # noqa: E402
-from modeldelta import pack as P  # noqa: E402
-from modeldelta import st  # noqa: E402
-from modeldelta import tlm  # noqa: E402
+from deltapack import methods as M  # noqa: E402
+from deltapack import pack as P  # noqa: E402
+from deltapack import st  # noqa: E402
+from deltapack import tlm  # noqa: E402
 
 DELTAS = {  # name -> (method, options, calibrated)
     "grid4": ("grid4", M.Options(), False),

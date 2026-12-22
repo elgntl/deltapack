@@ -1,28 +1,28 @@
-# Model Delta
+# deltapack
 
 Ship a base model once, then each fine-tune as a small delta pack.
 Spec: [SPEC.md](SPEC.md). Status: Phase 0–1 reference implementation (NumPy, CPU).
 
 ```bash
 pip install -e '.[test]'
-mdelta measure  BASE_DIR FINETUNE_DIR --json report.json   # Phase 0: is this pair worth it?
-mdelta pack-base BASE_DIR base.mbp                          # 4-bit base pack (q4g)
-mdelta pick-base MODEL_A MODEL_B MODEL_C ...                # which model should be the base?
-mdelta pack     base.mbp FINETUNE_DIR ft.mdp --id my-ft     # delta on the base's grid (grid4)
-mdelta pack     base.mbp FINETUNE_DIR ft.mdp --method auto --base-weights BASE_DIR
-mdelta apply    base.mbp ft.mdp ft.mbp                      # every tensor hash verified
-mdelta verify   ft.mbp
-mdelta export   ft.mbp ft-fp16.safetensors                  # dequantized, for other tools
-mdelta export-lora ft.mdp lora_dir/                         # lowrank delta -> PEFT adapter (vLLM, LoRAX)
+deltapack measure  BASE_DIR FINETUNE_DIR --json report.json   # Phase 0: is this pair worth it?
+deltapack pack-base BASE_DIR base.mbp                          # 4-bit base pack (q4g)
+deltapack pick-base MODEL_A MODEL_B MODEL_C ...                # which model should be the base?
+deltapack pack     base.mbp FINETUNE_DIR ft.mdp --id my-ft     # delta on the base's grid (grid4)
+deltapack pack     base.mbp FINETUNE_DIR ft.mdp --method auto --base-weights BASE_DIR
+deltapack apply    base.mbp ft.mdp ft.mbp                      # every tensor hash verified
+deltapack verify   ft.mbp
+deltapack export   ft.mbp ft-fp16.safetensors                  # dequantized, for other tools
+deltapack export-lora ft.mdp lora_dir/                         # lowrank delta -> PEFT adapter (vLLM, LoRAX)
 ```
 
 Chains — a delta on top of another delta (base → instruct → abliterated):
 
 ```bash
-mdelta pack base.mbp INSTRUCT_DIR instruct.mdp --method auto --base-weights BASE_DIR
-mdelta pack base.mbp ABLITERATED_DIR abl.mdp --on instruct.mdp \
+deltapack pack base.mbp INSTRUCT_DIR instruct.mdp --method auto --base-weights BASE_DIR
+deltapack pack base.mbp ABLITERATED_DIR abl.mdp --on instruct.mdp \
        --method auto --base-weights INSTRUCT_DIR                # parent = base + instruct.mdp
-mdelta apply base.mbp instruct.mdp abl.mdp abl.mbp          # whole chain, every hash verified
+deltapack apply base.mbp instruct.mdp abl.mdp abl.mbp          # whole chain, every hash verified
 ```
 
 Each delta is bound to its exact parent: skipping or reordering a delta is
@@ -33,14 +33,14 @@ and as stacked adapters (a request for `abl` gets `instruct` + `abl`). See SPEC 
 Calibration, quality gate and signing (need `pip install torch transformers cryptography`):
 
 ```bash
-mdelta calibrate BASE_DIR h_base.npz --tokenizer TOK_DIR     # layer statistics from chat text
-mdelta calibrate FINETUNE_DIR h_ft.npz --tokenizer TOK_DIR
-mdelta pack-base BASE_DIR base.mbp --calib h_base.npz       # GPTQ base, same format
-mdelta pack base.mbp FINETUNE_DIR ft.mdp --method auto --base-weights BASE_DIR \
+deltapack calibrate BASE_DIR h_base.npz --tokenizer TOK_DIR     # layer statistics from chat text
+deltapack calibrate FINETUNE_DIR h_ft.npz --tokenizer TOK_DIR
+deltapack pack-base BASE_DIR base.mbp --calib h_base.npz       # GPTQ base, same format
+deltapack pack base.mbp FINETUNE_DIR ft.mdp --method auto --base-weights BASE_DIR \
        --calib h_ft.npz --absorb --gate-kl 0.05 --tokenizer TOK_DIR
-mdelta keygen key.pem key.pub && mdelta sign ft.mdp key.pem
-mdelta verify ft.mdp --pubkey key.pub                       # hashes + signature
-mdelta check ft.mbp ft.mdp --config FINETUNE_DIR --tokenizer TOK_DIR   # behaviour fingerprint
+deltapack keygen key.pem key.pub && deltapack sign ft.mdp key.pem
+deltapack verify ft.mdp --pubkey key.pub                       # hashes + signature
+deltapack check ft.mbp ft.mdp --config FINETUNE_DIR --tokenizer TOK_DIR   # behaviour fingerprint
 ```
 
 ### Delta methods (`--method`)

@@ -1,6 +1,6 @@
 # Phase 0 results — Qwen2.5-0.5B family (2026-12-21)
 
-`mdelta measure`, group size 64, rank-16 SVD energy on all 2-D layer weights.
+`deltapack measure`, group size 64, rank-16 SVD energy on all 2-D layer weights.
 4-bit model = 262 MB of quantizable weights (q4g). Sizes use zlib, not yet a
 context entropy coder.
 

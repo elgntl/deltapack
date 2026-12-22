@@ -5,11 +5,11 @@ import struct
 import numpy as np
 import pytest
 
-from modeldelta import pack as P
-from modeldelta import quant as Q
-from modeldelta import st
-from modeldelta.cli import main
-from modeldelta.measure import measure
+from deltapack import pack as P
+from deltapack import quant as Q
+from deltapack import st
+from deltapack.cli import main
+from deltapack.measure import measure
 
 from conftest import bf16, finetune_of, make_base, save
 
@@ -190,7 +190,7 @@ def test_decompression_bomb_rejected():
 
 
 def test_signatures(tmp_path, pair):
-    from modeldelta import sign as S
+    from deltapack import sign as S
     base_st, ft_st, _, _ = pair
     bp, dp = str(tmp_path / "b.mbp"), str(tmp_path / "d.mdp")
     P.pack_base(base_st, bp)
@@ -212,7 +212,7 @@ def test_signatures(tmp_path, pair):
 
 
 def test_fingerprint_compare_tolerance():
-    from modeldelta.quality import compare
+    from deltapack.quality import compare
     a = {"version": 1, "topk": 5, "prompts": 1, "ids": [[[1, 2, 3, 4, 5]] * 10]}
     b = {"version": 1, "topk": 5, "prompts": 1, "ids": [[[1, 2, 3, 4, 9]] * 9 + [[7, 2, 3, 4, 5]]]}
     r = compare(a, b)

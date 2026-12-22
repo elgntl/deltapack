@@ -1,4 +1,4 @@
-# Model Delta — Specification v1
+# deltapack — Specification v1
 
 Status: draft v1.4 (2026-12-22): delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
@@ -34,7 +34,7 @@ compressor for API-only models.
 ## 3. Numeric definitions (normative)
 
 All decode math is integer or a single IEEE rounding. The NumPy reference
-decoder in `modeldelta/` is the source of truth; faster decoders must match it
+decoder in `deltapack/` is the source of truth; faster decoders must match it
 byte for byte.
 
 ### 3.1 Base quantization (`q4g`)
@@ -214,7 +214,7 @@ approximation, like merging two LoRAs. v1.4 does not offer it.
 
 1. Align tensors (§4 rules).
 2. Choose the method (§3.4); `auto` decides per tensor.
-3. **Calibration** (optional, `mdelta calibrate` → `--calib`): per-layer input
+3. **Calibration** (optional, `deltapack calibrate` → `--calib`): per-layer input
    statistics `H = XᵀX/N` from chat text (UltraChat rows 0–2000; evaluation
    uses disjoint rows). With `H`, every encoder minimizes the layer's *output*
    error `tr(ΔH Δᵀ)` instead of weight error:
@@ -228,11 +228,11 @@ approximation, like merging two LoRAs. v1.4 does not offer it.
 4. **Quality gate and stamp** (`--gate-kl`, `--stamp`): apply the delta, measure
    KL(fine-tune ‖ delivered) on held-out chat text, refuse to write the delta if
    above the threshold, record `eval` and the behaviour `fingerprint`.
-5. **Signature** (`mdelta sign`): ed25519 over the canonical JSON of the
+5. **Signature** (`deltapack sign`): ed25519 over the canonical JSON of the
    metadata without the signature fields. Metadata holds every payload hash
    and the root, so the signature covers all bytes.
 
-## 6. Runtime (prototype: `modeldelta/runtime.py`)
+## 6. Runtime (prototype: `deltapack/runtime.py`)
 
 - **Patch mode**: apply `grid4` deltas tensor by tensor (integer add). Swap is
   either double-buffered (2× during swap) or in-place with a short drain
@@ -257,7 +257,7 @@ approximation, like merging two LoRAs. v1.4 does not offer it.
   checking each tensor's `sha256_out` as it is read, without writing the applied
   pack (`verify()` reads all and checks the root). Used by the 7B eval, where the
   applied 4 GB file did not fit the disk.
-- **Fingerprint check** (`mdelta check`): top-5 token IDs at every position of
+- **Fingerprint check** (`deltapack check`): top-5 token IDs at every position of
   3 fixed prompts on the delivered model, compared with tolerance (≥ 90% equal
   top-1, ≥ 70% mean top-5 overlap).
 

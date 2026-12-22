@@ -2,7 +2,7 @@
 byte for byte (SPEC §3). Changing them is a format break."""
 import numpy as np
 
-from modeldelta import quant as Q
+from deltapack import quant as Q
 
 BASE = "cfd7cedb43eea6d4956f1970a5afd5017057e053903a7df4b9583dcd324ccc35"
 APPLIED = "a475a8b301f5ee7ad9473187fd5929ddd48449f7a586f058df1f83424b551255"

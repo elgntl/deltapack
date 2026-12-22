@@ -4,12 +4,12 @@ import os
 import numpy as np
 import pytest
 
-from modeldelta import methods as M
-from modeldelta import pack as P
-from modeldelta import st
-from modeldelta.cli import main
-from modeldelta.measure import measure
-from modeldelta.pick import pick_base
+from deltapack import methods as M
+from deltapack import pack as P
+from deltapack import st
+from deltapack.cli import main
+from deltapack.measure import measure
+from deltapack.pick import pick_base
 
 from conftest import finetune_of, make_base, save
 
@@ -57,7 +57,7 @@ def test_sign1_outliers_improve_fidelity():
 def test_sign1_rejects_corrupt_outlier_index():
     d = np.random.default_rng(4).standard_normal((64, 64)).astype(np.float32)
     kind, s, meta = M.encode("sign1", d, M.Options(outliers=0.02))
-    from modeldelta import quant as Q
+    from deltapack import quant as Q
     gaps = np.frombuffer(Q.unz(s["oidx"], 1 << 20), "<u4").copy()
     gaps[-1] = 10_000_000
     s["oidx"] = Q.z(gaps.tobytes())
@@ -178,7 +178,7 @@ def test_auto_measured_choice_prefers_more_accurate():
 
 
 def test_pick_cost_when_energy_target_unreachable():
-    from modeldelta.pick import pair_cost
+    from deltapack.pick import pair_cost
     d = np.random.default_rng(14).standard_normal((256, 256)).astype(np.float32)
     b, cos, kind = pair_cost(d, d.shape, M.Options(max_rank=16))
     assert kind == "lowrank" and b == 2 * 16 * 512 and 0 < cos < 1

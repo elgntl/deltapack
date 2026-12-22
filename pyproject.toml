@@ -1,7 +1,7 @@
 [project]
-name = "modeldelta"
+name = "deltapack"
 version = "0.1.0"
-description = "Model Delta: base pack + per-fine-tune delta packs"
+description = "deltapack: base pack + per-fine-tune delta packs"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]
 
@@ -9,7 +9,7 @@ dependencies = ["numpy>=1.24"]
 test = ["pytest"]
 
 [project.scripts]
-mdelta = "modeldelta.cli:main"
+deltapack = "deltapack.cli:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

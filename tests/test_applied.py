@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from modeldelta import pack as P
+from deltapack import pack as P
 
 
 @pytest.mark.parametrize("method", ["grid4", "lowrank", "sign1", "auto"])
