@@ -14,6 +14,7 @@ import os
 import numpy as np
 
 from . import methods as M
+from . import quant as Q
 from . import st
 
 
@@ -33,10 +34,14 @@ def export_lora(delta_path: str, out_dir: str, base_model: str = "",
         streams = {k: d.get_bytes(f"{name}::d::{k}") for k in tm["streams"]}
         if M.stream_hash(streams) != tm["payload_sha256"]:
             raise ValueError(f"{name}: payload hash mismatch")
-        m, n = tm["shape"]
+        shape = tm["shape"]
+        m, n = Q.mat(shape)
         r = int(tm["delta_meta"]["rank"])
         u = np.frombuffer(streams["U"], "<f2").reshape(m, r)
         v = np.frombuffer(streams["V"], "<f2").reshape(r, n)
+        if len(shape) > 2:  # conv: PEFT LoRA is Conv(in->r, kernel) then Conv(r->out, 1x1)
+            v = v.reshape(r, *shape[1:])
+            u = u.reshape(m, r, *([1] * (len(shape) - 2)))
         module = name[: -len(".weight")]
         tensors[f"base_model.model.{module}.lora_A.weight"] = v.copy()
         tensors[f"base_model.model.{module}.lora_B.weight"] = u.copy()

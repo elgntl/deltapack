@@ -9,6 +9,7 @@ from __future__ import annotations
 import numpy as np
 
 from . import methods as M
+from . import quant as Q
 from . import st
 
 
@@ -50,15 +51,15 @@ def pick_base(paths: list[str], opt: M.Options | None = None, sample: float = 0.
         refs = [m[name].get(name) for m in models]
         shapes = {r.shape for r in refs}
         floaty = all(r.dtype in st.FLOAT_DTYPES for r in refs)
-        if len(shapes) > 1 or not floaty or refs[0].array.ndim != 2:
+        if len(shapes) > 1 or not floaty or refs[0].array.ndim < 2:
             raw = [m[name].get_bytes(name) for m in models]
             for c in range(N):
                 for j in range(N):
                     if c != j and raw[c] != raw[j]:
                         cost[c, j] += len(raw[j])
             continue
-        full = refs[0].shape
-        xs = [_sample_rows(st.to_f32(r), sample) for r in refs]
+        full = Q.mat(refs[0].shape)
+        xs = [_sample_rows(st.to_f32(r).reshape(full), sample) for r in refs]
         for c in range(N):
             for j in range(N):
                 if c == j:

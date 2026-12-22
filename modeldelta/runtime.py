@@ -67,13 +67,14 @@ class Runtime:
                 q, s = Q.grid_apply(*self.base.q4g(name), streams, g)
                 if Q.digest_q4g(tm["shape"], q, s, g) != tm["sha256_out"]:
                     raise P.IntegrityError(f"{name}: output hash mismatch")
-                w = Q.dequant(q, s, g)
+                w = Q.dequant(q, s, g).reshape(tm["shape"])
             elif kind in M.UNMERGED:
                 streams = {k: d.get_bytes(f"{name}::d::{k}") for k in tm["streams"]}
                 if M.stream_hash(streams) != tm["payload_sha256"]:
                     raise P.IntegrityError(f"{name}: payload hash mismatch")
                 w = M.materialize(*self.base.q4g(name), g,
-                                  M.decode(kind, streams, tm["shape"], tm["delta_meta"]))
+                                  M.decode(kind, streams, Q.mat(tm["shape"]),
+                                           tm["delta_meta"])).reshape(tm["shape"])
             else:
                 raise ValueError(f"{name}: kind {kind} not supported in patch mode")
             if name not in self.params:
@@ -131,14 +132,14 @@ class Runtime:
                 raise P.IntegrityError(f"{tname}: payload hash mismatch")
             mod = tname[: -len(".weight")]
             if tm["kind"] == "lowrank":
-                mm, n = tm["shape"]
+                mm, n = Q.mat(tm["shape"])
                 r = int(tm["delta_meta"]["rank"])
                 u = self.torch.from_numpy(np.frombuffer(streams["U"], "<f2").reshape(mm, r).astype(np.float32))
                 v = self.torch.from_numpy(np.frombuffer(streams["V"], "<f2").reshape(r, n).astype(np.float32))
                 mods[mod] = ("lowrank", (u, v))
                 nbytes += len(streams["U"]) + len(streams["V"])
             else:  # sign1: prototype keeps the dense Δ̂ (a real kernel keeps the bits)
-                dh = M.decode("sign1", streams, tm["shape"], tm["delta_meta"])
+                dh = M.decode("sign1", streams, Q.mat(tm["shape"]), tm["delta_meta"])
                 mods[mod] = ("dense", (self.torch.from_numpy(dh),))
                 nbytes += sum(len(v) for v in streams.values())
         self.adapters[name] = mods

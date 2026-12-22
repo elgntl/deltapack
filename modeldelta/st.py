@@ -107,6 +107,8 @@ class Writer:
     """Streaming safetensors writer: tensor bytes go to a temp file as they are
     added, so a pack never has to fit in RAM. Use like a dict, then close()."""
 
+    CHUNK = 1 << 24
+
     def __init__(self, path: str):
         self.path = path
         self._tmp_data = path + ".data.tmp"
@@ -125,12 +127,29 @@ class Writer:
         self._off += len(data)
 
     def close(self, metadata: dict | None = None):
+        """Finish in place: shift the data up by the header size (back to front,
+        so a pack needs its own size on disk, not twice it), write the header,
+        then publish atomically."""
         self._f.close()
         header = dict(self._header)
         if metadata:
             header["__metadata__"] = {k: str(v) for k, v in metadata.items()}
-        _assemble(self.path, header, self._tmp_data)
-        os.remove(self._tmp_data)
+        prefix = _header_bytes(header)
+        shift, chunk = len(prefix), self.CHUNK
+        with open(self._tmp_data, "r+b") as f:
+            end = self._off
+            while end > 0:
+                start = max(0, end - chunk)
+                f.seek(start)
+                buf = f.read(end - start)
+                f.seek(start + shift)
+                f.write(buf)
+                end = start
+            f.seek(0)
+            f.write(prefix)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(self._tmp_data, self.path)  # atomic publish
 
     def abort(self):
         self._f.close()
@@ -139,13 +158,16 @@ class Writer:
                 os.remove(p)
 
 
-def _assemble(path, header, data_path=None, data_src=None):
+def _header_bytes(header) -> bytes:
     hb = json.dumps(header, separators=(",", ":")).encode()
     hb += b" " * (-len(hb) % 8)
+    return struct.pack("<Q", len(hb)) + hb
+
+
+def _assemble(path, header, data_path=None, data_src=None):
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:
-        f.write(struct.pack("<Q", len(hb)))
-        f.write(hb)
+        f.write(_header_bytes(header))
         src = open(data_path, "rb") if data_path else data_src
         try:
             while chunk := src.read(1 << 24):

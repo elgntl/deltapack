@@ -1,3 +1,4 @@
+import json
 import os
 
 import numpy as np
@@ -181,3 +182,22 @@ def test_pick_cost_when_energy_target_unreachable():
     d = np.random.default_rng(14).standard_normal((256, 256)).astype(np.float32)
     b, cos, kind = pair_cost(d, d.shape, M.Options(max_rank=16))
     assert kind == "lowrank" and b == 2 * 16 * 512 and 0 < cos < 1
+
+
+def test_auto_sends_capped_tensors_to_grid4(tmp_path):
+    """v1.3: where the energy target is unreachable within max_rank, auto codes grid4."""
+    rng = np.random.default_rng(21)
+    base = {"low.weight": rng.standard_normal((128, 256)).astype(np.float32) * 0.05,
+            "full.weight": rng.standard_normal((128, 256)).astype(np.float32) * 0.05}
+    u = _lowrank_update(rng, m=128, n=256, r=2)
+    u *= 0.2 * 0.05 / np.sqrt(np.mean(u ** 2))  # 20% of the weights' rms, well above bf16 noise
+    ft = {"low.weight": base["low.weight"] + u,
+          "full.weight": base["full.weight"] + 0.02 * rng.standard_normal((128, 256)).astype(np.float32)}
+    bp, fp = save(tmp_path / "b.safetensors", base), save(tmp_path / "f.safetensors", ft)
+    P.pack_base(bp, str(tmp_path / "b.mbp"))
+    meta = P.pack_delta(str(tmp_path / "b.mbp"), fp, str(tmp_path / "d.mdp"), method="auto",
+                        base_weights=bp, opt=M.Options(max_rank=16))
+    t = json.loads(meta["tensors"])
+    assert t["low.weight"]["kind"] == "lowrank" and t["full.weight"]["kind"] == "grid4"
+    P.apply_delta(str(tmp_path / "b.mbp"), str(tmp_path / "d.mdp"), str(tmp_path / "f.mbp"))
+    P.Pack(str(tmp_path / "f.mbp")).verify()
