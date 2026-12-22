@@ -207,6 +207,18 @@ Composing deltas that were each made from the *same* parent (instruct + an
 unrelated style tune) is not a chain: it has no defined output hash and is an
 approximation, like merging two LoRAs. v1.4 does not offer it.
 
+### 4.3.1 Deltas from LoRA adapters
+
+A PEFT LoRA adapter is packed without merging. Each targeted layer becomes a
+`lowrank` entry with U = scale·B and V = A in fp16, where scale = alpha / r
+(alpha / √r with rsLoRA; `rank_pattern` / `alpha_pattern` honored). Conv LoRA
+uses the matrix view; `fan_in_fan_out` and embedding LoRA are transposed into the
+same form. Where the base tensor is raw, base + ΔW is written as a raw tensor in
+its dtype. `modules_to_save` tensors are coded with `grid4`. Untouched tensors are
+`same`. Only tokenizer-type files from the adapter folder are carried (§4.4).
+`method = "lora"` in the metadata. DoRA, QA-LoRA, trained biases and trainable
+token indices are refused, because they are not a pure low-rank update.
+
 ### 4.4 Model files (v1.5)
 
 A pack also carries the model's small non-weight files, so it is a complete

@@ -112,6 +112,22 @@ deltapack get  Qwen2.5-7B.mbp Qwen2.5-7B-Instruct.mdp Qwen2.5-7B-Instruct-ablite
 Each delta is bound to its exact parent, so a skipped or reordered delta is refused
 with a clear message.
 
+## LoRA adapters
+
+`make` also takes a LoRA adapter (a PEFT folder or Hugging Face name) instead of a full
+fine-tune. The adapter already is a low-rank update, so it is stored as it is: no
+merging, no original weights needed, and it takes about a second.
+
+```bash
+deltapack make Qwen2.5-0.5B-Instruct.mbp mavrii-dev/qwen2.5-0.5b-instruct-python-lora
+```
+
+On that real rank-16 adapter, every stored update matches the adapter to within fp16
+rounding. Base pack + delta is as close to the adapter on the original model as a plain
+4-bit copy of the merged model (chat KL 0.195 vs 0.189). Adapters can be stacked
+on other deltas with `--on`. DoRA and bias-training adapters are refused, because
+they can't be stored exactly.
+
 ## Commands
 
 | Command | What it does |
