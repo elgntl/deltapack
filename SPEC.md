@@ -1,6 +1,6 @@
 # Model Delta — Specification v1
 
-Status: draft v1.2 (2026-12-21): adds §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+Status: draft v1.3 (2026-12-22): conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -39,8 +39,13 @@ byte for byte.
 
 ### 3.1 Base quantization (`q4g`)
 
-For a 2-D float tensor `W` of shape `[out, in]`, group size `G` (default 64)
-along `in` (`in % G == 0`; otherwise the tensor is stored `raw`):
+For a float tensor `W` of shape `[out, in]`, group size `G` (default 64)
+along `in` (`in % G == 0`; otherwise the tensor is stored `raw`).
+A tensor of rank > 2 (a conv kernel `[out, in, kh, kw]`) is coded through its
+**matrix view** `[out, in·kh·kw]` (row-major flatten; v1.3). Every method, digest
+input and stream works on the view; the metadata `shape` stays the true shape,
+and so does the shape bound into the digest. A conv lowrank delta exports as a
+PEFT conv LoRA (`lora_A` = `V` as `[r, in, kh, kw]`, `lora_B` = `U` as `[out, r, 1, 1]`).
 
 ```
 amax  = max |W[group]|                      (computed in fp32)
@@ -49,8 +54,8 @@ q     = clip( round_half_even( fp32(W) / fp32(s) ), -8, 7 )   int8 storage
 deq   = fp16( fp32(q) * fp32(s) )           single multiply, single rounding
 ```
 
-Non-2-D tensors, non-float tensors and tensors whose `in` is not divisible by
-`G` are stored `raw` in their original dtype.
+Rank-0/1 tensors, non-float tensors and tensors whose view `in` is not divisible
+by `G` (e.g. SD's `conv_in`, `4·3·3 = 36`) are stored `raw` in their original dtype.
 
 ### 3.2 Shared-grid delta (`grid4`)
 
@@ -94,7 +99,7 @@ shape mismatches); `same` (identical to base, no payload); `lowrank` and
 | `grid4` | plain `q4g` tensor | ΔQ codes + escapes (§3.2) | data-dependent | patch mode, zero runtime cost |
 | `lowrank` | `q4g+lowrank` | `U` fp16 `[out, r]`, `V` fp16 `[r, in]` | `2r(out+in)` bytes | adapter: `y = deq(W)x + U(Vx)` |
 | `sign1` | `q4g+sign1` | sign bits, fp16 scale per row, optional exact outliers | ~1 bit/weight; ~1.3 with 1% outliers | adapter: `y = deq(W)x + Δ̂x` |
-| `auto` | per tensor | `lowrank` (rank from the `energy` target, else `max_rank`) unless it would cost > 8× `sign1`, then `sign1` | | |
+| `auto` | per tensor | v1.3: `lowrank` when the `energy` target is reachable within `max_rank` (`sign1` if that lowrank would cost > 8× `sign1`); `grid4` when it is not | | |
 
 `lowrank`, `sign1` and `auto` encode the **true** update `Δ = F − B` and need
 the original base weights at pack time (`--base-weights`); the base's own
@@ -122,6 +127,14 @@ calibrated `lowrank` + absorb beat `sign1` end-to-end at similar size, even for 
 heavy full fine-tune where rank 64 holds little of the update's weight energy,
 and even on tensors where `sign1` had the lower per-layer output error.
 Choosing per tensor by bytes, or by per-layer error, both lost quality.
+
+**Why capped tensors go to `grid4`** (v1.3, docs/eval3-results.md): at 7B and on
+SD1.5 the rank cap binds on heavy fine-tunes. On SD1.5 merges (96% of weights
+moved, rank 64 keeps 34% of the update's energy), capped lowrank lost the
+fine-tune's style; grid4 kept it at plain-4-bit quality in 2.2× fewer bytes.
+On a 7B SFT+DPO fine-tune, capped lowrank cost 323 MB for the quality grid4
+reaches in 22.6 MB. A pack containing `grid4` tensors serves in patch mode only;
+`--method lowrank` gives an all-adapter pack.
 
 ### 3.5 Base picker (`pick-base`)
 
@@ -199,6 +212,10 @@ uint8 entries under `__files__/<path>`.
 - The prototype verifies every tensor before touching live weights (phase 1),
   then copies in one critical section (phase 2, the only pause), and routes
   each batch row to its own adapter.
+- **Lazy apply** (`pack.Applied`): reads base pack + delta one tensor at a time,
+  checking each tensor's `sha256_out` as it is read, without writing the applied
+  pack (`verify()` reads all and checks the root). Used by the 7B eval, where the
+  applied 4 GB file did not fit the disk.
 - **Fingerprint check** (`mdelta check`): top-5 token IDs at every position of
   3 fixed prompts on the delivered model, compared with tolerance (≥ 90% equal
   top-1, ≥ 70% mean top-5 overlap).

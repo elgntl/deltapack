@@ -48,7 +48,14 @@ def tensor_stats(b32: np.ndarray, f32: np.ndarray, group: int, svd_rank: int = 0
             if energy == 0:
                 r["methods"][meth] = {"bytes": 0, "cosine": 1.0, "kind": "same"}
                 continue
-            kind, streams, dmeta = M.encode(meth, d, opt or M.Options())
+            if meth == "auto":  # same choice as the packer (grid4 where the rank cap binds)
+                choice, plan = M.auto_choice(d, opt or M.Options())
+                if choice == "grid4":
+                    r["methods"][meth] = dict(r["methods"]["grid4"])
+                    continue
+                kind, streams, dmeta = M.encode_auto(d, opt or M.Options(), plan)
+            else:
+                kind, streams, dmeta = M.encode(meth, d, opt or M.Options())
             fid = M.fidelity(d, M.decode(kind, streams, d.shape, dmeta))
             r["methods"][meth] = {"bytes": sum(len(v) for v in streams.values()),
                                   "cosine": fid["cosine"], "rel_err": fid["rel_err"],
@@ -76,6 +83,8 @@ def measure(base_path: str, ft_path: str, group: int = 64, svd_rank: int = 0,
             rows.append({"name": name, "note": "raw (shape/dtype mismatch)"})
             continue
         b32, f32 = st.to_f32(tb), st.to_f32(tf)
+        if b32.ndim > 2:  # conv kernels: matrix view (SPEC §3.1)
+            b32, f32 = b32.reshape(Q.mat(b32.shape)), f32.reshape(Q.mat(f32.shape))
         rank = svd_rank if b32.size <= svd_max_elems else 0
         r = tensor_stats(b32, f32, group, rank, methods, opt)
         r["name"] = name

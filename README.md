@@ -36,7 +36,7 @@ mdelta check ft.mbp ft.mdp --config FINETUNE_DIR --tokenizer TOK_DIR   # behavio
 | `grid4` (default) | the fine-tune on the base's 4-bit grid; result is a plain 4-bit model | patch mode, zero runtime cost | — |
 | `lowrank` | `U·V` factors of the update | LoRA merges, abliteration, small edits | `--energy 0.99 --max-rank 64` |
 | `sign1` | 1-bit sign + scale per row (+ exact outliers) | experiments only: dominated by calibrated `lowrank` in every eval | `--outliers 0.01` (0 = pure 1 bit) |
-| `auto` (recommended) | `lowrank` per tensor, `sign1` only where lowrank would be > 8× larger | everything | all of the above |
+| `auto` (recommended) | per tensor: `lowrank` where the update is low-rank (energy target reached within `--max-rank`), `grid4` where it is not | everything | all of the above |
 
 Add `--calib h_ft.npz --absorb` for the best quality (see below).
 
@@ -45,8 +45,10 @@ Add `--calib h_ft.npz --absorb` for the best quality (see below).
 top-1 agreement, perplexity) for every method.
 
 Models are a `.safetensors` file or a directory of shards (bf16/fp16/fp32).
-Processing is one tensor at a time for `measure`; packing currently holds the
-output pack in RAM.
+Everything streams one tensor at a time: 7B packs built on a 15 GB RAM box (peak RSS ~7 GB), and a
+pack needs only its own size on disk. Conv kernels (diffusion UNets) are coded
+through the matrix view `[out, in·kh·kw]`. `pack.Applied` reads base + delta
+lazily, without writing the applied pack.
 
 ## Results (Qwen2.5-0.5B, details in [docs/eval-results.md](docs/eval-results.md))
 
@@ -58,6 +60,15 @@ GPTQ (262.7 MB). KL vs the original fine-tune, lower is better:
 | Abliterated (rank-1 edit) | 0.41 MB | 641× | **0.235** (0.243) | 0.158 (0.159) |
 | Merged LoRA | 15.9 MB | 16.6× | **0.290** (0.402) | 0.238 (**0.220**) |
 | Heavy full fine-tune | 89.9 MB | 2.9× | **0.226** (0.240) | **0.163** (0.168) |
+
+### At 7B and on an image model (CPU, uncalibrated; [docs/eval3-results.md](docs/eval3-results.md))
+
+| Fine-tune | Delta | Smaller than the 4-bit model by | Quality vs the fine-tune as plain 4-bit |
+|---|---|---|---|
+| Qwen2.5-7B-Instruct → abliterated | 2.0 MB | 1975× | same (chat KL 0.202 vs 0.205), refusals removed |
+| Qwen2.5-7B-Instruct → Uncensored (SFT+DPO) | 22.6 MB | 179× | same (chat KL 0.174 vs 0.175) |
+| SD1.5 UNet → DreamShaper-8 | 210 MB | 2.2× | same style; noise-prediction error 0.079 vs 0.077 |
+| SD1.5 UNet → Realistic Vision 5.1 | 176 MB | 2.6× | about the same (0.079 vs 0.076) |
 
 Choosing the base with `pick-base` (Instruct instead of the pretrained model)
 makes the 4-model collection 2.5× smaller. Patch swaps pause serving for

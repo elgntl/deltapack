@@ -3,8 +3,12 @@
 grid4    fine-tune quantized on the base grid; result is a plain q4g tensor (patch mode)
 lowrank  Δ ≈ U·V, fp16, rank chosen by energy (adapter mode, unmerged)
 sign1    Δ ≈ α_row · sign(Δ), plus optional exact outliers (unmerged; ~1–1.3 bit/weight)
-auto     per tensor: lowrank (rank by energy target, else max_rank), unless that
-         costs more than LOWRANK_PREFERENCE × sign1, then sign1
+auto     per tensor (v1.3): lowrank when the energy target is reachable within
+         max_rank (sign1 instead if that lowrank costs > LOWRANK_PREFERENCE × sign1);
+         grid4 when it is not (the rank cap would drop much of the update).
+         A pack with grid4 tensors serves in patch mode; for an all-adapter pack
+         use --method lowrank. Without base codes (measure, encode()) the capped
+         case falls back to lowrank at max_rank.
 
 lowrank and sign1 encode the *true* update Δ = F − B, so they need the original
 base weights at pack time (the base's own quantization error is never shipped, D3).
@@ -24,7 +28,10 @@ METHODS = ("grid4", "lowrank", "sign1", "auto")
 # lower per-layer output error, and even when rank 64 holds little of the
 # update's energy. Choosing sign1 per tensor by bytes or by layer error both
 # cost quality. So auto takes lowrank unless it is this many times larger.
-# Based on 3 pairs of one model family; revisit at 7B.
+# v1.3 (docs/eval3-results.md, 7B and SD1.5): where the rank cap binds, the
+# capped lowrank loses the fine-tune (SD1.5 merges: images revert toward the
+# base) or costs 14x grid4's bytes for the same quality (7B SFT+DPO). So auto
+# sends capped tensors to grid4, which is never far from plain 4-bit quality.
 LOWRANK_PREFERENCE = 8.0
 UNMERGED = ("lowrank", "sign1")
 
@@ -177,12 +184,26 @@ def encode(method: str, d: np.ndarray, opt: Options, H=None, d_fit=None):
         return "sign1", s, meta
     if method == "auto":
         plan = lowrank_plan(d, opt, H)
-        if auto_prefers_lowrank(d.shape, plan[0] or opt.max_rank, opt):
-            s, meta = lowrank_encode(d, opt, plan, H=H, d_fit=fit)
-            return "lowrank", s, meta
-        s, meta = sign1_encode(d, opt, H)
-        return "sign1", s, meta
+        return encode_auto(d, opt, plan, H, d_fit)
     raise ValueError(f"unknown method {method}")
+
+
+def auto_choice(d: np.ndarray, opt: Options, H=None):
+    """(kind, plan): 'grid4' when the energy target is unreachable within max_rank."""
+    plan = lowrank_plan(d, opt, H)
+    if plan[0] is None:
+        return "grid4", plan
+    return ("lowrank" if auto_prefers_lowrank(d.shape, plan[0], opt) else "sign1"), plan
+
+
+def encode_auto(d, opt, plan, H=None, d_fit=None):
+    """Unmerged part of auto: lowrank (capped at max_rank if need be) or sign1."""
+    fit = d_fit if opt.absorb else None
+    if auto_prefers_lowrank(d.shape, plan[0] or opt.max_rank, opt):
+        s, meta = lowrank_encode(d, opt, plan, H=H, d_fit=fit)
+        return "lowrank", s, meta
+    s, meta = sign1_encode(d, opt, H)
+    return "sign1", s, meta
 
 
 def sign1_bytes(shape, opt: Options) -> float:

@@ -97,7 +97,7 @@ def pack_base(model_path: str, out_path: str, group: int = 64, source: str = "",
     for name in sorted(model):
         t = model[name].get(name)
         if Q.eligible(t.shape, t.dtype, group):
-            w = st.to_f32(t)
+            w = st.to_f32(t).reshape(Q.mat(t.shape))
             q, s = Q.quantize(w, group)
             if hess is not None and name in hess:
                 from .calib import gptq_codes
@@ -115,6 +115,12 @@ def pack_base(model_path: str, out_path: str, group: int = 64, source: str = "",
     return meta
 
 
+def _as_f32(name, arr, raw_dtype):
+    if raw_dtype is None:
+        return arr.astype(np.float32)
+    return st.to_f32(st.TensorRef(name, raw_dtype, arr.shape, arr))
+
+
 class Pack:
     """A loaded .mbp (base or applied fine-tune)."""
 
@@ -130,7 +136,7 @@ class Pack:
         self.meta = m
 
     def q4g(self, name):
-        shape = tuple(self.tensors[name]["shape"])
+        shape = Q.mat(self.tensors[name]["shape"])
         q = Q.unpack_nibbles(self.f.get_bytes(f"{name}::codes"), shape)
         s = np.frombuffer(self.f.get_bytes(f"{name}::scales"), "<f2").reshape(
             shape[0], shape[1] // self.group)
@@ -146,17 +152,22 @@ class Pack:
     def delta_f32(self, name) -> np.ndarray:
         """Unmerged delta Δ̂ of a q4g+<method> tensor (what an adapter kernel adds)."""
         m = self.tensors[name]
-        return M.decode(m["kind"][4:], self.delta_streams(name), m["shape"], m["delta_meta"])
+        return M.decode(m["kind"][4:], self.delta_streams(name), Q.mat(m["shape"]), m["delta_meta"])
 
     def tensor_f16(self, name) -> np.ndarray:
         """Dequantized weights (q4g), materialized base+delta, or the raw tensor."""
         m = self.tensors[name]
         if m["kind"] == "q4g":
-            return Q.dequant(*self.q4g(name), self.group)
+            return Q.dequant(*self.q4g(name), self.group).reshape(m["shape"])
         if m["kind"].startswith("q4g+"):
-            return M.materialize(*self.q4g(name), self.group, self.delta_f32(name))
+            return M.materialize(*self.q4g(name), self.group,
+                                 self.delta_f32(name)).reshape(m["shape"])
         arr = np.frombuffer(self.raw(name), st._NP[m["dtype"]]).reshape(m["shape"])
         return arr
+
+    def tensor_f32(self, name) -> np.ndarray:
+        m = self.tensors[name]
+        return _as_f32(name, self.tensor_f16(name), m["dtype"] if m["kind"] == "raw" else None)
 
     @_malformed
     def verify(self) -> None:
@@ -211,8 +222,16 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
                 and bw[name].get_bytes(name) == ft[name].get_bytes(name)):
             meta_t[name] = {"kind": "same", "sha256_out": bm["sha256"]}
         elif same_shape and bm["kind"] == "q4g" and t.dtype in st.FLOAT_DTYPES:
-            f32 = st.to_f32(t)
-            if method == "grid4":
+            mshape = Q.mat(t.shape)
+            f32 = st.to_f32(t).reshape(mshape)
+            use_grid4, d, plan = method == "grid4", None, None
+            if method == "auto":
+                if name not in bw or tuple(bw[name].get(name).shape) != t.shape:
+                    raise ValueError(f"{name}: missing or reshaped in --base-weights")
+                d = f32 - st.to_f32(bw[name].get(name)).reshape(mshape)
+                choice, plan = M.auto_choice(d, opt, (hess or {}).get(name))
+                use_grid4 = choice == "grid4"
+            if use_grid4:
                 qB, sB = base.q4g(name)
                 if hess is not None and name in hess:
                     from .calib import gptq_codes
@@ -228,11 +247,17 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
                                 "payload_sha256": _stream_hash(streams),
                                 "sha256_out": Q.digest_q4g(t.shape, q, s, g)}
             else:
-                if name not in bw or tuple(bw[name].get(name).shape) != t.shape:
-                    raise ValueError(f"{name}: missing or reshaped in --base-weights")
-                d = f32 - st.to_f32(bw[name].get(name))
-                d_fit = f32 - base.tensor_f16(name).astype(np.float32) if opt.absorb else None
-                kind, streams, dmeta = M.encode(method, d, opt, H=(hess or {}).get(name), d_fit=d_fit)
+                if d is None:
+                    if name not in bw or tuple(bw[name].get(name).shape) != t.shape:
+                        raise ValueError(f"{name}: missing or reshaped in --base-weights")
+                    d = f32 - st.to_f32(bw[name].get(name)).reshape(mshape)
+                d_fit = (f32 - base.tensor_f16(name).astype(np.float32).reshape(mshape)
+                         if opt.absorb else None)
+                H = (hess or {}).get(name)
+                if plan is not None:
+                    kind, streams, dmeta = M.encode_auto(d, opt, plan, H=H, d_fit=d_fit)
+                else:
+                    kind, streams, dmeta = M.encode(method, d, opt, H=H, d_fit=d_fit)
                 for k, v in streams.items():
                     entries[f"{name}::d::{k}"] = _u8(v)
                 meta_t[name] = {"kind": kind, "shape": list(t.shape), "delta_meta": dmeta,
@@ -246,7 +271,7 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
                 meta_t[name] = {"kind": "same", "sha256_out": bm["sha256"]}
             else:
                 if Q.eligible(t.shape, t.dtype, g):  # new or reshaped 2-D tensor
-                    q, s = Q.quantize(st.to_f32(t), g)
+                    q, s = Q.quantize(st.to_f32(t).reshape(Q.mat(t.shape)), g)
                     e = _q4g_entry(name, t.shape, q, s, g, entries)
                 else:
                     e = _raw_entry(name, t.dtype, t.shape, data, entries)
@@ -300,7 +325,7 @@ def apply_delta(base_pack: str, delta_pack: str, out_path: str) -> dict:
             streams = {k: d.get_bytes(f"{name}::d::{k}") for k in tm["streams"]}
             if _stream_hash(streams) != tm["payload_sha256"]:
                 raise IntegrityError(f"tensor {name}: payload hash mismatch")
-            M.decode(kind, streams, tm["shape"], tm["delta_meta"])  # structural check
+            M.decode(kind, streams, Q.mat(tm["shape"]), tm["delta_meta"])  # structural check
             qB, sB = base.q4g(name)
             e = _q4g_entry(name, tm["shape"], qB, sB, g, entries)
             for k, v in streams.items():
@@ -315,11 +340,11 @@ def apply_delta(base_pack: str, delta_pack: str, out_path: str) -> dict:
             else:
                 e = _raw_entry(name, bm["dtype"], bm["shape"], base.raw(name), entries)
         elif kind == "q4g":
-            shape = tuple(tm["shape"])
+            shape = Q.mat(tm["shape"])
             q = Q.unpack_nibbles(d.get_bytes(f"{name}::codes"), shape)
             s = np.frombuffer(d.get_bytes(f"{name}::scales"), "<f2").reshape(
                 shape[0], shape[1] // g)
-            e = _q4g_entry(name, shape, q, s, g, entries)
+            e = _q4g_entry(name, tm["shape"], q, s, g, entries)
         elif kind == "raw":
             e = _raw_entry(name, tm["dtype"], tm["shape"], d.get_bytes(f"{name}::raw"), entries)
         else:
@@ -335,6 +360,83 @@ def apply_delta(base_pack: str, delta_pack: str, out_path: str) -> dict:
             "root_sha256": root}
     entries.close(meta)
     return meta
+
+
+class Applied:
+    """base.mbp + ft.mdp read lazily, one tensor at a time, without writing ft.mbp.
+
+    Each tensor is checked against the delta's sha256_out as it is read (the root hash
+    is only known to hold once every tensor has been read; `verify()` reads them all)."""
+
+    def __init__(self, base_pack: str, delta_pack: str):
+        self.base = Pack(base_pack)
+        self.d = st.SafeFile(delta_pack)
+        m = self.d.metadata
+        if m.get("format") != MDP:
+            raise st.FormatError(f"{delta_pack}: not an {MDP} pack")
+        if m["base_root_sha256"] != self.base.root:
+            raise IntegrityError("delta was made for a different base pack")
+        self.g = self.base.group
+        self.meta = m
+        self.tensors = {n: tm for n, tm in json.loads(m["tensors"]).items()
+                        if tm["kind"] != "deleted"}
+
+    def _check(self, name, digest):
+        if digest != self.tensors[name]["sha256_out"]:
+            raise IntegrityError(f"tensor {name}: output hash mismatch")
+        return digest
+
+    def digest_and_f16(self, name):
+        tm, g, d = self.tensors[name], self.g, self.d
+        kind = tm["kind"]
+        if kind == "same":
+            bm = self.base.tensors[name]
+            return self._check(name, bm["sha256"]), self.base.tensor_f16(name)
+        if kind == "grid4":
+            streams = {k: d.get_bytes(f"{name}::{k}")
+                       for k in ("mask", "vals", "esc_idx", "esc_scale", "esc_codes")}
+            q, s = Q.grid_apply(*self.base.q4g(name), streams, g)
+            dg = self._check(name, Q.digest_q4g(tm["shape"], q, s, g))
+            return dg, Q.dequant(q, s, g).reshape(tm["shape"])
+        if kind in M.UNMERGED:
+            streams = {k: d.get_bytes(f"{name}::d::{k}") for k in tm["streams"]}
+            qB, sB = self.base.q4g(name)
+            dg = self._check(name, M.digest_unmerged(
+                kind, Q.digest_q4g(tm["shape"], qB, sB, g), streams, tm["delta_meta"]))
+            dh = M.decode(kind, streams, Q.mat(tm["shape"]), tm["delta_meta"])
+            return dg, M.materialize(qB, sB, g, dh).reshape(tm["shape"])
+        if kind == "q4g":
+            shape = Q.mat(tm["shape"])
+            q = Q.unpack_nibbles(d.get_bytes(f"{name}::codes"), shape)
+            s = np.frombuffer(d.get_bytes(f"{name}::scales"), "<f2").reshape(
+                shape[0], shape[1] // g)
+            dg = self._check(name, Q.digest_q4g(tm["shape"], q, s, g))
+            return dg, Q.dequant(q, s, g).reshape(tm["shape"])
+        if kind == "raw":
+            data = d.get_bytes(f"{name}::raw")
+            dg = self._check(name, Q.digest_raw(tm["dtype"], tm["shape"], data))
+            return dg, np.frombuffer(data, st._NP[tm["dtype"]]).reshape(tm["shape"])
+        raise st.FormatError(f"tensor {name}: unknown kind {kind}")
+
+    def tensor_f16(self, name):
+        """Dequantized/materialized weights (raw tensors in their own dtype)."""
+        return self.digest_and_f16(name)[1]
+
+    def raw_dtype(self, name):
+        tm = self.tensors[name]
+        if tm["kind"] == "raw":
+            return tm["dtype"]
+        if tm["kind"] == "same" and self.base.tensors[name]["kind"] == "raw":
+            return self.base.tensors[name]["dtype"]
+        return None
+
+    def tensor_f32(self, name):
+        return _as_f32(name, self.tensor_f16(name), self.raw_dtype(name))
+
+    def verify(self):
+        digests = {n: self.digest_and_f16(n)[0] for n in self.tensors}
+        if root_hash(digests) != self.meta["root_sha256_out"]:
+            raise IntegrityError("output root hash mismatch")
 
 
 @_malformed

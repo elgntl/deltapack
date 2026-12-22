@@ -10,8 +10,17 @@ import numpy as np
 QMIN, QMAX = -8, 7
 
 
+def mat(shape) -> tuple[int, int]:
+    """Matrix view of a weight: [out, in, *kernel] -> [out, in*prod(kernel)] (SPEC §3.1).
+    A 2-D tensor is its own view; conv kernels are flattened in row-major order."""
+    return int(shape[0]), int(np.prod(shape[1:], dtype=np.int64))
+
+
 def eligible(shape, dtype: str, group: int) -> bool:
-    return dtype in ("F32", "F16", "BF16") and len(shape) == 2 and shape[1] % group == 0 and shape[1] > 0
+    if dtype not in ("F32", "F16", "BF16") or len(shape) < 2 or shape[0] == 0:
+        return False
+    n = mat(shape)[1]
+    return n > 0 and n % group == 0
 
 
 def _groups(w: np.ndarray, group: int) -> np.ndarray:
