@@ -127,7 +127,7 @@ def digest_raw(dtype: str, shape, data: bytes) -> str:
 ESC_LIMIT = 9    # codes up to this far from 0 are clipped to -8..7, not escaped (v1.6)
 RESCALE = 0.9    # in a shrunken tensor, escape groups whose range is below this × the base's
 SHRUNK = 0.95    # a tensor has shrunk when its median range ratio to the base is below this
-OWN_ESCAPE = 0.0  # escape a group when its own scale's error is below this × the base grid's
+OWN_ESCAPE = 0.8  # escape a group when its own scale's error is below this × the base grid's
 
 
 def grid_plan(sB: np.ndarray, f32: np.ndarray, group: int, rescale: float | None = None,

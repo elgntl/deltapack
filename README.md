@@ -217,10 +217,12 @@ A new version of a fine-tune is a delta on top of the old one:
 How much this saves depends on how much changed. Updates that touch part of a model
 (a safety fix, a patched layer) save the most. A retrain that moves every weight saves
 little: between two SmolLM2-360M training checkpoints (step 2.40M → 2.56M) the
-update is 190 MB against 207 MB for a new base pack, and a little less accurate
-(perplexity 15.01 vs 14.53). For a change like that, ship a new base pack; `make`
-says so when a delta comes out that big. Deltas made for the old version have to be
-remade for the new one.
+update is 215 MB against 231 MB for a new base pack, and as close to the new
+checkpoint (KL 0.0956 vs 0.0962). Weights that moved far get their own 4-bit scale
+in the delta instead of the old pack's (since 0.4), which is what keeps it as
+accurate. For a change like that a new base pack is simpler to ship; `make` says so
+when a delta comes out that big. Deltas made for the old version have to be remade
+for the new one.
 
 ## Sharing on Hugging Face
 
@@ -286,10 +288,10 @@ ollama create qwen-abl -f qwen-abl.Modelfile
 ```
 
 There is no requantizing of the base: the pack's 4-bit numbers are copied straight
-into GGUF's `Q4_0` type, so every one of them is identical. Tensors that a delta
-changes with a low-rank update on top are merged and stored as 8-bit (`Q8_0`):
-rounding them back to 4 bits would undo most of a small change. Here that makes the
-file 343 MB instead of 284 MB. With `--lora`, those updates stay exact instead, in a
+into GGUF's `Q4_0` type (and its 8-bit output layer into `Q8_0`), so every one of them
+is identical. Tensors that a delta changes with a low-rank update on top are merged and
+stored as 8-bit (`Q8_0`): rounding them back to 4 bits would undo most of a small
+change. Here that makes the file 411 MB instead of 352 MB. With `--lora`, those updates stay exact instead, in a
 separate `qwen-abl.lora.gguf` for llama.cpp's `--lora` (Ollama no longer loads LoRA
 adapters), and the main file stays 4-bit. `--adapter-only` writes just that small
 file, so one base GGUF can serve many deltas.
@@ -298,11 +300,11 @@ Tested on Qwen2.5-0.5B-Instruct (llama.cpp perplexity, WikiText-2, 30 × 512 tok
 
 | | llama.cpp | deltapack (same weights) |
 |---|---|---|
-| base pack | 16.29 | 16.23 |
-| + abliterated delta, merged file (343 MB) | 16.62 | 16.55 |
-| + abliterated delta, `--lora` adapter (354 KB) | 16.62 | 16.55 |
-| + Python LoRA delta, merged file (463 MB) | 16.42 | 16.43 |
-| + Python LoRA delta, `--lora` adapter (17.6 MB) | 16.49 | 16.43 |
+| base pack (352 MB) | 15.76 | 15.71 |
+| + abliterated delta, merged file (411 MB) | 16.11 | 16.06 |
+| + abliterated delta, `--lora` adapter (354 KB) | 16.12 | 16.06 |
+| + Python LoRA delta, merged file (531 MB) | 15.82 | 15.80 |
+| + Python LoRA delta, `--lora` adapter (17.6 MB) | 15.86 | 15.80 |
 
 The small gap is llama.cpp's own 8-bit activation math. In Ollama, the base file
 refuses to help with cheating on an exam or shoplifting, and the merged abliterated

@@ -3,7 +3,9 @@ from the encoded payload; the reference encoder must produce them. Changing them
 is a format break.
 
 v1.0: scale rule amax7, group 64. v1.6: scale rule search, group 32 (the defaults
-since 0.3). Decoding is the same for both."""
+since 0.3). Decoding is the same for both. Which groups escape is the encoder's
+choice (the decoder reads the list): these vectors pin the encoder of their version;
+v1.7's own-scale escapes (SPEC §3.2) have a vector of their own."""
 import numpy as np
 import pytest
 
@@ -20,6 +22,7 @@ GOLDEN = {
 @pytest.mark.parametrize("rule,group", sorted(GOLDEN))
 def test_golden_vectors(monkeypatch, rule, group):
     monkeypatch.setattr(Q, "SCALE_RULE", rule)
+    monkeypatch.setattr(Q, "OWN_ESCAPE", 0.0)        # the v1.0 / v1.6 encoder
     base, applied = GOLDEN[(rule, group)]
     rng = np.random.default_rng(12345)
     b = rng.standard_normal((16, 128)).astype(np.float32)
@@ -29,6 +32,20 @@ def test_golden_vectors(monkeypatch, rule, group):
     assert Q.digest_q4g(b.shape, qB, sB, group) == base
     q, s = Q.grid_apply(qB, sB, Q.grid_encode(qB, sB, f, group), group)
     assert Q.digest_q4g(b.shape, q, s, group) == applied
+
+
+def test_golden_vector_own_scale_escapes():
+    """v1.7 reference encoder: also escapes a group when its own search scale has
+    clearly less error than the base grid (OWN_ESCAPE)."""
+    assert Q.OWN_ESCAPE == 0.8
+    rng = np.random.default_rng(12345)
+    b = rng.standard_normal((16, 128)).astype(np.float32)
+    f = b + 0.1 * rng.standard_normal(b.shape).astype(np.float32)
+    f[3, :64] *= 4
+    qB, sB = Q.quantize(b, 32)
+    q, s = Q.grid_apply(qB, sB, Q.grid_encode(qB, sB, f, 32), 32)
+    assert Q.digest_q4g(b.shape, q, s, 32) == \
+        "3905efa47c91187d277a0751eda3befde1eb5ca66d10ad6e82e16f477099a723"
 
 
 GOLDEN_Q8 = ("ea8ca780e3429d6f46429e32ff0aabc30e45ec03e6c7e096b75d304332eafb68",   # v1.7: q8g

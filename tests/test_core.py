@@ -238,14 +238,17 @@ def test_grid4_rescales_shrunken_groups():
     assert not esc.any()                      # a small change keeps the base grid
     part = b.copy()
     part[:2] *= 0.5                            # a few shrunken rows: the tensor as a whole did not
-    assert not Q.grid_plan(sB, part, 64)[0].any()
+    assert not Q.grid_plan(sB, part, 64, own_escape=0)[0].any()
+    # ... but those rows' own scales fit them much better: v1.7 escapes them
+    esc = Q.grid_plan(sB, part, 64)[0]
+    assert esc[:2].all() and not esc[2:].any()
     shrunk = 0.5 * b                           # in range, but the base grid is too coarse
-    assert not Q.grid_plan(sB, shrunk, 64, rescale=0)[0].any()
+    assert not Q.grid_plan(sB, shrunk, 64, rescale=0, own_escape=0)[0].any()
     esc, smap = Q.grid_plan(sB, shrunk, 64)
     assert esc.all()
     q, s = Q.grid_apply(qB, sB, Q.grid_encode(qB, sB, shrunk, 64), 64)
     rms = lambda x: float(np.sqrt(np.mean(np.square(x.astype(np.float32) - shrunk))))
     err = rms(Q.dequant(q, s, 64))
     err_old = rms(Q.dequant(*Q.grid_apply(qB, sB, Q.grid_encode(
-        qB, sB, shrunk, 64, plan=Q.grid_plan(sB, shrunk, 64, rescale=0)), 64), 64))
+        qB, sB, shrunk, 64, plan=Q.grid_plan(sB, shrunk, 64, rescale=0, own_escape=0)), 64), 64))
     assert err < 0.6 * err_old

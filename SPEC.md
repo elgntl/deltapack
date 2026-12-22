@@ -120,6 +120,23 @@ with amax7 / G = 64 packs, this took the update from 106 MB at perplexity 23.6 t
 166 MB at 16.60 (a fresh pack: 196 MB, 16.47). Ordinary fine-tunes are not affected
 (Qwen2.5-0.5B → Instruct: no tensor below 0.95; SD1.5 → DreamShaper: 1%).
 
+Since v1.7 the reference encoder also escapes a group when its own `search` scale
+(§3.1) fits it clearly better: when the squared error of `F`'s group quantized with
+its own scale is below 0.8 × the error on the base grid. A small change keeps the
+base grid (both errors are about equal); a group the fine-tune moved far gets its
+own grid. With 8-bit output layers, KL to the target model (transformers, WikiText-2,
+30 × 256 scored tokens):
+
+| delta (grid4) | rule off | 0.5 | 0.8 (default) | fresh base pack |
+|---|---|---|---|---|
+| SmolLM2-360M step 2.40M → 2.56M | 213.5 MB, 0.0989 | 213.7 MB, 0.0966 | 215.1 MB, 0.0956 | 230.7 MB, 0.0962 |
+| Qwen2.5-0.5B → Instruct | 156.6 MB, 0.1462 | 157.4 MB, 0.1455 | 189.2 MB, 0.1396 | 357.7 MB, 0.1390 |
+
+At 0.8 a heavy delta is as close to the target as a fresh pack. Perplexity alone is
+misleading here: on WikiText the Qwen delta without the rule scores 15.21 against the
+fresh pack's 15.71, because weights whose change rounds away stay at the pretrained
+model's values, which predict WikiText better; KL shows it is further from Instruct.
+
 ### 3.2.1 Deltas on the output layer (`grid8`, v1.7)
 
 `grid4`'s 8-bit twin, used for every changed `q8g` tensor of the same shape:
