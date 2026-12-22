@@ -122,6 +122,44 @@ def get(base: str, *deltas: str, out: str, dtype: str = "auto", quiet: bool = Fa
     return out
 
 
+def gguf(base: str, *deltas: str, out: str, lora: bool = False, adapter_only: bool = False,
+         llama_cpp: str | None = None, quiet: bool = False) -> dict:
+    """Write base + deltas as one GGUF file (Q4_0) for llama.cpp, Ollama and other
+    GGUF runners, plus an Ollama Modelfile. The base's 4-bit codes are copied
+    exactly; tensors a delta adds layers to are merged and requantized.
+    lora=True keeps low-rank layers exact in `<out>.lora.gguf` for llama.cpp's
+    --lora instead; adapter_only writes just that adapter."""
+    from . import gguf_export as G
+    v = open(base, *deltas, quiet=quiet)
+    if not out.endswith(".gguf"):
+        out += ".gguf"
+    if adapter_only and G.changed_files(v):
+        say("note: the delta also changes " + ", ".join(G.changed_files(v)) + "; an adapter "
+            "can't carry files, so the base's are used", quiet)
+    bar = Progress("gguf", quiet)
+    r = G.export(v, out, lora=lora, adapter_only=adapter_only, llama_cpp=llama_cpp,
+                 progress=bar, log=None if quiet else say)
+    parts = [f"{p}  {size(file_size(p))}" for p in (r["main"], r["adapter"]) if p]
+    bar.done(", ".join(parts))
+    if r["merged"]:
+        say(f"{len(r['merged'])} tensors changed by the deltas were merged and requantized "
+            "(use --lora to keep low-rank layers exact for llama.cpp)" if not lora else
+            f"note: {len(r['merged'])} tensors were merged and requantized (an adapter "
+            "can't hold them)", quiet)
+    if r["main"] and not r["adapter"]:
+        mf = out[: -len(".gguf")] + ".Modelfile"
+        with builtins.open(mf, "w") as f:
+            f.write(G.modelfile(r["main"]))
+        r["modelfile"] = mf
+        say(f"llama.cpp: llama-cli -m {out}", quiet)
+        say(f"Ollama:    ollama create NAME -f {mf}", quiet)
+    elif r["adapter"]:
+        m = r["main"] or "BASE.gguf"
+        say(f"llama.cpp: llama-cli -m {m} --lora {r['adapter']}", quiet)
+        say("(Ollama no longer loads LoRA adapters: export without --lora for Ollama)", quiet)
+    return r
+
+
 def info(path: str) -> dict:
     """What a pack holds, without reading its tensors."""
     f = st.SafeFile(hub.pack(path))

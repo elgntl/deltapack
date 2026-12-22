@@ -1,6 +1,6 @@
 # deltapack — Specification v1
 
-Status: draft v1.5 (2026-12-22): packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+Status: draft v1.5 (2026-12-22): packs carry model files (§4.4); GGUF export (§4.5, informative). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -241,6 +241,17 @@ model: config, tokenizer, chat template, generation config.
   given, or only the folder name for local models: never a full local path.
 
 Packs without these keys (v1.4 and earlier) stay valid; they carry weights only.
+
+### 4.5 GGUF export (informative)
+
+`q4g` maps to GGML `Q4_0` without requantizing: Q4_0 decodes a block of 32 as
+`d·(nibble − 8)` with an fp16 `d`, so a q4g group of `G` (a multiple of 32) is `G/32`
+blocks with `d = s`, `nibble = q + 8`. Q4_0 packs element `j` and `j + 16` of a block
+in byte `j`. llama.cpp's Llama converter reorders q/k rows per head; whole rows move,
+so groups stay intact. `raw` tensors are written as F32. A tensor with stacked layers
+is merged and requantized to Q4_0 (q4g rule, `G = 32`), or, with `--lora`, its
+`lowrank` layers go into a GGUF LoRA adapter (`lora_a = V`, `lora_b = U`, layers
+concatenated, `adapter.lora.alpha = 0` so llama.cpp scales by 1).
 
 ## 5. Encoder pipeline
 
