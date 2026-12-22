@@ -190,6 +190,7 @@ def test_decompression_bomb_rejected():
 
 
 def test_signatures(tmp_path, pair):
+    pytest.importorskip("cryptography")
     from deltapack import sign as S
     base_st, ft_st, _, _ = pair
     bp, dp = str(tmp_path / "b.mbp"), str(tmp_path / "d.mdp")

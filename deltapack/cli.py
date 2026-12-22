@@ -1,5 +1,8 @@
-"""deltapack: measure | pick-base | calibrate | pack-base | pack | apply | verify | check |
-export | keygen | sign"""
+"""deltapack command line.
+
+Everyday commands: base, make, get, info, chat.
+Advanced: measure, pick-base, calibrate, pack-base, pack, apply, verify, check,
+export, export-lora, keygen, sign."""
 from __future__ import annotations
 
 import argparse
@@ -7,9 +10,11 @@ import json
 import os
 import sys
 
+from . import __version__
 from . import methods as M
 from . import pack as P
 from . import st
+from . import ui
 from .measure import measure
 from .pick import pick_base
 
@@ -43,9 +48,108 @@ def _size(p):
     return os.path.getsize(p)
 
 
+DESCRIPTION = """Ship a base model once, then each fine-tune as a small delta pack.
+
+everyday commands:
+  base   MODEL                    make a 4-bit base pack (.mbp)
+  make   BASE.mbp FINETUNE        make a delta pack (.mdp) for a fine-tune
+  get    BASE.mbp DELTA... -o DIR rebuild the fine-tune as a normal model folder
+  info   PACK                     show what a pack holds
+  chat   BASE.mbp [DELTA...]      try it in the terminal
+
+MODEL and FINETUNE can be a local folder or a Hugging Face name.
+"""
+
+EXAMPLES = """examples:
+  deltapack base Qwen/Qwen2.5-0.5B-Instruct
+  deltapack make Qwen2.5-0.5B-Instruct.mbp huihui-ai/Qwen2.5-0.5B-Instruct-abliterated
+  deltapack get  Qwen2.5-0.5B-Instruct.mbp Qwen2.5-0.5B-Instruct-abliterated.mdp -o abliterated/
+  deltapack chat Qwen2.5-0.5B-Instruct.mbp Qwen2.5-0.5B-Instruct-abliterated.mdp
+
+Run `deltapack COMMAND -h` for a command's options."""
+
+
+def _simple_commands(sub):
+    b = sub.add_parser("base", help="make a 4-bit base pack (.mbp) from a model",
+                       description="Make a 4-bit base pack from a model folder or a Hugging "
+                                   "Face name. The pack also carries the model's config, "
+                                   "tokenizer and chat template.")
+    b.add_argument("model", help="model folder or Hugging Face name")
+    b.add_argument("-o", "--out", help="output file (default: <model name>.mbp)")
+    b.add_argument("-q", "--quiet", action="store_true")
+
+    m = sub.add_parser("make", help="make a delta pack (.mdp) for a fine-tune",
+                       description="Make a delta pack that turns BASE (plus any --on deltas) "
+                                   "into FINETUNE.")
+    m.add_argument("base", help="base pack (.mbp)")
+    m.add_argument("finetune", help="fine-tuned model: folder or Hugging Face name")
+    m.add_argument("-o", "--out", help="output file (default: <fine-tune name>.mdp)")
+    m.add_argument("--on", action="append", default=[], metavar="DELTA",
+                   help="build on top of these deltas, in order (a chain: e.g. base -> "
+                        "Instruct -> your fine-tune). Repeatable.")
+    m.add_argument("--method", choices=M.METHODS, default="auto",
+                   help="auto (default): small adapters where they fit, new 4-bit codes "
+                        "elsewhere. grid4: always new 4-bit codes (larger, needs nothing "
+                        "else). lowrank / sign1: force one kind.")
+    m.add_argument("--base-weights", metavar="MODEL",
+                   help="original weights of the model the delta goes on. Found "
+                        "automatically when the base was made from a Hugging Face name.")
+    m.add_argument("-q", "--quiet", action="store_true")
+    _method_opts(m)
+
+    g = sub.add_parser("get", help="rebuild a model from a base pack and deltas",
+                       description="Apply deltas to a base pack and write the result as a "
+                                   "normal Hugging Face model folder (loads with "
+                                   "transformers, vLLM, diffusers...), or as a 4-bit .mbp if "
+                                   "the output ends in .mbp. Every hash is checked.")
+    g.add_argument("base", help="base pack (.mbp)")
+    g.add_argument("deltas", nargs="*", metavar="DELTA", help="delta packs, in order")
+    g.add_argument("-o", "--out", required=True, help="output folder (or file.mbp)")
+    g.add_argument("--dtype", choices=("auto", "fp16", "bf16", "fp32"), default="auto",
+                   help="weights dtype in the folder (auto: fp16 for 4-bit-coded weights, "
+                        "others as stored)")
+    g.add_argument("-q", "--quiet", action="store_true")
+
+    i = sub.add_parser("info", help="show what a pack holds")
+    i.add_argument("pack")
+    i.add_argument("--json", action="store_true", help="print JSON")
+
+    c = sub.add_parser("chat", help="chat with base + deltas (needs torch + transformers)")
+    c.add_argument("base", help="base pack (.mbp)")
+    c.add_argument("deltas", nargs="*", metavar="DELTA", help="delta packs, in order")
+    c.add_argument("-p", "--prompt", help="answer one message and exit")
+    c.add_argument("--system", help="system prompt")
+    c.add_argument("--max-new-tokens", type=int, default=256)
+    c.add_argument("--temperature", type=float, default=0.7, help="0 = greedy")
+    c.add_argument("--device", help="cpu, cuda, mps (default: cuda if available)")
+
+
+def _print_info(r):
+    print(f"{r['path']}")
+    print(f"  {r['kind']}, {ui.size(r['bytes'])}, {r['tensors']} tensors"
+          + (", signed" if r["signed"] else ""))
+    if r["kind"] == "base pack":
+        print(f"  model:   {r['model'] or '(not recorded)'}"
+              + (f"  ({r['source_dtype']} originally)" if r.get("source_dtype") else ""))
+        files = ", ".join(r["files"]) or "none (made before 0.2: weights only)"
+        print(f"  files:   {files}")
+    else:
+        print(f"  model:   {r['model'] or '(not recorded)'}")
+        print(f"  goes on: {r['goes_on'] or '(not recorded)'}  (base root {r['needs_root'][:12]}…)")
+        files = ", ".join(f"{k} ({v})" for k, v in sorted(r["files"].items()) if v != "same")
+        print(f"  files:   {files or 'same as the base'}")
+    mix = ", ".join(f"{k} {v}" for k, v in sorted(r["kinds"].items(), key=lambda x: -x[1]))
+    print(f"  tensors: {mix}")
+    print(f"  root:    {r['root'][:16]}…")
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="deltapack")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    ap = argparse.ArgumentParser(prog="deltapack", description=DESCRIPTION, epilog=EXAMPLES,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"deltapack {__version__}")
+    ap.add_argument("--debug", action="store_true", help="show full tracebacks on errors")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
+    _simple_commands(sub)
 
     m = sub.add_parser("measure", help="Phase 0 stats for a base/fine-tune pair")
     m.add_argument("base"); m.add_argument("finetune")
@@ -83,7 +187,7 @@ def main(argv=None):
                    help="stack on base_pack + these deltas (in order, repeatable): the parent "
                         "is that chain, read lazily; --base-weights is then the parent's "
                         "original weights (e.g. the Instruct model)")
-    d.add_argument("--method", choices=M.METHODS, default="grid4",
+    d.add_argument("--method", choices=M.METHODS, default="auto",
                    help="grid4: patch mode, plain 4-bit result; lowrank / sign1: unmerged "
                         "adapter-style deltas; auto: lowrank where the update is low-rank, "
                         "else grid4")
@@ -131,102 +235,135 @@ def main(argv=None):
 
     args = ap.parse_args(argv)
     try:
-        if args.cmd == "measure":
-            meths = tuple(x for x in args.methods.split(",") if x)
-            bad = set(meths) - set(M.METHODS)
-            if bad:
-                raise ValueError(f"unknown method(s) {sorted(bad)}")
-            rep = measure(args.base, args.finetune, args.group, args.svd_rank,
-                          methods=meths, opt=_opt(args), log=lambda *a: None)
-            if args.json:
-                with open(args.json, "w") as f:
-                    json.dump(rep, f, indent=1)
-            print(json.dumps(rep["summary"], indent=1))
-        elif args.cmd == "pick-base":
-            rep = pick_base(args.models, _opt(args), args.sample, log=lambda *a: None)
-            if args.json:
-                with open(args.json, "w") as f:
-                    json.dump(rep, f, indent=1)
-            for c in sorted(rep["candidates"], key=lambda c: c["total_delta_bytes"]):
-                mark = "*" if c["base"] == rep["recommended_base"] else " "
-                print(f"{mark} {c['base']:60s} deltas={c['total_delta_bytes'] / 1e6:9.1f} MB"
-                      f"  update kept={c['mean_update_kept']:.3f}")
-            print(f"recommended base: {rep['recommended_base']}")
-        elif args.cmd == "calibrate":
-            from . import tlm
-            model = tlm.load(args.model, args.model)
-            toks = tlm.chat_tokens(args.tokenizer or args.model, args.text, seqs=args.seqs,
-                                   length=args.len)
-            hs = tlm.collect_hessians(model, toks)
-            tlm.save_hessians(args.out, hs, {"model": args.model, "tokens": int(toks.numel()),
-                                             "text": os.path.basename(args.text)})
-            print(f"wrote {args.out}: {len(hs)} layers, {toks.numel()} tokens")
-        elif args.cmd == "pack-base":
-            meta = P.pack_base(args.model, args.out, args.group, args.source,
-                               hess=_hess(args.calib), calib_path=args.calib)
-            print(f"wrote {args.out} ({_size(args.out):,} B) root={meta['root_sha256'][:16]}")
-        elif args.cmd == "pack":
-            parent = P.open_chain(args.base_pack, *args.on) if args.on else args.base_pack
-            meta = P.pack_delta(parent, args.finetune, args.out, args.id,
-                                method=args.method, base_weights=args.base_weights,
-                                opt=_opt(args), log=print if args.verbose else None,
-                                hess=_hess(args.calib), calib_path=args.calib)
-            print(f"kinds: {meta['kinds']}")
-            if args.stamp or args.gate_kl is not None:
-                from .quality import gate_and_stamp
-                ev = gate_and_stamp(parent, args.out, args.finetune,
-                                    args.tokenizer or args.finetune, args.text, args.gate_kl)
-                print(f"quality: KL={ev['kl']:.4f} top1={ev['top1_agree']:.3f}"
-                      + (f" (gate {args.gate_kl}: pass)" if args.gate_kl is not None else ""))
-            r = _size(args.base_pack) / max(_size(args.out), 1)
-            print(f"wrote {args.out} ({_size(args.out):,} B, {r:.1f}x smaller than base pack)")
-        elif args.cmd == "apply":
-            parent = P.open_chain(args.base_pack, *args.deltas[:-1])
-            meta = P.apply_delta(parent, args.deltas[-1], args.out)
-            print(f"wrote {args.out}, all tensor hashes verified, root={meta['root_sha256'][:16]}")
-        elif args.cmd == "verify":
-            fmt = st.SafeFile(args.pack).metadata.get("format")
-            if fmt == P.MDP:
-                info = P.verify_delta(args.pack)
-                print(f"OK delta, {info['tensors']} tensors, base={info['base_root_sha256'][:16]}")
-            else:
-                p = P.Pack(args.pack)
-                p.verify()
-                print(f"OK {len(p.tensors)} tensors, root={p.root[:16]}")
-            if args.pubkey:
-                from .sign import verify_signature
-                key = open(args.pubkey).read() if os.path.exists(args.pubkey) else args.pubkey
-                verify_signature(args.pack, key)
-                print("OK signature")
-        elif args.cmd == "check":
-            from .quality import check
-            r = check(args.pack, args.delta, args.config, args.tokenizer)
-            print(f"fingerprint top1={r['top1']:.3f} overlap={r['overlap']:.3f} "
-                  f"{'OK' if r['ok'] else 'MISMATCH'}")
-            if not r["ok"]:
-                return 2
-        elif args.cmd == "export-lora":
-            from .export import export_lora
-            info = export_lora(args.delta, args.out_dir, args.base_model, args.allow_partial)
-            print(f"wrote {args.out_dir}: {info['modules']} modules, max rank {info['max_rank']}"
-                  + (f", skipped {len(info['skipped'])}" if info["skipped"] else ""))
-        elif args.cmd == "keygen":
-            from .sign import keygen
-            print(f"public key: {keygen(args.private, args.public)}")
-        elif args.cmd == "sign":
-            from .sign import sign_pack
-            print(f"signed by {sign_pack(args.pack, args.private)}")
-        elif args.cmd == "export":
-            p = P.Pack(args.pack)
-            out = {}
-            for n, tm in p.tensors.items():
-                out[n] = (p.tensor_f16(n) if tm["kind"].startswith("q4g")
-                          else (tm["dtype"], tuple(tm["shape"]), p.raw(n)))
-            st.write(args.out, out)
-            print(f"wrote {args.out}")
-    except (P.IntegrityError, st.FormatError, ValueError) as ex:
-        print(f"error: {ex}", file=sys.stderr)
+        return _run(args) or 0
+    except KeyboardInterrupt:
+        print("\ninterrupted", file=sys.stderr)
+        return 130
+    except Exception as ex:  # friendly by default, full traceback with --debug
+        if args.debug:
+            raise
+        known = (P.IntegrityError, st.FormatError, ValueError, FileNotFoundError,
+                 PermissionError, IsADirectoryError, NotADirectoryError)
+        msg = str(ex) if isinstance(ex, known) else (
+            f"unexpected {type(ex).__name__}: {ex} (run with --debug for details)")
+        if isinstance(ex, FileNotFoundError) and ex.filename:
+            msg = f"{ex.filename}: no such file or folder"
+        print(f"error: {msg}", file=sys.stderr)
         return 1
+
+
+def _run(args):
+    from . import api
+    if args.cmd == "base":
+        api.base(args.model, args.out, quiet=args.quiet)
+    elif args.cmd == "make":
+        api.make(args.base, args.finetune, args.out, on=tuple(args.on), method=args.method,
+                 base_weights=args.base_weights, opt=_opt(args), quiet=args.quiet)
+    elif args.cmd == "get":
+        api.get(args.base, *args.deltas, out=args.out, dtype=args.dtype, quiet=args.quiet)
+    elif args.cmd == "info":
+        r = api.info(args.pack)
+        print(json.dumps(r, indent=1)) if args.json else _print_info(r)
+    elif args.cmd == "chat":
+        from .chat import run
+        run(args.base, args.deltas, args.prompt, args.system, args.max_new_tokens,
+            args.temperature, args.device)
+    elif args.cmd == "measure":
+        meths = tuple(x for x in args.methods.split(",") if x)
+        bad = set(meths) - set(M.METHODS)
+        if bad:
+            raise ValueError(f"unknown method(s) {sorted(bad)}")
+        rep = measure(args.base, args.finetune, args.group, args.svd_rank,
+                      methods=meths, opt=_opt(args), log=lambda *a: None)
+        if args.json:
+            with open(args.json, "w") as f:
+                json.dump(rep, f, indent=1)
+        print(json.dumps(rep["summary"], indent=1))
+    elif args.cmd == "pick-base":
+        rep = pick_base(args.models, _opt(args), args.sample, log=lambda *a: None)
+        if args.json:
+            with open(args.json, "w") as f:
+                json.dump(rep, f, indent=1)
+        for c in sorted(rep["candidates"], key=lambda c: c["total_delta_bytes"]):
+            mark = "*" if c["base"] == rep["recommended_base"] else " "
+            print(f"{mark} {c['base']:60s} deltas={c['total_delta_bytes'] / 1e6:9.1f} MB"
+                  f"  update kept={c['mean_update_kept']:.3f}")
+        print(f"recommended base: {rep['recommended_base']}")
+    elif args.cmd == "calibrate":
+        from . import tlm
+        model = tlm.load(args.model, args.model)
+        toks = tlm.chat_tokens(args.tokenizer or args.model, args.text, seqs=args.seqs,
+                               length=args.len)
+        hs = tlm.collect_hessians(model, toks)
+        tlm.save_hessians(args.out, hs, {"model": args.model, "tokens": int(toks.numel()),
+                                         "text": os.path.basename(args.text)})
+        print(f"wrote {args.out}: {len(hs)} layers, {toks.numel()} tokens")
+    elif args.cmd == "pack-base":
+        meta = P.pack_base(args.model, args.out, args.group, args.source,
+                           hess=_hess(args.calib), calib_path=args.calib)
+        print(f"wrote {args.out} ({_size(args.out):,} B) root={meta['root_sha256'][:16]}")
+    elif args.cmd == "pack":
+        parent = P.open_chain(args.base_pack, *args.on) if args.on else args.base_pack
+        if args.method == "auto" and not args.base_weights:
+            print("note: no --base-weights, so using grid4", file=sys.stderr)
+            args.method = "grid4"
+        meta = P.pack_delta(parent, args.finetune, args.out, args.id,
+                            method=args.method, base_weights=args.base_weights,
+                            opt=_opt(args), log=print if args.verbose else None,
+                            hess=_hess(args.calib), calib_path=args.calib)
+        print(f"kinds: {meta['kinds']}")
+        if args.stamp or args.gate_kl is not None:
+            from .quality import gate_and_stamp
+            ev = gate_and_stamp(parent, args.out, args.finetune,
+                                args.tokenizer or args.finetune, args.text, args.gate_kl)
+            print(f"quality: KL={ev['kl']:.4f} top1={ev['top1_agree']:.3f}"
+                  + (f" (gate {args.gate_kl}: pass)" if args.gate_kl is not None else ""))
+        r = _size(args.base_pack) / max(_size(args.out), 1)
+        print(f"wrote {args.out} ({_size(args.out):,} B, {r:.1f}x smaller than base pack)")
+    elif args.cmd == "apply":
+        parent = P.open_chain(args.base_pack, *args.deltas[:-1])
+        meta = P.apply_delta(parent, args.deltas[-1], args.out)
+        print(f"wrote {args.out}, all tensor hashes verified, root={meta['root_sha256'][:16]}")
+    elif args.cmd == "verify":
+        fmt = st.SafeFile(args.pack).metadata.get("format")
+        if fmt == P.MDP:
+            info = P.verify_delta(args.pack)
+            print(f"OK delta, {info['tensors']} tensors, base={info['base_root_sha256'][:16]}")
+        else:
+            p = P.Pack(args.pack)
+            p.verify()
+            print(f"OK {len(p.tensors)} tensors, root={p.root[:16]}")
+        if args.pubkey:
+            from .sign import verify_signature
+            key = open(args.pubkey).read() if os.path.exists(args.pubkey) else args.pubkey
+            verify_signature(args.pack, key)
+            print("OK signature")
+    elif args.cmd == "check":
+        from .quality import check
+        r = check(args.pack, args.delta, args.config, args.tokenizer)
+        print(f"fingerprint top1={r['top1']:.3f} overlap={r['overlap']:.3f} "
+              f"{'OK' if r['ok'] else 'MISMATCH'}")
+        if not r["ok"]:
+            return 2
+    elif args.cmd == "export-lora":
+        from .export import export_lora
+        info = export_lora(args.delta, args.out_dir, args.base_model, args.allow_partial)
+        print(f"wrote {args.out_dir}: {info['modules']} modules, max rank {info['max_rank']}"
+              + (f", skipped {len(info['skipped'])}" if info["skipped"] else ""))
+    elif args.cmd == "keygen":
+        from .sign import keygen
+        print(f"public key: {keygen(args.private, args.public)}")
+    elif args.cmd == "sign":
+        from .sign import sign_pack
+        print(f"signed by {sign_pack(args.pack, args.private)}")
+    elif args.cmd == "export":
+        p = P.Pack(args.pack)
+        out = {}
+        for n, tm in p.tensors.items():
+            out[n] = (p.tensor_f16(n) if tm["kind"].startswith("q4g")
+                      else (tm["dtype"], tuple(tm["shape"]), p.raw(n)))
+        st.write(args.out, out)
+        print(f"wrote {args.out}")
     return 0
 
 
