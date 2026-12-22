@@ -9,6 +9,20 @@ that rebuilds it at the same quality as a plain 4-bit copy.
 
 ![How deltapack works](https://raw.githubusercontent.com/elgntl/deltapack/main/docs/img/how-it-works.png)
 
+**Try it in your browser, with nothing to install:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/quickstart.ipynb)
+
+## Notebooks
+
+Each one runs on Google Colab's free tier: press **Runtime → Run all**, or change the
+model names in its form fields first.
+
+| Notebook | What it does | |
+|---|---|---|
+| Quick start | base pack + delta for a real model, sizes, answers side by side, a web chat, save to Drive or share on Hugging Face | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/quickstart.ipynb) |
+| LoRA adapters | turns a LoRA adapter into a delta and compares the answers | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/lora_adapter.ipynb) |
+| llama.cpp / Ollama | writes a GGUF file and chats with it in llama.cpp | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/gguf.ipynb) |
+| GPU check | checks the GPU builds the same bits as the CPU, and times loading and generation | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/gpu_check.ipynb) |
+
 ## Install
 
 ```bash
@@ -66,7 +80,8 @@ dp.get(base, delta, out="abliterated/")                             # model fold
 `load` (and `chat`) build the weights in memory, straight on the GPU when PyTorch sees
 one (`device="cpu"`, `"cuda"` or `"mps"` to choose), and write nothing to disk. The
 numbers are bit for bit the ones `get` writes. On CPU this loads the 0.5B example in 3 s
-instead of 7 s; GPU speed is not measured yet.
+instead of 7 s. The [GPU check notebook](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/gpu_check.ipynb) measures it on a
+GPU.
 
 See [examples/quickstart.py](https://github.com/elgntl/deltapack/blob/main/examples/quickstart.py).
 
@@ -90,6 +105,26 @@ model, which refuses; with the delta, it answers like the fine-tune.
 
 The more a fine-tune changes, the bigger its delta. A light edit costs megabytes. A heavy
 full fine-tune costs about a third of a 4-bit copy (89.9 MB vs 263 MB at 0.5B).
+
+These were measured with deltapack 0.2. Since 0.3, base packs are more accurate:
+
+### Base pack quality
+
+A base pack is a 4-bit copy of the model: each group of 32 weights shares one scale.
+Since 0.3, `base` tries several scales for each group and keeps the one with the least
+error. Before that, groups were 64 weights and the scale came from the largest weight
+alone. Perplexity in llama.cpp (WikiText-2, 30 × 512 tokens; lower is better):
+
+| Qwen2.5-0.5B-Instruct | Perplexity | Size |
+|---|---|---|
+| original, 16-bit | 13.85 | 988 MB |
+| deltapack 0.2 base pack (group 64) | 18.80 | 274 MB |
+| **deltapack 0.3 base pack** (group 32, scale search) | **16.29** | 290 MB |
+| llama.cpp `Q4_0`, 4-bit everywhere (`--pure`) | 16.52 | same format as ours |
+
+On SmolLM2-360M it goes from 16.45 to 14.50. Base packs made with 0.2 still work,
+and so do deltas made for them. A delta has to be remade only if you move it to a new
+base pack.
 
 ### Image models too
 
@@ -130,7 +165,7 @@ deltapack make Qwen2.5-0.5B-Instruct.mbp mavrii-dev/qwen2.5-0.5b-instruct-python
 
 On that real rank-16 adapter, every stored update matches the adapter to within fp16
 rounding. Base pack + delta is as close to the adapter on the original model as a plain
-4-bit copy of the merged model (chat KL 0.195 vs 0.189). Adapters can be stacked
+4-bit copy of the merged model (chat KL 0.195 vs 0.189, with a 0.2 base pack). Adapters can be stacked
 on other deltas with `--on`. DoRA and bias-training adapters are refused, because
 they can't be stored exactly.
 
@@ -146,12 +181,13 @@ deltapack get model-v1.mbp v1-to-v2.mdp -o model-v2.mbp       # users: bake it i
 A new version of a fine-tune is a delta on top of the old one:
 `deltapack make BASE.mbp new-finetune --on old.mdp`.
 
-How much this saves depends on how much changed. A retrain that moves every weight
-saves little. Measured on SmolLM2-360M between two training checkpoints (step 2.40M →
-2.56M), the update is 166 MB against 196 MB for a new pack, with the same quality
-(perplexity 16.60 vs 16.47). Updates that touch part of a model (a safety fix, a
-patched layer) save the most. Deltas made for the old version have to be remade for
-the new one.
+How much this saves depends on how much changed. Updates that touch part of a model
+(a safety fix, a patched layer) save the most. A retrain that moves every weight saves
+little: between two SmolLM2-360M training checkpoints (step 2.40M → 2.56M) the
+update is 190 MB against 207 MB for a new base pack, and a little less accurate
+(perplexity 15.01 vs 14.53). For a change like that, ship a new base pack; `make`
+says so when a delta comes out that big. Deltas made for the old version have to be
+remade for the new one.
 
 ## Sharing on Hugging Face
 
@@ -183,23 +219,27 @@ ollama create qwen-abl -f qwen-abl.Modelfile
 ```
 
 There is no requantizing of the base: the pack's 4-bit numbers are copied straight
-into GGUF's `Q4_0` type, so every one of them is identical. Only tensors that a delta
-changes with a low-rank update on top are merged and requantized. With `--lora`, those
-updates stay exact instead, in a separate `qwen-abl.lora.gguf` for llama.cpp's `--lora`
-(Ollama no longer loads LoRA adapters). `--adapter-only` writes just that small file,
-so one base GGUF can serve many deltas.
+into GGUF's `Q4_0` type, so every one of them is identical. Tensors that a delta
+changes with a low-rank update on top are merged and stored as 8-bit (`Q8_0`):
+rounding them back to 4 bits would undo most of a small change. Here that makes the
+file 343 MB instead of 284 MB. With `--lora`, those updates stay exact instead, in a
+separate `qwen-abl.lora.gguf` for llama.cpp's `--lora` (Ollama no longer loads LoRA
+adapters), and the main file stays 4-bit. `--adapter-only` writes just that small
+file, so one base GGUF can serve many deltas.
 
 Tested on Qwen2.5-0.5B-Instruct (llama.cpp perplexity, WikiText-2, 30 × 512 tokens):
 
 | | llama.cpp | deltapack (same weights) |
 |---|---|---|
-| base pack | 18.80 | 18.72 |
-| + abliterated delta, merged file | 19.22 | 19.16 |
-| + abliterated delta, `--lora` adapter (354 KB) | 19.24 | 19.16 |
-| + Python LoRA delta, `--lora` adapter (17.6 MB) | 18.92 | 18.85 |
+| base pack | 16.29 | 16.23 |
+| + abliterated delta, merged file (343 MB) | 16.62 | 16.55 |
+| + abliterated delta, `--lora` adapter (354 KB) | 16.62 | 16.55 |
+| + Python LoRA delta, merged file (463 MB) | 16.42 | 16.43 |
+| + Python LoRA delta, `--lora` adapter (17.6 MB) | 16.49 | 16.43 |
 
-The small, even gap is llama.cpp's own 8-bit activation math. In Ollama, the base file
-refuses a lock-picking question and the merged abliterated file answers it. Llama and Qwen2/Qwen3 models are supported.
+The small gap is llama.cpp's own 8-bit activation math. In Ollama, the base file
+refuses to help with cheating on an exam or shoplifting, and the merged abliterated
+file answers both. Llama and Qwen2/Qwen3 models are supported.
 Settings and the tokenizer come from llama.cpp's own converter, which `gguf` downloads
 once (pinned version; `--llama-cpp DIR` uses a checkout).
 
@@ -268,6 +308,7 @@ python -m pytest -q
 
 The README images are drawn by `docs/img/make_images.py`. Its numbers come from the
 measured results in `docs/eval3/`, and the terminal images are real transcripts.
+The Colab notebooks are written by `notebooks/make_notebooks.py`.
 
 ## License
 
