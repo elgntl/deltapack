@@ -12,7 +12,7 @@ that rebuilds it at the same quality as a plain 4-bit copy.
 ## Install
 
 ```bash
-pip install "deltapack[torch] @ git+https://github.com/elgntl/deltapack"
+pip install "deltapack[torch]"
 ```
 
 `[torch]` adds PyTorch and transformers, which `chat` and `load` need. Without it,
