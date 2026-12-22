@@ -129,6 +129,25 @@ rounding. Base pack + delta is as close to the adapter on the original model as 
 on other deltas with `--on`. DoRA and bias-training adapters are refused, because
 they can't be stored exactly.
 
+## Model updates
+
+A new version of a model you already shipped can go out as a delta on the old pack:
+
+```bash
+deltapack make model-v1.mbp org/model-v2 -o v1-to-v2.mdp      # the update
+deltapack get model-v1.mbp v1-to-v2.mdp -o model-v2.mbp       # users: bake it in
+```
+
+A new version of a fine-tune is a delta on top of the old one:
+`deltapack make BASE.mbp new-finetune --on old.mdp`.
+
+How much this saves depends on how much changed. A retrain that moves every weight
+saves little. Measured on SmolLM2-360M between two training checkpoints (step 2.40M →
+2.56M), the update is 166 MB against 196 MB for a new pack, with the same quality
+(perplexity 16.60 vs 16.47). Updates that touch part of a model (a safety fix, a
+patched layer) save the most. Deltas made for the old version have to be remade for
+the new one.
+
 ## Sharing on Hugging Face
 
 `push` uploads a pack to a Hugging Face repo and lists it on the repo's model card.

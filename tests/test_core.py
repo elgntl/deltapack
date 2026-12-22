@@ -220,3 +220,25 @@ def test_fingerprint_compare_tolerance():
     assert r["ok"] and r["top1"] == 0.9
     c = {"version": 1, "topk": 5, "prompts": 1, "ids": [[[9, 8, 7, 6, 0]] * 10]}
     assert not compare(a, c)["ok"]
+
+
+def test_grid4_rescales_shrunken_groups():
+    from deltapack import quant as Q
+    rng = np.random.default_rng(11)
+    b = rng.standard_normal((32, 256)).astype(np.float32)
+    qB, sB = Q.quantize(b, 64)
+    small = b + 0.01 * rng.standard_normal(b.shape).astype(np.float32)
+    esc, _ = Q.grid_plan(sB, small, 64)
+    assert not esc.any()                      # a small change keeps the base grid
+    part = b.copy()
+    part[:2] *= 0.5                            # a few shrunken rows: the tensor as a whole did not
+    assert not Q.grid_plan(sB, part, 64)[0].any()
+    shrunk = 0.5 * b                           # in range, but the base grid is too coarse
+    assert not Q.grid_plan(sB, shrunk, 64, rescale=0)[0].any()
+    esc, smap = Q.grid_plan(sB, shrunk, 64)
+    assert esc.all()
+    q, s = Q.grid_apply(qB, sB, Q.grid_encode(qB, sB, shrunk, 64), 64)
+    err = np.abs(Q.dequant(q, s, 64) - shrunk).max()
+    err_old = np.abs(Q.dequant(*Q.grid_apply(qB, sB, Q.grid_encode(
+        qB, sB, shrunk, 64, plan=Q.grid_plan(sB, shrunk, 64, rescale=0)), 64), 64) - shrunk).max()
+    assert err < 0.6 * err_old

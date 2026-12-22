@@ -1,6 +1,6 @@
 # deltapack — Specification v1
 
-Status: draft v1.5 (2026-12-22): packs carry model files (§4.4); GGUF export (§4.5, informative). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+Status: draft v1.6 (2026-12-22): encoder escapes groups whose own grid is finer (§3.2); GGUF export (§4.5, informative). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -70,6 +70,15 @@ escape group    (any outside):             new scale s' per 3.1 on F's group,
 
 Apply: `q = qB + ΔQ` (in-range groups), `q = q', s = s'` (escape groups).
 Result is again a `q4g` tensor.
+
+Which groups escape is the encoder's choice; the decoder only reads the escape
+list. Since v1.6 the reference encoder also escapes, in a tensor whose weights
+shrank as a whole (median ratio of F's own scales, §3.1, to the base scales below
+0.95), each group whose own scale is below 0.9 × the base scale: the base grid is
+too coarse for it. On SmolLM2-360M, training step 2.40M → 2.56M (every tensor
+shrank, median ratio ≈ 0.74), this takes the update from 106 MB at perplexity 23.6
+to 166 MB at 16.60 (a fresh pack: 196 MB, 16.47). Ordinary fine-tunes are not
+affected (Qwen2.5-0.5B → Instruct: no tensor below 0.95; SD1.5 → DreamShaper: 1%).
 
 Rounding mode is round-to-nearest in v1. Calibrated rounding (GPTQ-style error
 feedback on the shared grid, §5) is a Phase 2 encoder option; it changes only
