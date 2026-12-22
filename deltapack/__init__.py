@@ -7,7 +7,7 @@
 
 See README.md and SPEC.md.
 """
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 __all__ = ["base", "make", "get", "gguf", "info", "load", "open", "pull", "push", "IntegrityError"]
 
