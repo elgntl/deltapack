@@ -46,16 +46,10 @@ def weights_from_safetensors(path) -> dict:
     return {n: st.to_f32(mdl[n].get(n)) for n in mdl}
 
 
-def weights_from_pack(path) -> dict:
-    p = P.Pack(path)
-    out = {}
-    for n, m in p.tensors.items():
-        if m["kind"].startswith("q4g"):
-            out[n] = p.tensor_f16(n)
-        else:
-            arr = np.frombuffer(p.raw(n), st._NP[m["dtype"]]).reshape(m["shape"])
-            out[n] = st.to_f32(st.TensorRef(n, m["dtype"], tuple(m["shape"]), arr))
-    return out
+def weights_from_pack(pack) -> dict:
+    """fp32 weights of an .mbp path or a pack view (Pack, Applied, open_chain(...))."""
+    p = P.Pack(pack) if isinstance(pack, str) else pack
+    return {n: p.tensor_f32(n) for n in p.tensors}
 
 
 def load(cfg_dir, weights_path):

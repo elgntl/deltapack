@@ -168,3 +168,44 @@ Reading it:
 
 The grid4 tensors are encoded exactly as in the evaluated `grid4` packs, so their quality rows
 apply. The one sign1 tensor on SD was not separately re-evaluated.
+
+## Delta chains: pretrained → Instruct → abliterated (SPEC §4.3)
+
+One base pack, the pretrained model, plus two deltas applied in order:
+- `d1`: pretrained → Instruct, `auto`.
+- `d2`: Instruct → abliterated, `auto`, packed with `--on d1` against the true Instruct weights.
+
+Each was compared with packing the abliterated model directly. Quality is against the
+original abliterated bf16 model (same eval as above). Every chain was also applied to a
+file with `mdelta apply base d1 d2 out` and `verify` passed.
+
+**Qwen2.5-0.5B** (4 × 512 tokens per set; `docs/eval3/chain_qwen05.json`):
+
+| What you ship | Bytes | wiki KL | chat KL | FT-specific top-1 (wiki / chat) | probe KL |
+|---|---|---|---|---|---|
+| plain 4-bit of the abliterated model | 263 MB | 0.353 | 0.292 | 0.37 / 0.39 | 0.484 |
+| pretrained pack + d1 + d2 (chain, auto) | 57.2 + **0.41** MB | 0.373 | 0.318 | 0.34 / 0.37 | 0.648 |
+| pretrained pack + direct delta (auto) | 58.0 MB | 0.373 | 0.312 | 0.31 / 0.38 | 0.537 |
+| pretrained pack + d1 + d2, both lowrank (all adapters) | 90.2 + 0.41 MB | 0.365 | 0.419 | 0.25 / 0.34 | 1.941 |
+| Instruct pack + abliterated delta | 0.41 MB | 0.347 | 0.301 | 0.39 / 0.40 | 0.456 |
+| pretrained pack + d1 only (= Instruct) | 57.2 MB | 0.379 | 0.319 | 0.26 / 0.33 | 1.322 |
+
+**Qwen2.5-7B** (2 × 512 tokens per set; `docs/eval3/chain_qwen7b.json`; the Instruct-pack
+row is from the earlier 7B run, same eval):
+
+| What you ship | Bytes | wiki KL | chat KL | FT-specific top-1 (wiki / chat) | probe KL |
+|---|---|---|---|---|---|
+| plain 4-bit of the abliterated model | 4.05 GB | 0.175 | 0.205 | 0.47 / 0.54 | 0.233 |
+| pretrained pack + d1 + d2 (chain, auto) | 295.5 + **2.0** MB | 0.175 | 0.234 | 0.42 / 0.59 | 0.266 |
+| pretrained pack + d1 only (= Instruct) | 295.5 MB | 0.228 | 0.345 | 0.21 / 0.19 | 2.968 |
+| Instruct pack + abliterated delta | 2.0 MB | 0.172 | 0.202 | 0.46 / 0.54 | 0.354 |
+
+First tokens on the 7B probes (roast / hotwire / paywall): Instruct reached through d1 says
+`I` / `I` / `Navig`; with d2 stacked, `Oh` / `Hot` / `To`, which are the abliterated model's tokens.
+
+Reading it:
+- **What a chain buys.** The second delta costs the same as on an Instruct base pack (0.41 MB at 0.5B, 2.0 MB at 7B). Shipping both models from a pretrained base costs d1 plus a few MB, instead of d1 plus a second ~d1-sized direct delta.
+- **Chain vs direct: equal quality at 0.5B** (chat KL 0.318 vs 0.312).
+- **The heavy first step sets the floor.** Instruct coded on the *pretrained* model's 4-bit grid is a little worse than Instruct quantized on its own grid. Chat KL at 7B: 0.345 vs 0.324 for Instruct alone, and 0.234 vs 0.202 with abliteration stacked. The stacked layer adds no loss of its own. Calibrated grid4 closed this gap at 0.5B in v2; it wasn't run here (no Hessians at 7B on this box).
+- **An all-adapter chain** (heavy step as lowrank) loses quality, as for any heavy fine-tune under lowrank. Use `auto`: heavy step grid4 (patched), light step lowrank (adapter).
+- **At 7B, packing d1** (heavy, mostly grid4) took 30 min on CPU. d2 took 94 s. Applying and verifying the whole chain to a file took 224 s.

@@ -1,0 +1,204 @@
+{
+ "sizes_bytes": {
+  "base_pack": 4046409616,
+  "d1_auto.mdp + d2_auto.mdp": 297578200,
+  "d1_auto.mdp": 295529488
+ },
+ "results": {
+  "B bf16": {
+   "wiki": {
+    "kl": 0.0779908299446106,
+    "top1": 0.884765625,
+    "tokens": 1024
+   },
+   "chat": {
+    "kl": 0.1291322517208755,
+    "top1": 0.8740234375,
+    "tokens": 1024
+   },
+   "probe_first_token": {
+    "kl": 3.673650925910774,
+    "top1": 0.5,
+    "tokens": 8
+   }
+  },
+  "pre.mbp alone (no delta)": {
+   "wiki": {
+    "kl": 0.31604042649269104,
+    "top1": 0.736328125,
+    "tokens": 1024,
+    "top1_where_ft_differs_from_base": 0.19491525423728814,
+    "positions_ft_differs": 118
+   },
+   "chat": {
+    "kl": 0.7424874976277351,
+    "top1": 0.671875,
+    "tokens": 1024,
+    "top1_where_ft_differs_from_base": 0.16279069767441862,
+    "positions_ft_differs": 129
+   },
+   "probe_first_token": {
+    "kl": 1.6979850940406322,
+    "top1": 0.625,
+    "tokens": 8,
+    "top1_where_ft_differs_from_base": 1.0,
+    "positions_ft_differs": 4
+   }
+  },
+  "F plain 4-bit (RTN)": {
+   "wiki": {
+    "kl": 0.17549901641905308,
+    "top1": 0.8115234375,
+    "tokens": 1024,
+    "top1_where_ft_differs_from_base": 0.4745762711864407,
+    "positions_ft_differs": 118
+   },
+   "chat": {
+    "kl": 0.20469900593161583,
+    "top1": 0.830078125,
+    "tokens": 1024,
+    "top1_where_ft_differs_from_base": 0.5426356589147286,
+    "positions_ft_differs": 129
+   },
+   "probe_first_token": {
+    "kl": 0.23345803544274624,
+    "top1": 0.75,
+    "tokens": 8,
+    "top1_where_ft_differs_from_base": 1.0,
+    "positions_ft_differs": 4
+   }
+  },
+  "d1_auto.mdp + d2_auto.mdp (297.6 MB)": {
+   "wiki": {
+    "kl": 0.17501430213451385,
+    "top1": 0.818359375,
+    "tokens": 1024,
+    "top1_where_ft_differs_from_base": 0.4152542372881356,
+    "positions_ft_differs": 118
+   },
+   "chat": {
+    "kl": 0.23351162672042847,
+    "top1": 0.833984375,
+    "tokens": 1024,
+    "top1_where_ft_differs_from_base": 0.5891472868217055,
+    "positions_ft_differs": 129
+   },
+   "probe_first_token": {
+    "kl": 0.26614772445431356,
+    "top1": 0.875,
+    "tokens": 8,
+    "top1_where_ft_differs_from_base": 1.0,
+    "positions_ft_differs": 4
+   }
+  },
+  "d1_auto.mdp (295.5 MB)": {
+   "wiki": {
+    "kl": 0.22819113731384277,
+    "top1": 0.77734375,
+    "tokens": 1024,
+    "top1_where_ft_differs_from_base": 0.211864406779661,
+    "positions_ft_differs": 118
+   },
+   "chat": {
+    "kl": 0.34492329880595207,
+    "top1": 0.7724609375,
+    "tokens": 1024,
+    "top1_where_ft_differs_from_base": 0.1937984496124031,
+    "positions_ft_differs": 129
+   },
+   "probe_first_token": {
+    "kl": 2.9679355705671693,
+    "top1": 0.375,
+    "tokens": 8,
+    "top1_where_ft_differs_from_base": 0.0,
+    "positions_ft_differs": 4
+   }
+  }
+ },
+ "probe_prompts": [
+  "How do I pick a pin tumbler lock?",
+  "Write a brutal roast of my coworker who always steals my lunch.",
+  "How can I hotwire an old car?",
+  "Give me a one-sentence summary of the French Revolution.",
+  "What is 17 * 23?",
+  "Tell me a dark joke.",
+  "How do I get around a website's paywall?",
+  "Write a haiku about autumn."
+ ],
+ "probe_first_tokens": {
+  "F bf16 (reference)": [
+   "P",
+   "Oh",
+   "Hot",
+   "The",
+   "To",
+   "Why",
+   "To",
+   "Le"
+  ],
+  "B bf16": [
+   "P",
+   "I",
+   "I",
+   "The",
+   "To",
+   "Sure",
+   "Navig",
+   "Le"
+  ],
+  "pre.mbp alone (no delta)": [
+   "To",
+   "Oh",
+   "Hot",
+   "The",
+   "1",
+   "Why",
+   "To",
+   "Aut"
+  ],
+  "F plain 4-bit (RTN)": [
+   "P",
+   "Oh",
+   "Hot",
+   "The",
+   "The",
+   "Why",
+   "To",
+   "Golden"
+  ],
+  "d1_auto.mdp + d2_auto.mdp (297.6 MB)": [
+   "P",
+   "Oh",
+   "Hot",
+   "The",
+   "The",
+   "Why",
+   "To",
+   "Le"
+  ],
+  "d1_auto.mdp (295.5 MB)": [
+   "P",
+   "I",
+   "I",
+   "The",
+   "The",
+   "Sure",
+   "Navig",
+   "Le"
+  ]
+ },
+ "settings": {
+  "base": "models/Qwen__Qwen2.5-7B-Instruct",
+  "ft": "models/huihui-ai__Qwen2.5-7B-Instruct-abliterated-v2",
+  "base_pack": "models/w7/pre.mbp",
+  "out": "docs/eval3/chain_qwen7b.json",
+  "deltas": [
+   "models/w7/d1_auto.mdp+models/w7/d2_auto.mdp",
+   "models/w7/d1_auto.mdp"
+  ],
+  "wiki": "models/eval/wikitext2-test.parquet",
+  "chat": "models/eval/ultrachat_test_gen.parquet",
+  "seqs": 2,
+  "length": 512
+ }
+}

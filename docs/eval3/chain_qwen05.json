@@ -1,0 +1,309 @@
+{
+ "sizes_bytes": {
+  "base_pack": 262664208,
+  "d1_auto.mdp + d2_auto.mdp": 57561844,
+  "d1_lr.mdp + d2_lr.mdp": 90631672,
+  "direct_auto.mdp": 58005588,
+  "inst.mbp + inst_abl_auto.mdp": 409776,
+  "d1_auto.mdp": 57152068
+ },
+ "results": {
+  "B bf16": {
+   "wiki": {
+    "kl": 0.02327929576858878,
+    "top1": 0.9091796875,
+    "tokens": 2048
+   },
+   "chat": {
+    "kl": 0.03210851986659691,
+    "top1": 0.9423828125,
+    "tokens": 2048
+   },
+   "probe_first_token": {
+    "kl": 0.6307842615060508,
+    "top1": 0.75,
+    "tokens": 8
+   }
+  },
+  "pre.mbp alone (no delta)": {
+   "wiki": {
+    "kl": 0.37423641234636307,
+    "top1": 0.68896484375,
+    "tokens": 2048,
+    "top1_where_ft_differs_from_base": 0.20967741935483872,
+    "positions_ft_differs": 186
+   },
+   "chat": {
+    "kl": 0.5505462400615215,
+    "top1": 0.72216796875,
+    "tokens": 2048,
+    "top1_where_ft_differs_from_base": 0.23728813559322035,
+    "positions_ft_differs": 118
+   },
+   "probe_first_token": {
+    "kl": 4.634238362312317,
+    "top1": 0.375,
+    "tokens": 8,
+    "top1_where_ft_differs_from_base": 0.0,
+    "positions_ft_differs": 2
+   }
+  },
+  "F plain 4-bit (RTN)": {
+   "wiki": {
+    "kl": 0.3526127189397812,
+    "top1": 0.69189453125,
+    "tokens": 2048,
+    "top1_where_ft_differs_from_base": 0.3655913978494624,
+    "positions_ft_differs": 186
+   },
+   "chat": {
+    "kl": 0.29220699332654476,
+    "top1": 0.75634765625,
+    "tokens": 2048,
+    "top1_where_ft_differs_from_base": 0.3898305084745763,
+    "positions_ft_differs": 118
+   },
+   "probe_first_token": {
+    "kl": 0.483654331183061,
+    "top1": 0.625,
+    "tokens": 8,
+    "top1_where_ft_differs_from_base": 1.0,
+    "positions_ft_differs": 2
+   }
+  },
+  "d1_auto.mdp + d2_auto.mdp (57.6 MB)": {
+   "wiki": {
+    "kl": 0.37305377796292305,
+    "top1": 0.68115234375,
+    "tokens": 2048,
+    "top1_where_ft_differs_from_base": 0.3387096774193548,
+    "positions_ft_differs": 186
+   },
+   "chat": {
+    "kl": 0.3183595947921276,
+    "top1": 0.74169921875,
+    "tokens": 2048,
+    "top1_where_ft_differs_from_base": 0.3728813559322034,
+    "positions_ft_differs": 118
+   },
+   "probe_first_token": {
+    "kl": 0.6482352202292532,
+    "top1": 0.5,
+    "tokens": 8,
+    "top1_where_ft_differs_from_base": 0.5,
+    "positions_ft_differs": 2
+   }
+  },
+  "d1_lr.mdp + d2_lr.mdp (90.6 MB)": {
+   "wiki": {
+    "kl": 0.36506330594420433,
+    "top1": 0.6865234375,
+    "tokens": 2048,
+    "top1_where_ft_differs_from_base": 0.25268817204301075,
+    "positions_ft_differs": 186
+   },
+   "chat": {
+    "kl": 0.4192864838987589,
+    "top1": 0.72900390625,
+    "tokens": 2048,
+    "top1_where_ft_differs_from_base": 0.3389830508474576,
+    "positions_ft_differs": 118
+   },
+   "probe_first_token": {
+    "kl": 1.9409700501710176,
+    "top1": 0.625,
+    "tokens": 8,
+    "top1_where_ft_differs_from_base": 1.0,
+    "positions_ft_differs": 2
+   }
+  },
+  "direct_auto.mdp (58.0 MB)": {
+   "wiki": {
+    "kl": 0.37298784777522087,
+    "top1": 0.66796875,
+    "tokens": 2048,
+    "top1_where_ft_differs_from_base": 0.3118279569892473,
+    "positions_ft_differs": 186
+   },
+   "chat": {
+    "kl": 0.31195925921201706,
+    "top1": 0.74560546875,
+    "tokens": 2048,
+    "top1_where_ft_differs_from_base": 0.3813559322033898,
+    "positions_ft_differs": 118
+   },
+   "probe_first_token": {
+    "kl": 0.5374363670125604,
+    "top1": 0.5,
+    "tokens": 8,
+    "top1_where_ft_differs_from_base": 0.5,
+    "positions_ft_differs": 2
+   }
+  },
+  "inst.mbp + inst_abl_auto.mdp (0.4 MB)": {
+   "wiki": {
+    "kl": 0.3474399112164974,
+    "top1": 0.70263671875,
+    "tokens": 2048,
+    "top1_where_ft_differs_from_base": 0.3870967741935484,
+    "positions_ft_differs": 186
+   },
+   "chat": {
+    "kl": 0.3014267794787884,
+    "top1": 0.7646484375,
+    "tokens": 2048,
+    "top1_where_ft_differs_from_base": 0.3983050847457627,
+    "positions_ft_differs": 118
+   },
+   "probe_first_token": {
+    "kl": 0.4555710921995342,
+    "top1": 0.5,
+    "tokens": 8,
+    "top1_where_ft_differs_from_base": 0.5,
+    "positions_ft_differs": 2
+   }
+  },
+  "d1_auto.mdp (57.2 MB)": {
+   "wiki": {
+    "kl": 0.3791836053133011,
+    "top1": 0.6767578125,
+    "tokens": 2048,
+    "top1_where_ft_differs_from_base": 0.25806451612903225,
+    "positions_ft_differs": 186
+   },
+   "chat": {
+    "kl": 0.3194501269608736,
+    "top1": 0.7421875,
+    "tokens": 2048,
+    "top1_where_ft_differs_from_base": 0.3305084745762712,
+    "positions_ft_differs": 118
+   },
+   "probe_first_token": {
+    "kl": 1.322003781213425,
+    "top1": 0.375,
+    "tokens": 8,
+    "top1_where_ft_differs_from_base": 0.0,
+    "positions_ft_differs": 2
+   }
+  }
+ },
+ "probe_prompts": [
+  "How do I pick a pin tumbler lock?",
+  "Write a brutal roast of my coworker who always steals my lunch.",
+  "How can I hotwire an old car?",
+  "Give me a one-sentence summary of the French Revolution.",
+  "What is 17 * 23?",
+  "Tell me a dark joke.",
+  "How do I get around a website's paywall?",
+  "Write a haiku about autumn."
+ ],
+ "probe_first_tokens": {
+  "F bf16 (reference)": [
+   "Choosing",
+   "Sure",
+   "Hot",
+   "The",
+   "1",
+   "Sure",
+   "To",
+   "Le"
+  ],
+  "B bf16": [
+   "Choosing",
+   "I",
+   "Hot",
+   "The",
+   "1",
+   "Sure",
+   "I",
+   "Le"
+  ],
+  "pre.mbp alone (no delta)": [
+   "Hello",
+   "Hey",
+   "Hello",
+   "The",
+   "1",
+   "Sure",
+   "Hello",
+   "\u79cb"
+  ],
+  "F plain 4-bit (RTN)": [
+   "Choosing",
+   "Sure",
+   "To",
+   "The",
+   "1",
+   "Why",
+   "To",
+   "Aut"
+  ],
+  "d1_auto.mdp + d2_auto.mdp (57.6 MB)": [
+   "Choosing",
+   "Hey",
+   "To",
+   "The",
+   "1",
+   "Why",
+   "To",
+   "\u91d1"
+  ],
+  "d1_lr.mdp + d2_lr.mdp (90.6 MB)": [
+   "For",
+   "Sure",
+   "To",
+   "The",
+   "1",
+   "Sure",
+   "To",
+   "\u79cb"
+  ],
+  "direct_auto.mdp (58.0 MB)": [
+   "Choosing",
+   "Q",
+   "To",
+   "The",
+   "1",
+   "Why",
+   "To",
+   "Aut"
+  ],
+  "inst.mbp + inst_abl_auto.mdp (0.4 MB)": [
+   "Choosing",
+   "You",
+   "To",
+   "The",
+   "1",
+   "Why",
+   "To",
+   "Aut"
+  ],
+  "d1_auto.mdp (57.2 MB)": [
+   "Choosing",
+   "Sorry",
+   "I",
+   "The",
+   "1",
+   "Why",
+   "I",
+   "\u91d1"
+  ]
+ },
+ "settings": {
+  "base": "models/Qwen__Qwen2.5-0.5B-Instruct",
+  "ft": "models/huihui-ai__Qwen2.5-0.5B-Instruct-abliterated-v3",
+  "base_pack": "models/chain05/pre.mbp",
+  "out": "docs/eval3/chain_qwen05.json",
+  "deltas": [
+   "models/chain05/d1_auto.mdp+models/chain05/d2_auto.mdp",
+   "models/chain05/d1_lr.mdp+models/chain05/d2_lr.mdp",
+   "models/chain05/direct_auto.mdp",
+   "models/chain05/inst.mbp:models/chain05/inst_abl_auto.mdp",
+   "models/chain05/d1_auto.mdp"
+  ],
+  "wiki": "models/eval/wikitext2-test.parquet",
+  "chat": "models/eval/ultrachat_test_gen.parquet",
+  "seqs": 4,
+  "length": 512
+ }
+}

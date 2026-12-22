@@ -16,6 +16,20 @@ mdelta export   ft.mbp ft-fp16.safetensors                  # dequantized, for o
 mdelta export-lora ft.mdp lora_dir/                         # lowrank delta -> PEFT adapter (vLLM, LoRAX)
 ```
 
+Chains — a delta on top of another delta (base → instruct → abliterated):
+
+```bash
+mdelta pack base.mbp INSTRUCT_DIR instruct.mdp --method auto --base-weights BASE_DIR
+mdelta pack base.mbp ABLITERATED_DIR abl.mdp --on instruct.mdp \
+       --method auto --base-weights INSTRUCT_DIR                # parent = base + instruct.mdp
+mdelta apply base.mbp instruct.mdp abl.mdp abl.mbp          # whole chain, every hash verified
+```
+
+Each delta is bound to its exact parent: skipping or reordering a delta is
+rejected. Unmerged deltas stack on a tensor (up to 8 layers); `grid4` flattens a
+stack. The runtime serves chains in patch mode (`activate(d1, d2)`, `push`/`pop`)
+and as stacked adapters (a request for `abl` gets `instruct` + `abl`). See SPEC §4.3.
+
 Calibration, quality gate and signing (need `pip install torch transformers cryptography`):
 
 ```bash
@@ -69,6 +83,10 @@ GPTQ (262.7 MB). KL vs the original fine-tune, lower is better:
 | Qwen2.5-7B-Instruct → Uncensored (SFT+DPO) | 22.6 MB | 179× | same (chat KL 0.174 vs 0.175) |
 | SD1.5 UNet → DreamShaper-8 | 210 MB | 2.2× | same style; noise-prediction error 0.079 vs 0.077 |
 | SD1.5 UNet → Realistic Vision 5.1 | 176 MB | 2.6× | about the same (0.079 vs 0.076) |
+
+Chains: from one pretrained Qwen2.5-7B base pack, Instruct is a 296 MB delta and
+abliterated a further 2.0 MB on top. Refusals are removed as in the fine-tune, wiki KL
+matches plain 4-bit, and chat KL is 0.234 vs 0.205 (the gap comes from the heavy first step).
 
 Choosing the base with `pick-base` (Instruct instead of the pretrained model)
 makes the 4-model collection 2.5× smaller. Patch swaps pause serving for
