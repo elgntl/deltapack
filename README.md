@@ -177,11 +177,5 @@ measured results in `docs/eval3/`, and the terminal images are real transcripts.
 
 ## License
 
-deltapack is free for **noncommercial** use: personal projects, research,
-study, hobby use, and use by schools, charities, public research organizations
-and government institutions. It is licensed under the
-[PolyForm Noncommercial License 1.0.0](https://github.com/elgntl/deltapack/blob/main/LICENSE).
-
-**Commercial use needs a separate license.** If your company wants to use
-deltapack commercially, contact me on LinkedIn:
-https://www.linkedin.com/in/elgntl/
+deltapack is licensed under the [Apache License 2.0](https://github.com/elgntl/deltapack/blob/main/LICENSE):
+free to use, change and share, including in commercial products.
