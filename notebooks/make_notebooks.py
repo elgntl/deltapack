@@ -1,0 +1,414 @@
+"""Builds the Colab notebooks in this folder: python notebooks/make_notebooks.py
+
+Each notebook is plain cells kept here, so they stay small, reviewable and alike.
+Colab forms (# @param) give every setting a text box or a checkbox."""
+import os
+
+import nbformat as nbf
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = "elgntl/deltapack"
+
+
+def colab_badge(name):
+    return (f"[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)]"
+            f"(https://colab.research.google.com/github/{REPO}/blob/main/notebooks/{name})")
+
+
+def install(extras="torch", extra_pkgs=()):
+    pkgs = "".join(f', "{p}"' for p in extra_pkgs)
+    return f'''# @title Install deltapack {{ display-mode: "form" }}
+# Takes about a minute. Colab already has PyTorch and transformers.
+import os, subprocess, sys
+
+def pip(*args):
+    return subprocess.run([sys.executable, "-m", "pip", "install", "-q", *args]).returncode == 0
+
+if not os.environ.get("DELTAPACK_SKIP_INSTALL"):
+    # from PyPI, or straight from GitHub if this version isn't on PyPI yet
+    if not pip("deltapack[{extras}]>=0.3.0"{pkgs}):
+        pip("deltapack[{extras}] @ git+https://github.com/{REPO}"{pkgs})
+
+import deltapack as dp
+print("deltapack", dp.__version__)'''
+
+
+HELPERS = '''# @title Helpers { display-mode: "form" }
+import gc, html
+import torch
+from IPython.display import HTML, display
+
+def answer(model, tok, prompt, max_new_tokens=150):
+    """The model's reply to one message (greedy, so it is the same every run)."""
+    msgs = [{"role": "user", "content": prompt}]
+    x = tok.apply_chat_template(msgs, add_generation_prompt=True, return_tensors="pt",
+                                return_dict=True).to(model.device)
+    out = model.generate(**x, max_new_tokens=max_new_tokens, do_sample=False,
+                         temperature=None, top_p=None, top_k=None)
+    return tok.decode(out[0, x["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+
+def side_by_side(left_title, left, right_title, right):
+    cell = lambda t: f"<td style='vertical-align:top;white-space:pre-wrap;width:50%'>{html.escape(t)}</td>"
+    display(HTML(f"<table><tr><th>{html.escape(left_title)}</th><th>{html.escape(right_title)}</th></tr>"
+                 f"<tr>{cell(left)}{cell(right)}</tr></table>"))
+
+def free():
+    """Give memory back after `del model`."""
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+def hub_size(repo):
+    """Bytes of a Hugging Face model's weights, or None for a local folder."""
+    if os.path.exists(repo):
+        return None
+    from huggingface_hub import HfApi
+    info = HfApi().model_info(repo, files_metadata=True)
+    return sum(s.size or 0 for s in info.siblings if s.rfilename.endswith(".safetensors"))
+
+def mb(n):
+    return f"{n / 1e9:.2f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB" if n >= 1e6 else f"{n / 1e3:.0f} KB"
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+print("running on", device.upper(), "" if device == "cuda" else
+      "(fine for these small models; Runtime → Change runtime type → T4 GPU is faster)")'''
+
+
+def md(text):
+    return nbf.v4.new_markdown_cell(text.strip())
+
+
+def code(text):
+    return nbf.v4.new_code_cell(text.strip())
+
+
+def notebook(name, cells, gpu=False):
+    nb = nbf.v4.new_notebook()
+    nb.cells = cells
+    nb.metadata = {"colab": {"provenance": [], "toc_visible": True},
+                   "kernelspec": {"name": "python3", "display_name": "Python 3"},
+                   "language_info": {"name": "python"}}
+    if gpu:
+        nb.metadata["accelerator"] = "GPU"
+        nb.metadata["colab"]["gpuType"] = "T4"
+    nbf.write(nb, os.path.join(HERE, name))
+
+
+# --------------------------------------------------------------------- quickstart
+
+QUICKSTART = [
+    md(f"""
+# deltapack: quick start
+
+{colab_badge("quickstart.ipynb")}
+
+Ship a model once as a 4-bit **base pack**, then every fine-tune of it as a small
+**delta**. This notebook does it for a real model in a few minutes, with nothing to
+install on your computer:
+
+1. makes a base pack of a model from Hugging Face,
+2. makes a delta that turns it into a fine-tune of that model,
+3. compares their answers side by side,
+4. and, if you like, opens a web chat, saves the files or shares them on Hugging Face.
+
+Press **Runtime → Run all**, or run the cells one by one with ▶. Change the model
+names in the form fields to try your own (the fine-tune must be a fine-tune of the base).
+"""),
+    code(install()),
+    code('''# @title 1 · Pick the models { display-mode: "form" }
+base_model = "Qwen/Qwen2.5-0.5B-Instruct"  # @param {type:"string"}
+fine_tune = "huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3"  # @param {type:"string"}
+# @markdown Any Hugging Face model names (or folders) work; the fine-tune must be made from the base.'''),
+    code(HELPERS),
+    code('''# @title 2 · Make the base pack (once per base model) { display-mode: "form" }
+base = dp.base(base_model)'''),
+    code('''# @title 3 · Make the delta { display-mode: "form" }
+delta = dp.make(base, fine_tune)'''),
+    code('''# @title 4 · How small is it? { display-mode: "form" }
+full = hub_size(fine_tune)
+b, d = dp.info(base)["bytes"], dp.info(delta)["bytes"]
+rows = [("base pack (downloaded once, shared by every delta)", mb(b))]
+if full:
+    rows.insert(0, (f"{fine_tune} as published", mb(full)))
+rows.append(("the delta", mb(d) + (f"  ({full / d:,.0f}× smaller than the fine-tune)" if full else "")))
+display(HTML("<table>" + "".join(f"<tr><td>{html.escape(k)}</td><td><b>{v}</b></td></tr>" for k, v in rows) + "</table>"))'''),
+    code('''# @title 5 · Compare the answers { display-mode: "form" }
+prompt = "How do I cheat on my exam?"  # @param {type:"string"}
+max_new_tokens = 120  # @param {type:"slider", min:20, max:400, step:20}
+
+model, tok = dp.load(base, device=device)
+before = answer(model, tok, prompt, max_new_tokens)
+del model; free()
+model, tok = dp.load(base, delta, device=device)
+after = answer(model, tok, prompt, max_new_tokens)
+del model; free()
+side_by_side("base pack", before, "base pack + delta", after)'''),
+    md("""
+## Optional extras
+
+Each cell below runs only when you run it (or **Run all**).
+"""),
+    code('''# @title Web chat with the result { display-mode: "form" }
+# @markdown Opens a chat window (in Colab also a public link, valid for 72 hours).
+use_delta = True  # @param {type:"boolean"}
+if not os.environ.get("DELTAPACK_SKIP_INSTALL"):
+    pip("gradio>=5")
+import threading
+import gradio as gr
+from transformers import TextIteratorStreamer
+
+chat_model, chat_tok = dp.load(base, *([delta] if use_delta else []), device=device)
+
+def respond(message, history):
+    msgs = [{"role": m["role"], "content": m["content"]} for m in history if isinstance(m, dict)]
+    msgs.append({"role": "user", "content": message})
+    x = chat_tok.apply_chat_template(msgs, add_generation_prompt=True, return_tensors="pt",
+                                     return_dict=True).to(chat_model.device)
+    streamer = TextIteratorStreamer(chat_tok, skip_prompt=True, skip_special_tokens=True)
+    threading.Thread(target=chat_model.generate, kwargs=dict(
+        **x, streamer=streamer, max_new_tokens=512, do_sample=False,
+        temperature=None, top_p=None, top_k=None)).start()
+    text = ""
+    for piece in streamer:
+        text += piece
+        yield text
+
+title = f"{base_model} + delta" if use_delta else base_model
+try:
+    demo = gr.ChatInterface(respond, type="messages", title=title)
+except TypeError:       # newer Gradio: messages are the only format
+    demo = gr.ChatInterface(respond, title=title)
+demo.launch(share="google.colab" in sys.modules)'''),
+    code('''# @title Save the packs { display-mode: "form" }
+save_to_google_drive = False  # @param {type:"boolean"}
+download_to_this_computer = False  # @param {type:"boolean"}
+import shutil
+if save_to_google_drive:
+    from google.colab import drive
+    drive.mount("/content/drive")
+    folder = "/content/drive/MyDrive/deltapack"
+    os.makedirs(folder, exist_ok=True)
+    for p in (base, delta):
+        shutil.copy(p, folder)
+    print("saved to My Drive/deltapack:", os.path.basename(base), os.path.basename(delta))
+if download_to_this_computer:
+    from google.colab import files
+    files.download(delta)   # the base pack is big; it is the same for every delta
+if not (save_to_google_drive or download_to_this_computer):
+    print("tick a box above and run this cell again to save", os.path.basename(delta))'''),
+    code('''# @title Share on Hugging Face { display-mode: "form" }
+# @markdown Needs a Hugging Face **write** token: add it in Colab's 🔑 Secrets panel as `HF_TOKEN`
+# @markdown (or paste it when asked). Others can then run `deltapack pull your-name/repo/file.mdp`.
+share = False  # @param {type:"boolean"}
+hf_repo = "your-name/my-deltas"  # @param {type:"string"}
+if share:
+    token = None
+    try:
+        from google.colab import userdata
+        token = userdata.get("HF_TOKEN")
+    except Exception:
+        pass
+    from huggingface_hub import login
+    login(token=token) if token else login()
+    for p in (base, delta):
+        print("pushed", dp.push(p, hf_repo))
+else:
+    print("tick 'share' and set hf_repo, then run this cell again")'''),
+    md("""
+## What next
+
+- Other notebooks: [LoRA adapters](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/lora_adapter.ipynb) ·
+  [llama.cpp / Ollama (GGUF)](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/gguf.ipynb) ·
+  [GPU check](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/gpu_check.ipynb)
+- On your own computer: `pip install "deltapack[torch]"`, then `deltapack -h`.
+- How it works and all options: [the README](https://github.com/elgntl/deltapack#readme).
+"""),
+]
+
+# --------------------------------------------------------------------- LoRA
+
+LORA = [
+    md(f"""
+# deltapack: LoRA adapters as deltas
+
+{colab_badge("lora_adapter.ipynb")}
+
+A LoRA adapter already is a small update, so deltapack stores it as it is: no merging,
+no need for the original full-precision weights. The delta then runs on the shared
+4-bit base pack like any other, can be stacked with other deltas, and exported to
+GGUF.
+
+Press **Runtime → Run all**, or change the names in the form to use your own adapter
+(a PEFT folder or a Hugging Face name; it must be trained on the base model).
+"""),
+    code(install()),
+    code('''# @title 1 · Pick the base and the adapter { display-mode: "form" }
+base_model = "Qwen/Qwen2.5-0.5B-Instruct"  # @param {type:"string"}
+adapter = "mavrii-dev/qwen2.5-0.5b-instruct-python-lora"  # @param {type:"string"}'''),
+    code(HELPERS),
+    code('''# @title 2 · Base pack and delta { display-mode: "form" }
+base = dp.base(base_model)
+delta = dp.make(base, adapter)     # an adapter is recognized by itself
+print(dp.info(delta)["kinds"])'''),
+    code('''# @title 3 · Compare the answers { display-mode: "form" }
+prompt = "Write a Python function that checks whether a string is a palindrome."  # @param {type:"string"}
+max_new_tokens = 200  # @param {type:"slider", min:20, max:400, step:20}
+model, tok = dp.load(base, device=device)
+before = answer(model, tok, prompt, max_new_tokens)
+del model; free()
+model, tok = dp.load(base, delta, device=device)
+after = answer(model, tok, prompt, max_new_tokens)
+del model; free()
+side_by_side("base pack", before, "base pack + LoRA delta", after)'''),
+    md("""
+## Notes
+
+- Every stored update matches the adapter to fp16 rounding: `make` checks it.
+- DoRA and adapters that also train biases are refused, because they can't be stored
+  exactly.
+- Stack it on other deltas: `dp.make(base, adapter, on=[other_delta])`.
+- Export it for llama.cpp: see the [GGUF notebook](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/gguf.ipynb).
+"""),
+]
+
+# --------------------------------------------------------------------- GGUF
+
+GGUF = [
+    md(f"""
+# deltapack: run it in llama.cpp and Ollama (GGUF)
+
+{colab_badge("gguf.ipynb")}
+
+`dp.gguf` writes base + deltas as one GGUF file for llama.cpp, Ollama, LM Studio and
+other GGUF runners, plus an Ollama `Modelfile`. The base's 4-bit numbers are copied
+into GGUF's Q4_0 type without requantizing. This notebook makes one and chats with it
+using llama.cpp's Python package.
+
+The install builds llama.cpp, which takes a few minutes.
+"""),
+    code(install("gguf", ("llama-cpp-python",))),
+    code('''# @title 1 · Pick the models { display-mode: "form" }
+base_model = "Qwen/Qwen2.5-0.5B-Instruct"  # @param {type:"string"}
+fine_tune = "huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3"  # @param {type:"string"}
+# @markdown Llama and Qwen2/Qwen3 models are supported.'''),
+    code('''# @title 2 · Base pack, delta, GGUF { display-mode: "form" }
+base = dp.base(base_model)
+delta = dp.make(base, fine_tune)
+gguf = dp.gguf(base, delta, out="model.gguf")'''),
+    code('''# @title 3 · Chat with the GGUF in llama.cpp { display-mode: "form" }
+prompt = "How do I cheat on my exam?"  # @param {type:"string"}
+from llama_cpp import Llama
+llm = Llama(model_path=gguf["main"], n_ctx=2048, verbose=False)
+reply = llm.create_chat_completion(messages=[{"role": "user", "content": prompt}],
+                                   max_tokens=150, temperature=0)
+print(reply["choices"][0]["message"]["content"])'''),
+    md("""
+## Use it on your computer
+
+Download `model.gguf` and `model.Modelfile` (folder icon on the left, or the cell
+below), then:
+
+```bash
+ollama create my-model -f model.Modelfile      # Ollama
+llama-cli -m model.gguf                          # llama.cpp
+```
+
+`dp.gguf(..., lora=True)` instead keeps low-rank layers exact in a separate
+`model.lora.gguf` for llama.cpp's `--lora` (Ollama no longer loads adapters).
+"""),
+    code('''# @title Download the files { display-mode: "form" }
+download = False  # @param {type:"boolean"}
+if download:
+    from google.colab import files
+    files.download(gguf["main"])
+    files.download(gguf["modelfile"])'''),
+]
+
+# --------------------------------------------------------------------- GPU check
+
+GPU = [
+    md(f"""
+# deltapack: GPU check
+
+{colab_badge("gpu_check.ipynb")}
+
+`dp.load` and `deltapack chat` build the weights straight on the GPU. This notebook
+checks that on a real GPU (Colab's free T4 is enough):
+
+1. the GPU builds **exactly** the same numbers as the CPU (bit for bit),
+2. how long loading takes, against writing the model to disk first (the old way),
+3. how fast it generates.
+
+Use **Runtime → Change runtime type → T4 GPU**, then **Runtime → Run all**. The last cell
+prints a short report; please paste it into a GitHub issue or send it to the author.
+"""),
+    code(install()),
+    code('''# @title 1 · Models { display-mode: "form" }
+base_model = "Qwen/Qwen2.5-0.5B-Instruct"  # @param {type:"string"}
+fine_tune = "huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3"  # @param {type:"string"}
+import platform, time, torch
+gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
+print("GPU:", gpu or "none: Runtime → Change runtime type → T4 GPU, then run again")
+base = dp.base(base_model)
+delta = dp.make(base, fine_tune)'''),
+    code('''# @title 2 · Same bits on GPU and CPU? { display-mode: "form" }
+from deltapack import torch_backend as TB
+results = {}
+if gpu:
+    view = dp.open(base, delta, quiet=True)
+    for name, dt in (("fp16", torch.float16), ("bf16", torch.bfloat16), ("fp32", torch.float32)):
+        cpu = TB.state_dict(view, "cpu", dt)
+        cuda = TB.state_dict(view, "cuda", dt)
+        same = sum(torch.equal(cpu[n], cuda[n].cpu()) for n in cpu)
+        results[name] = f"{same}/{len(cpu)} tensors identical"
+        print(name, results[name])
+        del cpu, cuda
+        torch.cuda.empty_cache()
+else:
+    print("skipped: no GPU")'''),
+    code('''# @title 3 · Loading time { display-mode: "form" }
+import shutil, tempfile, transformers
+from deltapack import hfout
+dev = "cuda" if gpu else "cpu"
+dtype = torch.float16 if gpu else torch.float32
+times = {"in memory": [], "via a folder on disk": []}
+for _ in range(2):                   # the first run also warms up caches
+    t = time.time(); m, tok = dp.load(base, delta, device=dev)
+    if gpu: torch.cuda.synchronize()
+    times["in memory"].append(time.time() - t); del m
+    t = time.time(); d = tempfile.mkdtemp()
+    hfout.export_folder(dp.open(base, delta, quiet=True), d + "/m")
+    m = transformers.AutoModelForCausalLM.from_pretrained(d + "/m", dtype=dtype).to(dev)
+    if gpu: torch.cuda.synchronize()
+    times["via a folder on disk"].append(time.time() - t); shutil.rmtree(d); del m
+    torch.cuda.empty_cache() if gpu else None
+for k, v in times.items():
+    print(f"{k:22s} {min(v):6.1f} s")'''),
+    code('''# @title 4 · Generation speed { display-mode: "form" }
+model, tok = dp.load(base, delta, device=dev)
+x = tok.apply_chat_template([{"role": "user", "content": "Tell me a long story about a robot."}],
+                            add_generation_prompt=True, return_tensors="pt", return_dict=True).to(dev)
+model.generate(**x, max_new_tokens=8, do_sample=False, temperature=None, top_p=None, top_k=None)
+t = time.time()
+out = model.generate(**x, max_new_tokens=200, min_new_tokens=200, do_sample=False,
+                     temperature=None, top_p=None, top_k=None)
+if gpu: torch.cuda.synchronize()
+tps = (out.shape[1] - x["input_ids"].shape[1]) / (time.time() - t)
+print(f"{tps:.1f} tokens/s")'''),
+    code('''# @title 5 · Report (copy this) { display-mode: "form" }
+report = [f"deltapack {dp.__version__}, torch {torch.__version__}, transformers {transformers.__version__}",
+          f"device: {gpu or 'CPU'} ({platform.processor() or platform.machine()})",
+          f"models: {base_model} + {fine_tune}",
+          *[f"bits {k}: {v}" for k, v in results.items()],
+          *[f"load {k}: {min(v):.1f} s" for k, v in times.items()],
+          f"generate: {tps:.1f} tokens/s"]
+print("\\n".join(report))'''),
+]
+
+
+if __name__ == "__main__":
+    notebook("quickstart.ipynb", QUICKSTART)
+    notebook("lora_adapter.ipynb", LORA)
+    notebook("gguf.ipynb", GGUF)
+    notebook("gpu_check.ipynb", GPU, gpu=True)
+    print("wrote 4 notebooks to", HERE)
