@@ -12,6 +12,7 @@ from deltapack import st
 from conftest import finetune_of, make_base, save
 
 CLEAN = (st.FormatError, P.IntegrityError, ValueError)
+KINDS = ("grid4", "sign1", "lowrank", "sparse", "lowrank+sparse", "replace_rows", "append_rows")
 
 
 @pytest.fixture(scope="module")
@@ -24,7 +25,7 @@ def packs(tmp_path_factory):
     bp = str(d / "b.mbp")
     P.pack_base(b, bp)
     out = {"dir": d, "base": bp}
-    for meth in ("grid4", "sign1", "lowrank"):
+    for meth in KINDS:
         dp = str(d / f"{meth}.mdp")
         P.pack_delta(bp, f, dp, method=meth, base_weights=b, opt=M.Options(outliers=0.02))
         out[meth] = dp
@@ -48,7 +49,7 @@ def _mutate(data: bytes, rng) -> bytes:
     return bytes(b)
 
 
-@pytest.mark.parametrize("which", ["grid4", "sign1", "lowrank", "base"])
+@pytest.mark.parametrize("which", [*KINDS, "base"])
 def test_mutated_packs_fail_cleanly(packs, which, tmp_path):
     rng = np.random.default_rng(hash(which) % 2**32)
     src = open(packs[which], "rb").read()

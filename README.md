@@ -188,11 +188,45 @@ deltapack merge Qwen2.5-0.5B-Instruct.mbp abliterated.mdp python-lora.mdp -o bot
 deltapack merge Qwen2.5-0.5B-Instruct.mbp abliterated.mdp -o half.mdp --strength 0.5
 ```
 
-Low-rank updates merge exactly (their ranks add up); other changes are added up and
-stored on the base's grid. On Qwen2.5-0.5B-Instruct, the abliterated delta (411 KB)
+Low-rank and sparse updates merge exactly (their ranks add up), and a tensor that only one
+delta changes is copied as it is. Other changes are added up and stored on the base's
+grid; `merge` tells you if that loses a small change. On Qwen2.5-0.5B-Instruct, the abliterated delta (411 KB)
 merged with a Python LoRA delta (30.8 MB) gives one 31.2 MB delta that answers the
 exam question and writes the code. At strength 0.5 the abliterated delta no longer
 refuses but still warns.
+
+## Size and quality limits
+
+*New in 0.6, now a release candidate: `pip install --pre deltapack`.*
+
+Tell `make` how big the delta may be, or how close it must stay to the fine-tune:
+
+```bash
+deltapack make base.mbp ./fine-tune --target-size 50MB
+deltapack make base.mbp ./fine-tune --max-kl 0.2 --eval-text prompts.txt
+```
+
+- **`--target-size`** is a hard limit on the file. `make` uses the space where it
+  helps most.
+- **`--max-kl`** runs both models on your prompts (one per line) and writes the delta only
+  if their answers stay that close. 0 is identical. A 4-bit copy always differs a little:
+  on Qwen2.5-0.5B, the 411 KB abliterated delta scores 0.13 on four short questions. A
+  limit of 0.2 keeps that delta, 0.1 gives a 179 MB one, and 0.02 stops with a message.
+  It needs `deltapack[torch]` and memory for the full model.
+
+Both use the new `auto-v2` method. It helps most when a fine-tune adds a few tokens to the
+vocabulary (3.4 KB instead of 2.2 MB in our test) or changes a few rows or weights. On
+ordinary fine-tunes it gives the same size as `auto` and takes longer, so `auto` stays the
+default. Deltas that use its new kinds need deltapack 0.6 to open; `deltapack get` turns
+them into a normal model folder for anything else.
+
+For a family of related models, `collection` picks what each one builds on:
+
+```bash
+deltapack collection ./pretrained ./instruct ./arabic ./medical -o ./family
+```
+
+[The guide](https://github.com/elgntl/deltapack/blob/main/docs/adaptive.md) has the details and the measurements.
 
 ## LoRA adapters
 
@@ -364,6 +398,7 @@ once (pinned version; `--llama-cpp DIR` uses a checkout).
 | `deltapack gguf PACK ... -o OUT.gguf` | one GGUF file for llama.cpp / Ollama |
 | `deltapack base MODEL` | 4-bit base pack (`.mbp`) from a folder or Hugging Face name |
 | `deltapack make BASE FINETUNE [--on DELTA ...]` | delta pack (`.mdp`) |
+| `deltapack collection MODEL MODEL ... -o FOLDER` | one base pack and a delta for each other model |
 | `deltapack merge BASE DELTA DELTA ... -o OUT.mdp` | one delta from several (optional `--strength a,b`) |
 | `deltapack info PACK` | what a pack holds and what it goes on |
 | `deltapack list` | packs here and downloaded |
@@ -386,6 +421,7 @@ to choose:
 | Method | What it stores | Use it when |
 |---|---|---|
 | `auto` (default) | a small low-rank update where the change fits one, new 4-bit codes elsewhere | always, unless you have a reason |
+| `auto-v2` | also tries added or changed rows, single weights, and low-rank plus single weights | you set a size or quality limit, or added a few tokens (needs 0.6 to open) |
 | `grid4` | new 4-bit codes on the base's grid; the result is a plain 4-bit model | the original base weights are not available |
 | `lowrank` | low-rank factors only (like a LoRA) | you want to serve it as an adapter (`export-lora`) |
 | `sign1` | 1-bit signs | experiments |

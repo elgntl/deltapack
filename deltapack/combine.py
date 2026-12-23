@@ -5,8 +5,9 @@ Strength:  a view of parent + one delta at strength α:  W = P + α·(A − P).
            tensors are blended in fp32 and served as fp16 tensors marked "merged"
            (GGUF writes them as Q8_0). Nothing is written to disk.
 Merge:     several deltas made for the same parent -> one delta, each at an
-           optional strength (default 1: their changes add up). Low-rank layers
-           concatenate exactly (the ranks add); other tensors are blended in fp32
+           optional strength (default 1: their changes add up). A tensor that one
+           delta changes, at strength 1, is copied as it is. Low-rank and sparse
+           layers add exactly (the ranks add); other tensors are blended in fp32
            and coded on the parent's grid (grid4 / grid8), or written raw.
 """
 from __future__ import annotations
@@ -20,6 +21,7 @@ import numpy as np
 from . import files as F
 from . import methods as M
 from . import pack as P
+from . import patches as X
 from . import quant as Q
 from . import st
 
@@ -154,12 +156,12 @@ def merge(parent, deltas, out_path: str, strengths=None, target_id: str = "",
     views = [P.Applied(parent, d) for d in deltas]
     g = parent.group
     names = sorted(set(parent.tensors).union(*(v.dtensors for v in views)))
-    entries, meta_t, counts = st.Writer(out_path), {}, {}
+    entries, meta_t, counts, lost = st.Writer(out_path), {}, {}, []
     try:
         for i, name in enumerate(names):
             if progress:
                 progress(i, len(names), name)
-            meta_t[name] = _merge_tensor(name, parent, views, strengths, g, entries, codec)
+            meta_t[name] = _merge_tensor(name, parent, views, strengths, g, entries, codec, lost)
             k = meta_t[name]["kind"]
             counts[k] = counts.get(k, 0) + 1
         files_meta, files_out, notes = _merge_files(parent, views, entries)
@@ -183,29 +185,72 @@ def merge(parent, deltas, out_path: str, strengths=None, target_id: str = "",
         entries.abort()
         raise
     P.Applied(parent, out_path).verify()          # self-check: every tensor and the root
-    return {"meta": meta, "file_notes": notes}
+    return {"meta": meta, "file_notes": notes, "lost": lost}
 
 
 def v_digest(v, name) -> str:
     return v.tensors[name]["sha256"]
 
 
+_STREAMS = {"raw": ("raw",), "q4g": ("codes", "scales"), "q8g": ("codes8", "scales"),
+            "grid4": P._GRID4_KEYS, "grid8": Q.GRID8_KEYS}
+
+
 def _copy_entry(name, v, entries) -> dict:
-    """A new or resized tensor taken whole from one delta."""
-    e = v.tensors[name]
-    if e["kind"] == "raw":
-        out = P._raw_entry(name, e["dtype"], e["shape"], v.raw(name), entries)
-    elif e["kind"] == "q8g":
-        out = P._q8g_entry(name, e["shape"], *v.q8g(name), entries)
-    elif e["kind"] == "q4g":
-        out = P._q4g_entry(name, e["shape"], *v.q4g(name), v.group, entries)
-    else:
-        raise ValueError(f"{name}: can't merge a new tensor with layers")
-    out["sha256_out"] = out.pop("sha256")
-    return out
+    """A tensor only one delta changes: its entry and streams, as they are."""
+    tm = v.dtensors[name]
+    keys = _STREAMS.get(tm["kind"]) or tm["streams"]
+    pre = f"{name}::d::" if tm["kind"] in M.UNMERGED else f"{name}::"
+    for k in keys:
+        entries[pre + k] = P._u8(v.d.get_bytes(pre + k))
+    return dict(tm)
 
 
-def _merge_tensor(name, parent, views, strengths, g, entries, codec) -> dict:
+_LAYERS = ("lowrank", *X.RESIDUAL)            # layers that add up without rounding
+
+
+def _add_layers(name, parent, views, strengths, changed, kinds, entries) -> dict | None:
+    """The added-up change as one exact layer: low-rank factors side by side, single
+    weights summed. None if new codes in one of the deltas change too many weights."""
+    pe = parent.tensors[name]
+    m, n = Q.mat(pe["shape"])
+    us, vs, rest, codes = [], [], None, False
+    for i in changed:
+        if kinds[i] in _LAYERS:
+            _, streams, meta = views[i].layers(name)[-1]
+            if "U" in streams:
+                r = int(meta["rank"])
+                us.append(np.frombuffer(_scale_lowrank(streams, strengths[i])["U"], "<f2").reshape(m, r))
+                vs.append(np.frombuffer(streams["V"], "<f2").reshape(r, n))
+            if "idx" in streams:
+                rest = np.zeros(m * n, np.float32) if rest is None else rest
+                pos, vals = X.residual_parts(streams, (m, n), meta)
+                rest[pos] += np.float32(strengths[i]) * vals.astype(np.float32)
+        else:
+            rest = np.zeros(m * n, np.float32) if rest is None else rest
+            rest += np.float32(strengths[i]) * (
+                views[i].tensor_f32(name) - parent.tensor_f32(name)).reshape(-1)
+            codes = True
+    if codes and np.count_nonzero(rest) > rest.size / 8:
+        return None
+    streams, dmeta = {}, {}
+    if us:
+        streams = {"U": np.ascontiguousarray(np.concatenate(us, axis=1)).astype("<f2").tobytes(),
+                   "V": np.ascontiguousarray(np.concatenate(vs, axis=0)).astype("<f2").tobytes()}
+        dmeta = {"rank": sum(u.shape[1] for u in us)}
+    if rest is not None:
+        extra, count = X.residual(rest)
+        streams.update(extra)
+        dmeta.update(count)
+    kind = "lowrank" if rest is None else "lowrank+sparse" if us else "sparse"
+    for k, b in streams.items():
+        entries[f"{name}::d::{k}"] = P._u8(b)
+    return {"kind": kind, "shape": list(pe["shape"]), "delta_meta": dmeta,
+            "streams": sorted(streams), "payload_sha256": P._stream_hash(streams),
+            "sha256_out": M.digest_unmerged(kind, pe["sha256"], streams, dmeta)}
+
+
+def _merge_tensor(name, parent, views, strengths, g, entries, codec, lost) -> dict:
     pe = parent.tensors.get(name)
     kinds = [v.dtensors.get(name, {"kind": "same"})["kind"] for v in views]
     changed = [i for i, k in enumerate(kinds) if k != "same" and not (
@@ -216,34 +261,24 @@ def _merge_tensor(name, parent, views, strengths, g, entries, codec) -> dict:
         if all(kinds[i] == "deleted" for i in changed):
             return {"kind": "deleted"}
         raise ValueError(f"{name}: one delta deletes this tensor and another changes it")
+    if len(changed) == 1 and strengths[changed[0]] == 1.0:
+        return _copy_entry(name, views[changed[0]], entries)
     shapes = {tuple(views[i].tensors[name]["shape"]) for i in changed}
     if pe is None or shapes != {tuple(pe["shape"])}:
         if len(changed) > 1:
             raise ValueError(f"{name}: one delta adds or resizes this tensor and another "
                              "changes it too")
-        i = changed[0]
-        if strengths[i] != 1.0:
-            raise ValueError(f"{name}: a new or resized tensor can't take strength "
-                             f"{strengths[i]:g}; give that delta strength 1")
-        return _copy_entry(name, views[i], entries)
-    if all(kinds[i] == "lowrank" for i in changed) and pe["kind"].startswith("q4g"):
-        if len(P.layers_of(pe)) >= P.MAX_LAYERS:
+        raise ValueError(f"{name}: a new or resized tensor can't take strength "
+                         f"{strengths[changed[0]]:g}; give that delta strength 1")
+    layers = all(kinds[i] in _LAYERS for i in changed)
+    # Merges of the older kinds alone stay readable by older versions.
+    if pe["kind"].startswith("q4g") and (
+            layers or any(kinds[i] in (*X.RESIDUAL, *X.INDEXED) for i in changed)):
+        if layers and len(P.layers_of(pe)) >= P.MAX_LAYERS:
             raise ValueError(f"{name}: parent already has {P.MAX_LAYERS} layers")
-        us, vs = [], []
-        for i in changed:
-            kind, streams, meta = views[i].layers(name)[-1]
-            r = int(meta["rank"])
-            m, n = Q.mat(pe["shape"])
-            us.append(np.frombuffer(_scale_lowrank(streams, strengths[i])["U"], "<f2").reshape(m, r))
-            vs.append(np.frombuffer(streams["V"], "<f2").reshape(r, n))
-        streams = {"U": np.ascontiguousarray(np.concatenate(us, axis=1)).astype("<f2").tobytes(),
-                   "V": np.ascontiguousarray(np.concatenate(vs, axis=0)).astype("<f2").tobytes()}
-        dmeta = {"rank": sum(u.shape[1] for u in us)}
-        for k, b in streams.items():
-            entries[f"{name}::d::{k}"] = P._u8(b)
-        return {"kind": "lowrank", "shape": list(pe["shape"]), "delta_meta": dmeta,
-                "streams": sorted(streams), "payload_sha256": P._stream_hash(streams),
-                "sha256_out": M.digest_unmerged("lowrank", pe["sha256"], streams, dmeta)}
+        entry = _add_layers(name, parent, views, strengths, changed, kinds, entries)
+        if entry is not None:
+            return entry
     # blend in fp32: W = P + Σ αᵢ (Aᵢ − P)
     p = parent.tensor_f32(name).astype(np.float32).reshape(Q.mat(pe["shape"])
                                                            if pe["kind"] != "raw" else pe["shape"])
@@ -262,6 +297,10 @@ def _merge_tensor(name, parent, views, strengths, g, entries, codec) -> dict:
         qB, sB = parent.q4g(name)
         streams = Q.grid_encode(qB, sB, w, g, codec=codec)
         q, s = Q.grid_apply(qB, sB, streams, g)
+        want = w - p
+        kept = float(np.vdot(Q.dequant(q, s, g).astype(np.float32) - p, want))
+        if kept < 0.5 * float(np.vdot(want, want)):
+            lost.append(name)
         for k, b in streams.items():
             entries[f"{name}::{k}"] = P._u8(b)
         return {"kind": "grid4", "shape": list(pe["shape"]), "payload_sha256": P._stream_hash(streams),

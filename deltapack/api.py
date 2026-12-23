@@ -24,6 +24,7 @@ import tempfile
 from . import hub
 from . import methods as M
 from . import pack as P
+from . import patches as X
 from . import st
 from .ui import Progress, file_size, info as say, size
 
@@ -79,7 +80,9 @@ def _parent_weights(parent) -> str | None:
 
 def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
          method: str = "auto", base_weights: str | None = None,
-         opt: M.Options | None = None, quiet: bool = False) -> str:
+         opt: M.Options | None = None, quiet: bool = False,
+         target_size=None, max_kl=None, optimize=None, max_error=None, eval_text=None,
+         calib=None) -> str:
     """Make a delta pack (.mdp) that turns `base` (plus the deltas in `on`, in
     order) into `finetune`.
 
@@ -87,14 +90,28 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
     low-rank, otherwise new 4-bit codes. It needs the original weights of the
     model the delta goes on; they are found from the pack when it was made from
     a Hugging Face name, or given with base_weights=. Without them, "auto"
-    falls back to "grid4" (always works, deltas are larger)."""
+    falls back to "grid4" (always works, deltas are larger).
+
+    "auto-v2" also tries indexed, sparse, hybrid and independent encodings.
+    target_size is a hard byte cap (also accepts MB or MiB). max_error limits
+    per-tensor relative RMS error. max_kl measures the assembled causal LM on
+    eval_text or built-in prompts. Supplying controls enables auto-v2."""
     log = None if quiet else say
     chain = hub.resolve([base, *on], log)
     parent = open(*chain, quiet=True)
     ft = hub.model(finetune, log)
     out = out or _name(finetune) + ".mdp"
     from . import lora
+    controls = dict(target_size=target_size, max_kl=max_kl, optimize=optimize,
+                    max_error=max_error, eval_text=eval_text)
+    if method == "auto" and any(v is not None for v in controls.values()):
+        method = "auto-v2"
+    if calib is not None:
+        from .tlm import load_hessians
+        controls.update(hess=load_hessians(calib), calib_path=calib)
     if lora.is_adapter(ft):
+        if method in M.ADVANCED or any(v is not None for v in controls.values()):
+            raise ValueError("adaptive encoding needs a full checkpoint. Merge the LoRA first")
         with builtins.open(os.path.join(ft, "adapter_config.json")) as f:
             cfg = json.load(f)
         want, have = cfg.get("base_model_name_or_path", ""), P._label(parent)
@@ -107,31 +124,38 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
         mix = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
         bar.done(f"{out}  {size(file_size(out))}  ({mix})")
         return out
-    found = None if base_weights else _parent_weights(parent)
+    # Whole and indexed codes don't need the original weights: don't download them.
+    infer = method not in ("full", *X.INDEXED) or parent.meta.get("source_weights_sha256")
+    found = _parent_weights(parent) if infer and not base_weights else None
     bw = base_weights or found
-    if method != "grid4" and not bw:
+    if method in ("auto", "lowrank", "sign1", "sparse", "lowrank+sparse") and not bw:
         if method != "auto":
             raise ValueError(f"method {method} needs the original weights of the model the "
                              "delta goes on: pass base_weights= (--base-weights)")
         say("note: original base weights not found, so using grid4 (pass --base-weights "
             "for smaller deltas)", quiet)
         method = "grid4"
-    bw_path = hub.model(bw, log) if method != "grid4" else None
+    elif method == "auto-v2" and not bw:
+        say("note: original base weights not found, so small changes may be rounded away "
+            "(pass --base-weights for smaller, closer deltas)", quiet)
+    bw_path = hub.model(bw, log) if bw and method != "grid4" else None
     bar = Progress("delta pack", quiet)
     try:
         meta = P.pack_delta(parent, ft, out, target_id=_ref(finetune), parent_id=P._label(parent),
-                            method=method, base_weights=bw_path, opt=opt, progress=bar)
+                            method=method, base_weights=bw_path, opt=opt, progress=bar, **controls)
     except P.SourceMismatch:
-        if not (found and method == "auto"):
+        if not (found and method in ("auto", "auto-v2")):
             raise
         # Found by name, not given: the model there changed since the base pack was
         # made (a new upload, a replaced folder). grid4 needs no original weights.
+        fallback = "grid4" if method == "auto" else "auto-v2"
         say(f"note: {found} has changed since the pack this delta goes on was made, so "
-            "using grid4 (pass the original weights with --base-weights for smaller deltas)",
+            f"using {fallback} without source weights (pass the original weights with "
+            "--base-weights for smaller deltas)",
             quiet)
         bar = Progress("delta pack", quiet)
         meta = P.pack_delta(parent, ft, out, target_id=_ref(finetune),
-                            parent_id=P._label(parent), method="grid4", opt=opt, progress=bar)
+                            parent_id=P._label(parent), method=fallback, opt=opt, progress=bar, **controls)
     counts = json.loads(meta.get("kinds", "{}"))
     mix = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
     bar.done(f"{out}  {size(file_size(out))}" + (f"  ({mix})" if mix else ""))
@@ -246,6 +270,10 @@ def merge(base: str, *deltas: str, out: str, on: tuple = (), strength=None,
     if r["file_notes"]:
         say("note: more than one delta changes " + ", ".join(r["file_notes"]) +
             "; the last one's version is used", quiet)
+    if r["lost"]:
+        say(f"note: in {len(r['lost'])} tensors (e.g. {r['lost'][0]}) the added-up change is too "
+            "small for 4-bit codes and most of it was lost. Low-rank and sparse deltas merge "
+            "exactly; for others, merge the full models and make one delta from the result", quiet)
     return out
 
 
@@ -302,6 +330,11 @@ def info(path: str) -> dict:
                  method=m.get("method"), needs_root=m.get("base_root_sha256"),
                  root=m.get("root_sha256_out"),
                  files={k: v["kind"] for k, v in files.items()})
+        if "encoder" in m:
+            r.update(encoder=m["encoder"], optimize=m["optimize"], options=json.loads(m["options"]))
+            for k in ("target_bytes", "max_error", "kl", "max_kl", "eval_tokens"):
+                if k in m:
+                    r[k] = int(m[k]) if k in ("target_bytes", "eval_tokens") else float(m[k])
     return r
 
 

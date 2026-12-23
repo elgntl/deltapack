@@ -1,4 +1,4 @@
-"""Serving runtime prototype (CPU, torch). SPEC §6.
+"""Serving runtime prototype (torch). SPEC §6.
 
 Patch mode   activate(*deltas): the live weights become base + deltas applied as
              a chain (e.g. base -> instruct -> abliterated). Every touched tensor
@@ -16,7 +16,7 @@ Every delta is bound to the exact model state it was packed for (its
 base_root_sha256): an adapter only serves over the current patch state, or over
 another loaded adapter whose output root matches.
 
-This prototype runs dequantized weights in fp32 on CPU; real deployments use
+This prototype runs dequantized weights in fp32 on the chosen device; real deployments use
 4-bit kernels and batched multi-LoRA kernels (Punica / S-LoRA / vLLM).
 """
 from __future__ import annotations
@@ -33,15 +33,31 @@ from . import pack as P
 from . import quant as Q
 from . import st
 from . import tlm
+from . import torch_backend as TB
 
 
 class Runtime:
-    def __init__(self, base_pack, cfg_dir: str):
+    def __init__(self, base_pack, cfg_dir: str, device="cpu"):
         import torch
         self.torch = torch
+        self.device = torch.device(device)
         self.base = P.Pack(base_pack) if isinstance(base_pack, str) else base_pack
         self.model = tlm.build_model(cfg_dir)
-        tlm.set_weights(self.model, tlm.weights_from_pack(self.base))
+        self.model.to(self.device)
+        params = self.model.state_dict(keep_vars=True)
+        with torch.no_grad():
+            for name in self.base.tensors:
+                if name not in params:
+                    raise ValueError(f"unknown base parameter {name}")
+                entry = self.base.tensors[name]
+                if tuple(params[name].shape) != tuple(entry["shape"]):
+                    raise ValueError(f"{name}: shape does not fit the live model")
+                if isinstance(self.base, P.Pack) and self.base.digest(name) != entry["sha256"]:
+                    raise P.IntegrityError(f"tensor {name}: hash mismatch")
+                params[name].copy_(TB.tensor(self.base, name, self.device, params[name].dtype))
+        missing = set(params) - set(self.base.tensors) - {"lm_head.weight"}
+        if missing:
+            raise ValueError(f"missing base parameters {sorted(missing)[:5]}")
         self.params = dict(self.model.named_parameters())
         self.lock = threading.Lock()
         self.chain: list[str] = []             # active patch deltas, bottom first
@@ -80,14 +96,18 @@ class Runtime:
                 touched.add(name)
         staged = {}
         for name in touched | self.patched:
-            w = view.tensor_f32(name)                              # hash-checked
+            w = TB.tensor(view, name, self.device, self.params[name].dtype)
             if tuple(w.shape) != tuple(self.params[name].shape):
                 raise ValueError(f"{name}: shape {w.shape} does not fit the live model")
-            staged[name] = self.torch.from_numpy(np.ascontiguousarray(w))
+            staged[name] = w
+        if self.device.type == "cuda":
+            self.torch.cuda.synchronize(self.device)
         t1 = time.perf_counter()
         with self.lock, self.torch.no_grad():                      # phase 2: the pause
             for name, w in staged.items():
                 self.params[name].copy_(w)
+            if self.device.type == "cuda":
+                self.torch.cuda.synchronize(self.device)
         t2 = time.perf_counter()
         self.chain, self.view, self.patched = list(deltas), view, touched
         return {"stage_ms": 1e3 * (t1 - t0), "pause_ms": 1e3 * (t2 - t1),
@@ -134,11 +154,12 @@ class Runtime:
                 r = int(tm["delta_meta"]["rank"])
                 u = self.torch.from_numpy(np.frombuffer(streams["U"], "<f2").reshape(mm, r).astype(np.float32))
                 v = self.torch.from_numpy(np.frombuffer(streams["V"], "<f2").reshape(r, n).astype(np.float32))
-                mods[mod] = ("lowrank", (u, v))
+                mods[mod] = ("lowrank", (u.to(self.device), v.to(self.device)))
                 nbytes += len(streams["U"]) + len(streams["V"])
-            else:  # sign1: prototype keeps the dense Δ̂ (a real kernel keeps the bits)
-                dh = M.decode("sign1", streams, Q.mat(tm["shape"]), tm["delta_meta"])
-                mods[mod] = ("dense", (self.torch.from_numpy(dh),))
+            else:  # Prototype keeps a dense update for non-LoRA adapters.
+                dh = TB._layer(self.torch, tm["kind"], streams, Q.mat(tm["shape"]),
+                               tm["delta_meta"], self.device)
+                mods[mod] = ("dense", (dh,))
                 nbytes += sum(len(v) for v in streams.values())
         self.adapters[name] = mods
         self.adapter_roots[name] = (m["base_root_sha256"], m["root_sha256_out"])
@@ -225,7 +246,7 @@ class Runtime:
             self._route = None
 
     def logits(self, ids, adapters=None):
-        x = self.torch.as_tensor(ids)
+        x = self.torch.as_tensor(ids, device=self.device)
         with self.torch.no_grad(), self.lock:
             if adapters is None:
                 return self.model(x).logits

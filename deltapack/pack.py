@@ -11,6 +11,7 @@ import numpy as np
 from . import files as F
 from . import methods as M
 from . import quant as Q
+from . import patches as X
 from . import st
 
 MBP, MDP = "MBP1", "MDP1"
@@ -319,19 +320,38 @@ class Pack:
         m = self.tensors[name]
         return _as_f32(name, self.tensor_f16(name), m["dtype"] if m["kind"] == "raw" else None)
 
+    def _packed_digest(self, name, m):
+        codes = self.f.get_bytes(f"{name}::codes")
+        scales = self.f.get_bytes(f"{name}::scales")
+        rows, cols = Q.mat(m["shape"])
+        if (self.group < 1 or cols % self.group or len(codes) != (rows * cols + 1) // 2
+                or len(scales) != 2 * rows * (cols // self.group)):
+            raise st.FormatError(f"tensor {name}: invalid packed Q4 layout")
+        return Q.digest_packed_q4g(m["shape"], codes, scales, self.group)
+
     def digest(self, name) -> str:
         m = self.tensors[name]
         if m["kind"] == "q4g":
-            return Q.digest_q4g(m["shape"], *self.q4g(name), self.group)
+            return self._packed_digest(name, m)
         if m["kind"] == "q8g":
             return Q.digest_q8g(m["shape"], *self.q8g(name))
         if m["kind"].startswith("q4g+"):
-            bd = Q.digest_q4g(m["shape"], *self.q4g(name), self.group)
+            bd = self._packed_digest(name, m)
             if bd != m["base_sha256"]:
                 raise IntegrityError(f"tensor {name}: base part hash mismatch")
             layers = self.layers(name)
             if not 1 <= len(layers) <= MAX_LAYERS:
                 raise st.FormatError(f"tensor {name}: bad unmerged layer count")
+            for kind, streams, meta in layers:
+                shape = Q.mat(m["shape"])
+                if kind in ("lowrank", "lowrank+sparse"):
+                    M.validate_lowrank(streams, shape, meta)
+                if kind in X.RESIDUAL:
+                    X.residual_parts(streams, shape, meta)
+                elif kind == "sign1":
+                    M.sign1_indices(streams, shape, meta)
+                elif kind != "lowrank":
+                    raise st.FormatError(f"tensor {name}: unknown layer {kind}")
             return chain_digest(bd, layers)
         if m["kind"] == "raw":
             return Q.digest_raw(m["dtype"], m["shape"], self.raw(name))
@@ -370,14 +390,23 @@ def open_chain(base, *deltas):
 
 @_cleanup_on_error
 def pack_delta(base_pack: str, finetune_path: str, out_path: str,
-               target_id: str = "", parent_id: str = "", method: str = "grid4",
+               target_id: str = "", parent_id: str = "", method: str | None = None,
                base_weights: str | None = None, opt: M.Options | None = None,
                log=None, hess: dict | None = None, calib_path: str | None = None,
-               progress=None) -> dict:
-    """method: grid4 | lowrank | sign1 | auto (SPEC §3.4).
+               progress=None, *, target_size=None, max_kl=None, optimize=None,
+               max_error=None, eval_text=None) -> dict:
+    """method: auto-v2 or a forced codec, or legacy grid4 | lowrank | sign1 | auto (SPEC §3.4).
     lowrank/sign1/auto need base_weights (the original, unquantized base).
     hess: name -> XᵀX/N of the fine-tune's layer inputs (from `deltapack calibrate`);
     when given every method minimizes output error instead of weight error."""
+    if method in M.ADVANCED or any(x is not None for x in
+                                   (target_size, max_kl, optimize, max_error, eval_text)):
+        from .adaptive import build
+        return build(base_pack, finetune_path, out_path, target_id, parent_id, method or "auto-v2",
+                     base_weights, opt or M.Options(), log, progress, hess, calib_path,
+                     target_size, max_kl, optimize, max_error, eval_text)
+    if method is None:
+        method = "grid4"
     if method not in M.METHODS:
         raise ValueError(f"unknown method {method}; choose from {M.METHODS}")
     if method != "grid4" and not base_weights:
@@ -639,6 +668,8 @@ class Applied:
         kind = tm["kind"]
         if kind == "same":
             return dict(self.parent.tensors[name])
+        if kind in X.INDEXED:
+            return {"kind": f"q{int(tm['bits'])}g", "shape": tm["shape"], "sha256": tm["sha256_out"]}
         if kind in ("grid4", "q4g"):
             return {"kind": "q4g", "shape": tm["shape"], "sha256": tm["sha256_out"]}
         if kind in ("grid8", "q8g"):
@@ -650,6 +681,8 @@ class Applied:
             pe = self.parent.tensors[name]
             if not pe["kind"].startswith("q4g"):
                 raise st.FormatError(f"tensor {name}: unmerged delta on a {pe['kind']} tensor")
+            if tm["shape"] != pe["shape"]:
+                raise st.FormatError(f"tensor {name}: adapter cannot resize its parent")
             below = layers_of(pe)
             if len(below) + 1 > MAX_LAYERS:
                 raise st.FormatError(f"tensor {name}: more than {MAX_LAYERS} unmerged layers")
@@ -675,6 +708,11 @@ class Applied:
             res = ("raw", p.raw(name)) if e["kind"] == "raw" else \
                 ("q8g", *p.q8g(name), []) if e["kind"] == "q8g" else \
                 ("q4g", *p.q4g(name), p.layers(name) if e["kind"] != "q4g" else [])
+        elif kind in X.INDEXED:
+            streams = {k: d.get_bytes(f"{name}::{k}") for k in tm["streams"]}
+            if _stream_hash(streams) != tm["payload_sha256"]:
+                raise IntegrityError(f"tensor {name}: payload hash mismatch")
+            res = X.apply(self.parent, name, tm, streams)
         elif kind == "grid4":
             streams = {k: d.get_bytes(f"{name}::{k}") for k in _GRID4_KEYS}
             if _stream_hash(streams) != tm["payload_sha256"]:
@@ -700,10 +738,12 @@ class Applied:
             streams = {k: d.get_bytes(f"{name}::d::{k}") for k in tm["streams"]}
             if _stream_hash(streams) != tm["payload_sha256"]:
                 raise IntegrityError(f"tensor {name}: payload hash mismatch")
-            if kind == "lowrank":
+            if kind in ("lowrank", "lowrank+sparse"):
                 M.validate_lowrank(streams, Q.mat(tm["shape"]), tm["delta_meta"])
-            else:
-                M.decode(kind, streams, Q.mat(tm["shape"]), tm["delta_meta"])
+            if kind in X.RESIDUAL:
+                X.residual_parts(streams, Q.mat(tm["shape"]), tm["delta_meta"])
+            elif kind != "lowrank":
+                M.sign1_indices(streams, Q.mat(tm["shape"]), tm["delta_meta"])
             p = self.parent
             below = p.layers(name) if p.tensors[name]["kind"] != "q4g" else []
             res = ("q4g", *p.q4g(name), below + [(kind, streams, tm["delta_meta"])])
@@ -786,12 +826,21 @@ def verify_delta(path: str) -> dict:
         raise st.FormatError(f"{path}: not an {MDP} pack")
     tmeta = json.loads(m["tensors"])
     for name, tm in tmeta.items():
-        if tm["kind"] in ("grid4", "grid8", *M.UNMERGED):
+        if tm["kind"] in ("grid4", "grid8", *X.INDEXED, *M.UNMERGED):
             keys = tm.get("streams") or (list(Q.GRID8_KEYS) if tm["kind"] == "grid8" else
                                          ["mask", "vals", "esc_idx", "esc_scale", "esc_codes"])
             pre = f"{name}::d::" if tm["kind"] in M.UNMERGED else f"{name}::"
-            if _stream_hash({k: d.get_bytes(pre + k) for k in keys}) != tm["payload_sha256"]:
+            data = {k: d.get_bytes(pre + k) for k in keys}
+            if _stream_hash(data) != tm["payload_sha256"]:
                 raise IntegrityError(f"tensor {name}: payload hash mismatch")
+            if tm["kind"] == "sign1":
+                M.sign1_indices(data, Q.mat(tm["shape"]), tm["delta_meta"])
+            if tm["kind"] in X.INDEXED:
+                X.parts(tm, data, int(m["group_size"]))
+            if tm["kind"] in X.RESIDUAL:
+                X.residual_parts(data, Q.mat(tm["shape"]), tm["delta_meta"])
+            if tm["kind"] in ("lowrank", "lowrank+sparse"):
+                M.validate_lowrank(data, Q.mat(tm["shape"]), tm["delta_meta"])
         elif tm["kind"] in ("raw", "q4g", "q8g"):
             # New and resized tensors carry their entire output in the delta.
             shape = tm["shape"]

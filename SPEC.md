@@ -1,6 +1,8 @@
 # deltapack — Specification v1
 
-Status: draft v1.9 (2026-12-23): `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+The optional [adaptive encoding extension](#11-adaptive-encoding-extension-draft-060rc1) is specified in §11.
+
+Status: draft v1.10 (2026-12-23): adaptive encoding (§11); merging copies tensors one delta changes and adds sparse layers exactly (§4.6). v1.9: `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -401,12 +403,16 @@ type). Tensors the delta adds or reshapes are used as they are. α = 0 is the pa
 delta equal to deltas made for the same parent applied together, each at an
 optional strength (default 1: their changes add up). Per tensor:
 - changed by none: `same`;
-- only `lowrank` layers, on a `q4g` parent: one `lowrank` layer, `U = [a·U₁ | b·U₂ …]`,
-  `V = [V₁; V₂ …]` (rank = the sum): exact;
+- changed by one delta, at strength 1: that delta's entry and streams, copied;
+- only `lowrank`, `sparse` and `lowrank+sparse` layers (§11.2), on a `q4g` parent: one
+  layer, `U = [a·U₁ | b·U₂ …]`, `V = [V₁; V₂ …]` (rank = the sum), sparse values summed
+  by position: exact to fp16. Indexed updates (§11.1) join as sparse values when at most
+  1/8 of the weights change apart from the low-rank part;
 - otherwise: `P + Σ αᵢ(Aᵢ − P)` in fp32, coded on the parent's grid (`grid4` /
   `grid8`), or written `raw`;
-- added or reshaped (new tokens): taken whole from the one delta that does it, at
-  strength 1 only; two deltas reshaping the same tensor is an error.
+- added or reshaped (new tokens): copied from the one delta that does it, at strength 1
+  only; two deltas reshaping the same tensor is an error.
+A merger should report `grid4` tensors that keep less than half of the added-up change.
 A model file changed by several deltas comes from the last one. The output carries
 `method: "merge"` and `merged_from` (each input's target, root and strength); it is
 verified like any delta. One delta with a strength writes that delta at that strength.
@@ -543,3 +549,25 @@ LoRA, QLoRA, LoftQ, S-LoRA, Punica, vLLM multi-LoRA, LoRAX, GPTQ, AWQ,
 BitDelta, DeltaZip, Delta-CoMe, ComPEFT, DARE, TIES-merging, task arithmetic,
 Hugging Face Xet storage. Novelty claimed: the shared-grid integer delta,
 the format, integrity model and safe hot-swap — not delta compression itself.
+
+## 11. Adaptive encoding extension (draft, 0.6.0rc1)
+
+MBP1 and MDP1 retain the v1.9 envelope. Existing kinds retain their previous semantics. Unknown kinds must be rejected. An adaptive delta declares `encoder=adaptive-1`. `optimize`, `target_bytes`, `max_error`, `max_kl`, `kl` and `eval_tokens` describe encoder choices or measurements. They have no effect on decoding. Decimal strings represent limits, counts and scores. All offsets below are zero-based. Tensor shapes use the row-major matrix view from §3.1.
+
+### 11.1 Indexed quantized updates
+
+`append_rows`, `replace_rows` and `sparse_blocks` carry `bits` (4 or 8), output `shape`, positive `count`, `streams`, `payload_sha256` and `sha256_out`. The parent must be plain q4g or q8g of the indicated precision and same trailing dimensions. The group width is the pack group size for 4 bits and 32 for 8 bits. Each stream uses `name::key` and the existing stream hash rule. The output digest covers the complete assembled tensor in the normal q4g or q8g representation.
+
+- `append_rows` concatenates `count` rows after the old rows. The output row count equals the sum. Only this operation may grow the tensor.
+- `replace_rows` replaces `count` whole rows in an unchanged shape.
+- `sparse_blocks` replaces `count` complete groups. A block position equals row times groups per row plus column group.
+- Both replacements include `idx` containing exactly `count` sorted, strictly increasing, in-range little-endian unsigned 32-bit positions. Appends omit it.
+- `codes` stores all selected units in order, using the low nibble first and a bias of 8 for Q4 or signed bytes for Q8. `scales` stores one little-endian finite FP16 per group. Both streams must have exactly the implied lengths. Both codes and scales are replaced together.
+
+### 11.2 Additive layers
+
+`sparse` and `lowrank+sparse` use the existing unmerged layer envelope, stream prefixes, layer digest and stack limit from §4.3. Each has `delta_meta.nnz`, a little-endian unsigned 32-bit `idx` stream of absolute positions in the flattened matrix, and a little-endian FP16 `val` stream. Positions are strictly increasing and in range. Each stream has exactly `nnz` entries. Values must be finite. Hybrid layers also have the standard `rank`, `U` and `V` fields.
+
+Decode a zero FP32 matrix for sparse or the FP32 product of the two factors for hybrid. Add each correction in FP32 at its indexed position. Accumulate layers in order as in §4.3 and round the resulting weights to FP16 once. Baked tensors use `q4g+sparse`, `q4g+lowrank+sparse` or `q4g+stack`.
+
+[Conformance vectors](tests/test_adaptive.py) cover ordering, nibble layout, both precisions, stacking and payload mutation. The [encoder guide](docs/adaptive.md) describes the optional allocation algorithm and collection manifest. The manifest is a local inventory. Each referenced pack retains its own verification requirements.

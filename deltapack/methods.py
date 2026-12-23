@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import quant as Q
+from . import patches as X
 
 METHODS = ("grid4", "lowrank", "sign1", "auto")
 # Evidence (docs/eval-results.md, 3 real pairs): calibrated lowrank (+absorb)
@@ -33,7 +34,9 @@ METHODS = ("grid4", "lowrank", "sign1", "auto")
 # base) or costs 14x grid4's bytes for the same quality (7B SFT+DPO). So auto
 # sends capped tensors to grid4, which is never far from plain 4-bit quality.
 LOWRANK_PREFERENCE = 8.0
-UNMERGED = ("lowrank", "sign1")
+UNMERGED = ("lowrank", "sign1", *X.RESIDUAL)
+ADVANCED = ("auto-v2", "full", *X.RESIDUAL, *X.INDEXED)
+PACK_METHODS = METHODS + ADVANCED
 
 
 @dataclass
@@ -92,12 +95,14 @@ def lowrank_encode(d, opt: Options, plan=None, H=None, d_fit=None):
     r, parts = plan if plan is not None else lowrank_plan(d, opt, H)
     if r is None:
         r = len(parts[1])  # energy target not reached: use max rank
+    if r and d_fit is not None:  # LoftQ can have a zero residual even when d is nonzero.
+        parts = lowrank_plan(d_fit, Options(max_rank=r, seed=opt.seed), H)[1]
+        if parts is None:
+            r = 0
     if r == 0:
         u = np.zeros((d.shape[0], 1), np.float16)
         v = np.zeros((1, d.shape[1]), np.float16)
     else:
-        if d_fit is not None:  # same rank, fitted to another target (LoftQ absorb)
-            parts = lowrank_plan(d_fit, Options(max_rank=r, seed=opt.seed), H)[1]
         uu, s, vt, _, L = parts
         rs = np.sqrt(s[:r]).astype(np.float32)
         vrows = vt[:r] * rs[:, None]
@@ -155,23 +160,30 @@ def sign1_encode(d, opt: Options, H=None):
     }, {"outliers": int(k)}
 
 
-def sign1_decode(streams, shape, meta) -> np.ndarray:
+def sign1_indices(streams, shape, meta) -> np.ndarray:
     m, n = shape
     size = m * n
     k = int(meta["outliers"])
     if len(streams["signs"]) != (size + 7) // 8 or len(streams["scale"]) != 2 * m \
             or len(streams["oval"]) != 2 * k:
         raise ValueError("sign1 stream size mismatch")
-    bits = np.unpackbits(np.frombuffer(streams["signs"], np.uint8))[:size]
-    sgn = bits.astype(np.float32) * 2 - 1
-    alpha = np.frombuffer(streams["scale"], "<f2").astype(np.float32)
-    d = (sgn.reshape(m, n) * alpha[:, None]).reshape(-1)
     gaps = np.frombuffer(Q.unz(streams["oidx"], 4 * k), "<u4").astype(np.int64)
     if gaps.size != k:
         raise ValueError("sign1 outlier count mismatch")
     idx = np.cumsum(gaps)
     if k and (idx[-1] >= size or (k > 1 and np.any(gaps[1:] == 0))):
         raise ValueError("sign1 outlier index out of range")
+    return idx
+
+
+def sign1_decode(streams, shape, meta) -> np.ndarray:
+    idx = sign1_indices(streams, shape, meta)
+    m, n = shape
+    size = m * n
+    bits = np.unpackbits(np.frombuffer(streams["signs"], np.uint8))[:size]
+    sgn = bits.astype(np.float32) * 2 - 1
+    alpha = np.frombuffer(streams["scale"], "<f2").astype(np.float32)
+    d = (sgn.reshape(m, n) * alpha[:, None]).reshape(-1)
     d[idx] = np.frombuffer(streams["oval"], "<f2").astype(np.float32)
     return d.reshape(m, n)
 
@@ -226,6 +238,12 @@ def auto_prefers_lowrank(shape, rank, opt: Options) -> bool:
 
 
 def decode(kind: str, streams, shape, meta) -> np.ndarray:
+    if kind in X.RESIDUAL:
+        pos, vals = X.residual_parts(streams, shape, meta)
+        out = (lowrank_decode(streams, shape, meta) if kind == "lowrank+sparse"
+               else np.zeros(shape, dtype=np.float32))
+        out.reshape(-1)[pos] += vals.astype(np.float32)
+        return out
     if kind == "lowrank":
         return lowrank_decode(streams, shape, meta)
     if kind == "sign1":

@@ -187,11 +187,20 @@ class Server:
         t0 = time.time()
         v = self.view(name, strength)
         want = changed_names(v)
+        shared = set()
+        if self.current[0] is not None and self.current[1] == key[1] == 1.0:
+            old = self.views[self.current[0]]
+            for n in self.live & want:
+                if old.tensors[n]["sha256"] == v.tensors[n]["sha256"]:
+                    # Validate the incoming chain even when the live parameter
+                    # can stay in place. A failed switch always bypasses reuse.
+                    v.digest(n)
+                    shared.add(n)
         try:
             with self.torch.no_grad():
                 for n in sorted(self.live - want):           # back to the base
                     self.params[n].copy_(TB.tensor(self.base, n, self.device, self.params[n].dtype))
-                for n in sorted(want):
+                for n in sorted(want - shared):
                     self.params[n].copy_(TB.tensor(v, n, self.device, self.params[n].dtype))
         except BaseException:
             # We may have overwritten any subset of these tensors. Force a full

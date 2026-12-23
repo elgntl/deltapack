@@ -1,0 +1,404 @@
+{
+  "version": "0.6.0rc1",
+  "python": "3.12.16",
+  "numpy": "2.3.5",
+  "machine": "x86_64",
+  "seed": 212,
+  "max_rank": 16,
+  "codec": "zlib",
+  "trials": {
+    "append_vocab": {
+      "auto": {
+        "bytes": 2231448,
+        "root": "af8e3c37a2dca654d2c638466dc0a9706b61c1633229c76dcbba4cd7c815dde6",
+        "payload": 2230400,
+        "kinds": {
+          "q8g": 1
+        },
+        "relative_rms": 0.005345264221517546,
+        "pack_ms": 43.165,
+        "load_ms": 19.986
+      },
+      "auto-v2": {
+        "bytes": 3416,
+        "root": "af8e3c37a2dca654d2c638466dc0a9706b61c1633229c76dcbba4cd7c815dde6",
+        "payload": 2176,
+        "kinds": {
+          "append_rows": 1
+        },
+        "relative_rms": 0.005345264221517546,
+        "pack_ms": 55.695,
+        "load_ms": 13.253
+      }
+    },
+    "one_row": {
+      "auto": {
+        "bytes": 2168,
+        "root": "6b1537d85a1e9a5b602b4142baa3e37455d8b6f178c65cd51aba054398049583",
+        "payload": 1024,
+        "kinds": {
+          "lowrank": 1
+        },
+        "relative_rms": 0.051964819123718586,
+        "pack_ms": 2.887,
+        "load_ms": 1.55
+      },
+      "auto-v2": {
+        "bytes": 1412,
+        "root": "fadba0c7dd6b49ff8e105c5c35b608ad89cc2304307ad41ff14d55ebfabd2930",
+        "payload": 148,
+        "kinds": {
+          "replace_rows": 1
+        },
+        "relative_rms": 0.08463453366755205,
+        "pack_ms": 41.988,
+        "load_ms": 1.813
+      }
+    },
+    "one_block": {
+      "auto": {
+        "bytes": 2168,
+        "root": "187624f45a0498ada8c06219e6a266d3d8eb2f77abbb3c3bcceafcdfdc07bd62",
+        "payload": 1024,
+        "kinds": {
+          "lowrank": 1
+        },
+        "relative_rms": 0.07603402045399855,
+        "pack_ms": 3.427,
+        "load_ms": 1.935
+      },
+      "auto-v2": {
+        "bytes": 1286,
+        "root": "915164e9abd8800e09de276524d5c5429b681f765830bbdd580edec64804d8ba",
+        "payload": 22,
+        "kinds": {
+          "sparse_blocks": 1
+        },
+        "relative_rms": 0.08382710165066039,
+        "pack_ms": 37.871,
+        "load_ms": 0.934
+      }
+    },
+    "one_value": {
+      "auto": {
+        "bytes": 2168,
+        "root": "74a01e2ace5e68c7f9fc0fd62cb0fab6038a150b3d3a2bbe99ba2ceb2f01f833",
+        "payload": 1024,
+        "kinds": {
+          "lowrank": 1
+        },
+        "relative_rms": 0.0814523087314941,
+        "pack_ms": 2.006,
+        "load_ms": 1.42
+      },
+      "auto-v2": {
+        "bytes": 1182,
+        "root": "26918c31e32d2d8960810c58c26fabdebd360a0083171cf24a43da71c5cea916",
+        "payload": 6,
+        "kinds": {
+          "sparse": 1
+        },
+        "relative_rms": 0.0814523087314941,
+        "pack_ms": 37.139,
+        "load_ms": 1.619
+      }
+    },
+    "rank_one": {
+      "auto": {
+        "bytes": 2168,
+        "root": "021e4c3a919c9f9ef88b03589536146e14599bfde543535f6946add4f483feb2",
+        "payload": 1024,
+        "kinds": {
+          "lowrank": 1
+        },
+        "relative_rms": 0.07975176775444846,
+        "pack_ms": 3.029,
+        "load_ms": 1.347
+      },
+      "auto-v2": {
+        "bytes": 2208,
+        "root": "021e4c3a919c9f9ef88b03589536146e14599bfde543535f6946add4f483feb2",
+        "payload": 1024,
+        "kinds": {
+          "lowrank": 1
+        },
+        "relative_rms": 0.07975176775444846,
+        "pack_ms": 35.427,
+        "load_ms": 1.492
+      }
+    },
+    "rank_one_spikes": {
+      "auto": {
+        "bytes": 24153,
+        "root": "58a08ac471f5801e8d585d69afa54f741a9ce1845f32f456b0ba7a777cc02731",
+        "payload": 22857,
+        "kinds": {
+          "grid4": 1
+        },
+        "relative_rms": 0.09258603328083855,
+        "pack_ms": 17.288,
+        "load_ms": 1.904
+      },
+      "auto-v2": {
+        "bytes": 6328,
+        "root": "62291f359a792cbbec64a70db06dafd4026abdd0e274b3fb056edeabe926d3e6",
+        "payload": 4960,
+        "kinds": {
+          "lowrank+sparse": 1
+        },
+        "relative_rms": 0.08013351521020477,
+        "pack_ms": 38.121,
+        "load_ms": 1.796
+      }
+    },
+    "binary": {
+      "auto": {
+        "bytes": 37256,
+        "root": "4c7d036cd395cc1e55c5460c33c13e783d20443defe548850a7c0f92ab71ba11",
+        "payload": 35960,
+        "kinds": {
+          "grid4": 1
+        },
+        "relative_rms": 0.08025741800667929,
+        "pack_ms": 10.436,
+        "load_ms": 1.6
+      },
+      "auto-v2": {
+        "bytes": 11816,
+        "root": "e289835f56a25e126d6229c9c52a1c7e22b24ba710d804ad0a81a51dfe705a8b",
+        "payload": 10448,
+        "kinds": {
+          "sign1": 1
+        },
+        "relative_rms": 0.06982251522450444,
+        "pack_ms": 25.365,
+        "load_ms": 1.709
+      }
+    },
+    "dense": {
+      "auto": {
+        "bytes": 38938,
+        "root": "5571bd53a50af3fe6f8321d93d4ba0109e8b0dad09c7d21a20837c1c1191cfc6",
+        "payload": 37658,
+        "kinds": {
+          "grid4": 1
+        },
+        "relative_rms": 0.08106729400409252,
+        "pack_ms": 8.993,
+        "load_ms": 1.408
+      },
+      "auto-v2": {
+        "bytes": 37904,
+        "root": "5571bd53a50af3fe6f8321d93d4ba0109e8b0dad09c7d21a20837c1c1191cfc6",
+        "payload": 36864,
+        "kinds": {
+          "q4g": 1
+        },
+        "relative_rms": 0.08106729400409252,
+        "pack_ms": 21.863,
+        "load_ms": 0.953
+      }
+    },
+    "same": {
+      "auto": {
+        "bytes": 832,
+        "root": "52ed34855141841e97563e4144058462672c8f9e3f108e0feea47fd1fb14d28e",
+        "payload": 0,
+        "kinds": {
+          "same": 1
+        },
+        "relative_rms": 0.08145229740576558,
+        "pack_ms": 1.231,
+        "load_ms": 0.912
+      },
+      "auto-v2": {
+        "bytes": 880,
+        "root": "52ed34855141841e97563e4144058462672c8f9e3f108e0feea47fd1fb14d28e",
+        "payload": 0,
+        "kinds": {
+          "same": 1
+        },
+        "relative_rms": 0.08145229740576558,
+        "pack_ms": 2.708,
+        "load_ms": 1.023
+      }
+    },
+    "128KiB": {
+      "auto": {
+        "bytes": 105115,
+        "root": "8981fe139b083ac2444d2f347c1e052a2c23ff76cb41527cc1be6fd2ad2f2320",
+        "payload": 100571,
+        "kinds": {
+          "grid4": 3,
+          "lowrank": 4,
+          "same": 1
+        },
+        "relative_rms": 0.08093941879798673,
+        "pack_ms": 45.092,
+        "load_ms": 11.039
+      },
+      "auto-v2": {
+        "bytes": 75094,
+        "root": "1613af185f3d28494db849e973e426fbd11bac9a8141b26fd0e97ebbcabfe5c6",
+        "payload": 70710,
+        "kinds": {
+          "sign1": 1,
+          "q4g": 1,
+          "lowrank": 3,
+          "sparse": 1,
+          "lowrank+sparse": 1,
+          "same": 1
+        },
+        "relative_rms": 0.08086446967701534,
+        "pack_ms": 215.835,
+        "load_ms": 10.203
+      }
+    },
+    "512KiB": {
+      "auto": {
+        "bytes": 105115,
+        "root": "8981fe139b083ac2444d2f347c1e052a2c23ff76cb41527cc1be6fd2ad2f2320",
+        "payload": 100571,
+        "kinds": {
+          "grid4": 3,
+          "lowrank": 4,
+          "same": 1
+        },
+        "relative_rms": 0.08093941879798673,
+        "pack_ms": 40.2,
+        "load_ms": 9.63
+      },
+      "auto-v2": {
+        "bytes": 300342,
+        "root": "0dde2097567b8a032dffe29e4449d27eeebfdfb575d95bece68b58d1d5763abb",
+        "payload": 295990,
+        "kinds": {
+          "sign1": 1,
+          "raw": 1,
+          "lowrank": 3,
+          "sparse": 1,
+          "lowrank+sparse": 1,
+          "same": 1
+        },
+        "relative_rms": 0.010688374938950751,
+        "pack_ms": 231.182,
+        "load_ms": 8.669
+      }
+    }
+  },
+  "collections": {
+    "1": {
+      "format": "deltapack-collection-1",
+      "root": 0,
+      "max_depth": 1,
+      "max_chain_bytes": null,
+      "max_load_ms": null,
+      "max_error": null,
+      "max_kl": null,
+      "total_bytes": 46112,
+      "models": [
+        {
+          "index": 0,
+          "model": "model-0",
+          "parent": null,
+          "depth": 0,
+          "chain": [
+            "000.mbp"
+          ],
+          "bytes": 37576,
+          "chain_bytes": 37576,
+          "load_ms": 0.5700760000308946,
+          "relative_error": 0.08145229741199117,
+          "root": "52ed34855141841e97563e4144058462672c8f9e3f108e0feea47fd1fb14d28e"
+        },
+        {
+          "index": 1,
+          "model": "model-1",
+          "parent": 0,
+          "depth": 1,
+          "chain": [
+            "000.mbp",
+            "001.mdp"
+          ],
+          "bytes": 2208,
+          "chain_bytes": 39784,
+          "load_ms": 1.3270389998751853,
+          "relative_error": 0.07975176776400922,
+          "root": "021e4c3a919c9f9ef88b03589536146e14599bfde543535f6946add4f483feb2"
+        },
+        {
+          "index": 2,
+          "model": "model-2",
+          "parent": 0,
+          "depth": 1,
+          "chain": [
+            "000.mbp",
+            "002.mdp"
+          ],
+          "bytes": 6328,
+          "chain_bytes": 43904,
+          "load_ms": 1.9585380000535224,
+          "relative_error": 0.08013351522817547,
+          "root": "62291f359a792cbbec64a70db06dafd4026abdd0e274b3fb056edeabe926d3e6"
+        }
+      ]
+    },
+    "3": {
+      "format": "deltapack-collection-1",
+      "root": 0,
+      "max_depth": 3,
+      "max_chain_bytes": null,
+      "max_load_ms": null,
+      "max_error": null,
+      "max_kl": null,
+      "total_bytes": 42952,
+      "models": [
+        {
+          "index": 0,
+          "model": "model-0",
+          "parent": null,
+          "depth": 0,
+          "chain": [
+            "000.mbp"
+          ],
+          "bytes": 37576,
+          "chain_bytes": 37576,
+          "load_ms": 0.5655400000250665,
+          "relative_error": 0.08145229741199117,
+          "root": "52ed34855141841e97563e4144058462672c8f9e3f108e0feea47fd1fb14d28e"
+        },
+        {
+          "index": 1,
+          "model": "model-1",
+          "parent": 0,
+          "depth": 1,
+          "chain": [
+            "000.mbp",
+            "001.mdp"
+          ],
+          "bytes": 2208,
+          "chain_bytes": 39784,
+          "load_ms": 1.5007069999910527,
+          "relative_error": 0.07975176776400922,
+          "root": "021e4c3a919c9f9ef88b03589536146e14599bfde543535f6946add4f483feb2"
+        },
+        {
+          "index": 2,
+          "model": "model-2",
+          "parent": 1,
+          "depth": 2,
+          "chain": [
+            "000.mbp",
+            "001.mdp",
+            "002.mdp"
+          ],
+          "bytes": 3168,
+          "chain_bytes": 42952,
+          "load_ms": 1.9923659999676602,
+          "relative_error": 0.07693049737164163,
+          "root": "98ffd3548e41587c74321631a2ae8a9ed7d041cbc7c05e1847d7a3bbf623ccc4"
+        }
+      ]
+    }
+  }
+}

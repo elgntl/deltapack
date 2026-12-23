@@ -108,10 +108,14 @@ def unpack_nibbles(b: bytes, shape) -> np.ndarray:
 
 
 def digest_q4g(shape, q: np.ndarray, s: np.ndarray, group: int) -> str:
+    return digest_packed_q4g(shape, pack_nibbles(q), np.ascontiguousarray(s, dtype="<f2").tobytes(), group)
+
+
+def digest_packed_q4g(shape, codes: bytes, scales: bytes, group: int) -> str:
     h = hashlib.sha256(b"q4g\0")
     h.update(repr((tuple(shape), group)).encode())
-    h.update(pack_nibbles(q))
-    h.update(np.ascontiguousarray(s, dtype="<f2").tobytes())
+    h.update(codes)
+    h.update(scales)
     return h.hexdigest()
 
 

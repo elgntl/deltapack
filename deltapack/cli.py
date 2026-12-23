@@ -32,6 +32,24 @@ def _method_opts(p):
                    help="lowrank/auto: also fit the base's 4-bit error in the kept directions (LoftQ)")
 
 
+def _advanced(parser):
+    g = parser.add_argument_group("adaptive encoding (enables auto-v2)")
+    g.add_argument("--target-size", help="hard file limit including metadata, e.g. 50MB or 48MiB")
+    g.add_argument("--optimize", choices=("size", "quality"),
+                   help="default quality with a byte limit, otherwise size")
+    g.add_argument("--max-error", type=float, help="maximum relative RMS error per tensor")
+    g.add_argument("--max-kl", type=float, help="run the result on prompts and refuse it if its answers are further than "
+                        "this from the fine-tune's (KL; 0 = identical, 4-bit copies of small models "
+                        "score 0.1-0.3)")
+    g.add_argument("--eval-text", help="UTF-8 prompt file for --max-kl, one prompt per line")
+
+
+def _controls(a):
+    return {key: getattr(a, key) for key in
+            ("target_size", "max_kl", "optimize", "max_error", "eval_text")
+            if getattr(a, key) is not None}
+
+
 def _hess(path):
     if not path:
         return None
@@ -95,15 +113,32 @@ def _simple_commands(sub):
     m.add_argument("--on", action="append", default=[], metavar="DELTA",
                    help="build on top of these deltas, in order (a chain: e.g. base -> "
                         "Instruct -> your fine-tune). Repeatable.")
-    m.add_argument("--method", choices=M.METHODS, default="auto",
+    m.add_argument("--method", choices=M.PACK_METHODS, default="auto",
                    help="auto (default): small adapters where they fit, new 4-bit codes "
                         "elsewhere. grid4: always new 4-bit codes (larger, needs nothing "
-                        "else). lowrank / sign1: force one kind.")
+                        "else). auto-v2: also tries changed rows, blocks and single "
+                        "weights, and the limits below (slower; opens in deltapack 0.6 "
+                        "or later). The others force one kind.")
     m.add_argument("--base-weights", metavar="MODEL",
                    help="original weights of the model the delta goes on. Found "
                         "automatically when the base was made from a Hugging Face name.")
     m.add_argument("-q", "--quiet", action="store_true")
     _method_opts(m)
+    _advanced(m)
+    m.add_argument("--calib", help="fine-tune calibration file from deltapack calibrate")
+
+    c = sub.add_parser("collection", help="build a shared base and a tree of verified deltas")
+    c.add_argument("models", nargs="+", help="model folders or Hugging Face names")
+    c.add_argument("-o", "--out", required=True, help="new directory for packs and collection.json")
+    c.add_argument("--root", help="one of the model arguments (default sampled base picker)")
+    c.add_argument("--max-depth", type=int, default=3, help="maximum number of deltas per model")
+    c.add_argument("--max-chain-bytes", help="maximum total download per model including base")
+    c.add_argument("--max-load-ms", type=float, help="measured CPU reconstruction limit")
+    c.add_argument("--max-error", type=float, help="maximum whole-model relative RMS error")
+    c.add_argument("--max-kl", type=float, help="KL limit for each delivered causal LM")
+    c.add_argument("--eval-text", help="UTF-8 prompts for --max-kl")
+    c.add_argument("-q", "--quiet", action="store_true")
+    _method_opts(c)
 
     g = sub.add_parser("get", help="rebuild a model from a base pack and deltas",
                        description="Apply deltas to a base pack and write the result as a "
@@ -261,6 +296,12 @@ def _print_info(r):
     else:
         print(f"  model:   {r['model'] or '(not recorded)'}")
         print(f"  goes on: {r['goes_on'] or '(not recorded)'}  (base root {r['needs_root'][:12]}…)")
+        if "encoder" in r:
+            print(f"  encoder: {r['method']} (optimize {r['optimize']})")
+            if "target_bytes" in r:
+                print(f"  budget:  {r['bytes']:,} / {r['target_bytes']:,} bytes")
+            if "kl" in r:
+                print(f"  KL:      {r['kl']:.8g} over {r['eval_tokens']} tokens")
         files = ", ".join(f"{k} ({v})" for k, v in sorted(r["files"].items()) if v != "same")
         print(f"  files:   {files or 'same as the base'}")
     mix = ", ".join(f"{k} {v}" for k, v in sorted(r["kinds"].items(), key=lambda x: -x[1]))
@@ -313,7 +354,7 @@ def main(argv=None):
                    help="stack on base_pack + these deltas (in order, repeatable): the parent "
                         "is that chain, read lazily; --base-weights is then the parent's "
                         "original weights (e.g. the Instruct model)")
-    d.add_argument("--method", choices=M.METHODS, default="auto",
+    d.add_argument("--method", choices=M.PACK_METHODS, default="auto",
                    help="grid4: patch mode, plain 4-bit result; lowrank / sign1: unmerged "
                         "adapter-style deltas; auto: lowrank where the update is low-rank, "
                         "else grid4")
@@ -329,6 +370,7 @@ def main(argv=None):
     d.add_argument("--tokenizer", help="tokenizer dir for --stamp/--gate-kl (default: fine-tune dir)")
     d.add_argument("--text", default="models/eval/ultrachat_test_gen.parquet")
     _method_opts(d)
+    _advanced(d)
 
     a = sub.add_parser("apply", help="base.mbp + delta.mdp [delta.mdp ...] -> finetune.mbp "
                                      "(verified; several deltas apply as a chain, in order)")
@@ -373,7 +415,7 @@ def main(argv=None):
         if args.debug:
             raise
         known = (P.IntegrityError, st.FormatError, ValueError, FileNotFoundError,
-                 PermissionError, IsADirectoryError, NotADirectoryError)
+                 PermissionError, IsADirectoryError, NotADirectoryError, FileExistsError)
         msg = str(ex) if isinstance(ex, known) else (
             f"unexpected {type(ex).__name__}: {ex} (run with --debug for details)")
         if isinstance(ex, FileNotFoundError) and ex.filename:
@@ -393,7 +435,16 @@ def _run(args):
         api.base(args.model, args.out, output_bits=args.output_bits, quiet=args.quiet)
     elif args.cmd == "make":
         api.make(args.base, args.finetune, args.out, on=tuple(args.on), method=args.method,
-                 base_weights=args.base_weights, opt=_opt(args), quiet=args.quiet)
+                 base_weights=args.base_weights, opt=_opt(args), quiet=args.quiet,
+                 calib=args.calib, **_controls(args))
+    elif args.cmd == "collection":
+        from .make_collection import collection
+        result = collection(args.models, args.out, root=args.root, max_depth=args.max_depth,
+                            max_chain_bytes=args.max_chain_bytes, max_load_ms=args.max_load_ms,
+                            max_error=args.max_error, max_kl=args.max_kl, eval_text=args.eval_text,
+                            opt=_opt(args), quiet=args.quiet)
+        if not args.quiet:
+            print(f"{len(result['models'])} models, {result['total_bytes']:,} pack bytes")
     elif args.cmd == "get":
         api.get(*args.packs, out=args.out, dtype=args.dtype, quiet=args.quiet,
                 strength=args.strength)
@@ -508,13 +559,15 @@ def _run(args):
         print(f"wrote {args.out} ({_size(args.out):,} B) root={meta['root_sha256'][:16]}")
     elif args.cmd == "pack":
         parent = P.open_chain(args.base_pack, *args.on) if args.on else args.base_pack
-        if args.method == "auto" and not args.base_weights:
+        if (args.stamp or args.gate_kl is not None) and (_controls(args) or args.method in M.ADVANCED):
+            raise ValueError("use --max-kl and --eval-text with adaptive encoding")
+        if args.method == "auto" and not args.base_weights and not _controls(args):
             print("note: no --base-weights, so using grid4", file=sys.stderr)
             args.method = "grid4"
         meta = P.pack_delta(parent, args.finetune, args.out, args.id,
                             method=args.method, base_weights=args.base_weights,
                             opt=_opt(args), log=print if args.verbose else None,
-                            hess=_hess(args.calib), calib_path=args.calib)
+                            hess=_hess(args.calib), calib_path=args.calib, **_controls(args))
         print(f"kinds: {meta['kinds']}")
         if args.stamp or args.gate_kl is not None:
             from .quality import gate_and_stamp
