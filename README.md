@@ -66,7 +66,8 @@ This is a real run on a 4-core CPU, with the models already downloaded:
 A pack holds the model's config, tokenizer and chat template too, so the base
 pack and a delta are all a user needs. A delta stores only what changed in those files:
 fine-tunes often come with a tokenizer file of 3 to 11 MB that was just saved again, and
-it takes less than 1 KB. Such deltas need deltapack 0.7 to open.
+it takes less than 1 KB. Such deltas need deltapack 0.7 to open. Some fine-tunes are also
+saved with one big table twice. The delta stores it once, and needs deltapack 0.7.1 to open.
 
 ### Try it without leaving the terminal
 
@@ -101,7 +102,7 @@ See [examples/quickstart.py](https://github.com/elgntl/deltapack/blob/main/examp
 ### Ten fine-tunes picked at random
 
 We drew ten public fine-tunes at random (135M to 1.1B parameters) and made a delta for each
-with the default settings of deltapack 0.7:
+with the default settings:
 
 ![Delta size of ten random fine-tunes as a share of a 4-bit copy](https://raw.githubusercontent.com/elgntl/deltapack/main/docs/img/real-finetunes.png)
 
@@ -112,17 +113,20 @@ with the default settings of deltapack 0.7:
 | [SmolLM2-FT-MyDataset-2026](https://huggingface.co/wfajri/SmolLM2-FT-MyDataset-2026) | 1.2 MB | 93.5 MB | same (0.370 vs 0.368) |
 | [my-other-awesome-model](https://huggingface.co/qgallouedec/my-other-awesome-model) | 18.9 MB | 358 MB | slightly worse (0.157 vs 0.145) |
 | [SmolLM2-135M-Instruct-pirate-frugl](https://huggingface.co/ambuj1/SmolLM2-135M-Instruct-pirate-frugl) | 8.4 MB | 92.2 MB | slightly better (0.304 vs 0.322) |
-| [SmolLM2-FT1](https://huggingface.co/lgxz/SmolLM2-FT1) | 14.9 MB | 94.8 MB | worse (0.285 vs 0.207) |
+| [SmolLM2-FT1](https://huggingface.co/lgxz/SmolLM2-FT1) | 15.1 MB | 94.8 MB | worse (0.285 vs 0.207) |
 | [QwQ-0.5B-Distilled-SFT](https://huggingface.co/kz919/QwQ-0.5B-Distilled-SFT) | 83.2 MB | 362 MB | same (0.183 vs 0.180) |
 | [TinyPoliticaLlama-1.1B](https://huggingface.co/h4rz3rk4s3/TinyPoliticaLlama-1.1B) | 372 MB | 654 MB | same (0.032 vs 0.033) |
+| [qwen2.5_0.5b_llamafac_130k-stack](https://huggingface.co/ahmedheakl/qwen2.5_0.5b_llamafac_130k-stack) | 320 MB | 439 MB | same (0.017 vs 0.017) |
 | [LittleLamb](https://huggingface.co/MultiverseComputingCAI/LittleLamb) | 206 MB | 222 MB | same (0.127 vs 0.127) |
-| [qwen2.5_0.5b_llamafac_130k-stack](https://huggingface.co/ahmedheakl/qwen2.5_0.5b_llamafac_130k-stack) | 464 MB | 439 MB | same (0.017 vs 0.017) |
 
 The middle of the ten is 12% of a 4-bit copy, and seven are under 25%. The more a fine-tune
-changes, the bigger its delta. deltapack doesn't help when the layers have other sizes than
-the base's (LittleLamb), and it did worst on a fine-tune whose file holds the same table
-twice (the last row). KL is the distance from the original fine-tune's answers: lower is
-better, and "same" means within 5%.
+changes, the bigger its delta, and deltapack doesn't help when the layers have other sizes
+than the base's (LittleLamb). KL is the distance from the original fine-tune's answers: lower
+is better, and "same" means within 5%.
+
+Three did badly with version 0.7.0 (SmolLM2-FT1 and the last two), so we measured them again
+with 0.7.1. One got better: qwen2.5_0.5b_llamafac_130k-stack went from 464 to 320 MB, because
+its file holds the same table twice and 0.7.1 stores it once. The other two didn't change.
 [How they were picked, and what went wrong](https://github.com/elgntl/deltapack/blob/main/docs/real-finetunes.md).
 
 ### A 7B model, and an image model

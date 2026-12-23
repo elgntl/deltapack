@@ -26,14 +26,14 @@
   {
    "base": "Qwen/Qwen2.5-Coder-0.5B-Instruct",
    "finetune": "ahmedheakl/qwen2.5_0.5b_llamafac_130k-stack",
-   "deltapack": "0.7.0",
+   "deltapack": "0.7.1",
    "changed": 291,
    "tensors": 291,
-   "delta": 463763406,
+   "delta": 319718578,
    "copy": 438910748,
    "delta_files": 43538,
    "kinds": {
-    "q8g": 1,
+    "copy": 1,
     "grid8": 1,
     "raw": 121,
     "grid4": 167,
@@ -47,7 +47,25 @@
    "base_kl": 2.05582,
    "base_top1": 0.668,
    "tokens": 1024,
-   "finetune_bytes": 1260000000
+   "finetune_bytes": 1260000000,
+   "with_0.7.0": {
+    "delta": 463763406,
+    "copy": 438910748,
+    "delta_files": 43538,
+    "kinds": {
+     "q8g": 1,
+     "grid8": 1,
+     "raw": 121,
+     "grid4": 167,
+     "lowrank": 1
+    },
+    "delta_kl": 0.01727,
+    "delta_top1": 0.9844,
+    "copy_kl": 0.0166,
+    "copy_top1": 0.9854,
+    "base_kl": 2.05582,
+    "base_top1": 0.668
+   }
   },
   {
    "base": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
@@ -125,10 +143,10 @@
   {
    "base": "HuggingFaceTB/SmolLM2-135M",
    "finetune": "lgxz/SmolLM2-FT1",
-   "deltapack": "0.7.0",
+   "deltapack": "0.7.1",
    "changed": 272,
    "tensors": 272,
-   "delta": 14914660,
+   "delta": 15068180,
    "copy": 94840209,
    "delta_files": 1052,
    "kinds": {
@@ -144,7 +162,23 @@
    "base_kl": 0.56359,
    "base_top1": 0.7568,
    "tokens": 1024,
-   "finetune_bytes": 540000000
+   "finetune_bytes": 540000000,
+   "with_0.7.0": {
+    "delta": 14914660,
+    "copy": 94840209,
+    "delta_files": 1052,
+    "kinds": {
+     "grid8": 1,
+     "raw": 61,
+     "grid4": 210
+    },
+    "delta_kl": 0.28522,
+    "delta_top1": 0.8105,
+    "copy_kl": 0.20651,
+    "copy_top1": 0.835,
+    "base_kl": 0.56359,
+    "base_top1": 0.7568
+   }
   },
   {
    "base": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
@@ -198,7 +232,7 @@
   {
    "base": "Qwen/Qwen3-0.6B",
    "finetune": "MultiverseComputingCAI/LittleLamb",
-   "deltapack": "0.7.0",
+   "deltapack": "0.7.1",
    "changed": 310,
    "tensors": 310,
    "delta": 206468998,
@@ -217,7 +251,23 @@
    "copy_top1": 0.875,
    "base_kl": null,
    "tokens": 1024,
-   "finetune_bytes": 590000000
+   "finetune_bytes": 590000000,
+   "with_0.7.0": {
+    "delta": 206468998,
+    "copy": 222338714,
+    "delta_files": 12494,
+    "kinds": {
+     "deleted": 1,
+     "q8g": 1,
+     "raw": 113,
+     "q4g": 196
+    },
+    "delta_kl": 0.12719,
+    "delta_top1": 0.875,
+    "copy_kl": 0.12719,
+    "copy_top1": 0.875,
+    "base_kl": null
+   }
   },
   {
    "base": "Qwen/Qwen2.5-0.5B-Instruct",
