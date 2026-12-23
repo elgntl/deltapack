@@ -33,7 +33,7 @@ def pair_cost(d_s: np.ndarray, full_shape, opt: M.Options, *,
     if r is None and sampled_pair is not None and n % 32 == 0:
         src, target = sampled_pair
         q, s = Q.quantize(src, 32)
-        streams = Q.grid_encode(q, s, target, 32, codec=opt.codec)
+        streams = Q.grid_encode(q, s, target, 32, codec=opt.codec, src=src)
         updated, scales = Q.grid_apply(q, s, streams, 32)
         if np.array_equal(q, updated) and np.array_equal(s, scales):
             return 0.0, 0.0, "same"

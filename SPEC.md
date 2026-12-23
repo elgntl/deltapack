@@ -2,7 +2,7 @@
 
 The optional [adaptive encoding extension](#11-adaptive-encoding-extension-06) is specified in §11.
 
-Status: draft v1.12 (2026-12-23): `copy` for a table that is stored twice, and xz streams with several blocks (§3.3). v1.11: changed model files as patches (§4.4). v1.10: adaptive encoding (§11); merging copies tensors one delta changes and adds sparse layers exactly (§4.6). v1.9: `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+Status: draft v1.13 (2026-12-23): `grid4` encoders with the original weights round so that small changes arrive in full (§3.2; no format change). v1.12: `copy` for a table that is stored twice, and xz streams with several blocks (§3.3). v1.11: changed model files as patches (§4.4). v1.10: adaptive encoding (§11); merging copies tensors one delta changes and adds sparse layers exactly (§4.6). v1.9: `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -139,6 +139,26 @@ misleading here: on WikiText the Qwen delta without the rule scores 15.21 agains
 fresh pack's 15.71, because weights whose change rounds away stay at the pretrained
 model's values, which predict WikiText better; KL shows it is further from Instruct.
 
+**Small changes (v1.13, encoder only).** Rounding `F` to the nearest code loses part of a
+small change. The scales were searched to fit `W`, so fewer of its weights sit near a
+rounding edge than chance would have, and a move of a few hundredths of a step rarely crosses
+one: about 60% of such a change arrives, measured as `Σ(deq(q) − deq(qB))·(F − W) / Σ(F − W)²`.
+An encoder that has the original weights `W` can correct for it. Per tensor, with `x = W/s`
+and `u = |F − W| / |s|`:
+
+```
+G(d)  = share of the changed weights' edges (one above, one below; codes 7 and -8
+        have one) that are within d steps, 0 ≤ d ≤ 1
+u'    = floor(u) + G⁻¹(u − floor(u)), at most 0.1 step from u
+qF    = clip( round_half_even( x + sign((F − W)/s) · u' ), -8, 7 );  qF = qB where F = W
+```
+
+Escape groups are coded as above. In a chain, a weight whose parent code is not the nearest,
+because of this rule, counts as sitting on that edge. The reference encoder rounds to the
+nearest code when it doesn't have `W`, when fewer than 4096 weights of the tensor changed, and
+when `qB` aren't the nearest codes of `W` (a calibrated base pack). Decoding is unchanged:
+every version reads these deltas.
+
 ### 3.2.1 Deltas on the output layer (`grid8`, v1.7)
 
 `grid4`'s 8-bit twin, used for every changed `q8g` tensor of the same shape:
@@ -167,7 +187,7 @@ Instruct moves 35% of its 8-bit codes by 6 or more. Measured (KL to the target, 
 Coarser steps are an encoder choice the format allows (`quant.GRID8_STEP`,
 `GRID8_LIMIT`); the reference encoder uses exact steps.
 
-Rounding mode is round-to-nearest in v1. Calibrated rounding (GPTQ-style error
+Without calibration, rounding is to the nearest code, or as under "Small changes". Calibrated rounding (GPTQ-style error
 feedback on the shared grid, §5) is a Phase 2 encoder option; it changes only
 the encoder, never the decoder.
 

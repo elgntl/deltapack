@@ -21,7 +21,7 @@ def tensor_stats(b32: np.ndarray, f32: np.ndarray, group: int, svd_rank: int = 0
          "changed_exact": float(np.mean(d != 0))}
     if Q.eligible(b32.shape, "F32", group):
         qB, sB = Q.quantize(b32, group)
-        streams = Q.grid_encode(qB, sB, f32, group)
+        streams = Q.grid_encode(qB, sB, f32, group, src=b32)
         qF, sF = Q.grid_apply(qB, sB, streams, group)
         n_groups = sB.size
         n_esc = len(Q.unz(streams["esc_idx"], 4 * n_groups)) // 4

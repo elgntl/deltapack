@@ -260,7 +260,8 @@ def choices(parent, name, t, src, out8, opt, method, h, budget, exact, equal):
             out = Q.digest_q8g(shape, qf, sf)
         else:
             if h is None:
-                streams = Q.grid_encode(qb, sb, w, g, codec=opt.codec)
+                streams = Q.grid_encode(qb, sb, w, g, codec=opt.codec, src=st.to_f32(src)
+                                        .reshape(mat) if plain and d is not None else None)
             else:
                 from .calib import gptq_codes
                 grid = Q.grid_plan(sb, w, g, qB=qb)

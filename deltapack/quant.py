@@ -176,12 +176,92 @@ def grid_plan(sB: np.ndarray, f32: np.ndarray, group: int, rescale: float | None
     return esc, smap
 
 
+MAX_PUSH = 0.1         # moved_codes: a weight is pushed by at most this part of a step
+MIN_MOVED = 4096       # ... and only if this many weights changed, to know where they sit
+MOVE_PIECE = 1 << 18   # weights per piece of work (speed only)
+_PUSH_BINS = 4096
+
+
+def moved_codes(b32: np.ndarray, f32: np.ndarray, qB: np.ndarray, sB: np.ndarray, plan,
+                group: int) -> np.ndarray | None:
+    """Codes for a fine-tune `f32` of the weights `b32` that have the codes `qB`, such that
+    the change arrives in full on average (SPEC §3.2, v1.13).
+
+    The scales were chosen to fit b32, so fewer of its weights sit near a rounding edge than
+    chance would have. A small move then rarely crosses one, and rounding f32 to the nearest
+    code loses about 40% of the change. Here a move of u steps is stretched to the distance
+    within which the share u of the changed weights' edges lies. That adds a few hundredths
+    of a step to a small move and next to nothing to one of half a step.
+
+    None: too few weights changed, or qB aren't the nearest codes (a calibrated base pack)."""
+    if b32.shape != f32.shape:
+        raise ValueError(f"original weights have shape {b32.shape}, fine-tune {f32.shape}")
+    esc, smap = plan
+    rows = max(1, MOVE_PIECE // max(f32.shape[1], 1))
+    pieces = [slice(i, i + rows) for i in range(0, len(f32), rows)]
+    n = _PUSH_BINS
+
+    def place(p):
+        """Of each weight: the original's place in steps, its code, whether it changed
+        (outside escape groups, which have scales of their own), and the scales."""
+        s = sB[p].astype(np.float32)[..., None]
+        b, f, q = _groups(b32[p], group), _groups(f32[p], group), _groups(qB[p], group)
+        return b / s, q, (f != b) & ~esc[p][..., None], b, f, s
+
+    def count(p):
+        x, q, moved, *_ = place(p)
+        e = x - q
+        # Beyond the last code is normal; far beyond another edge means not the nearest code.
+        stray = moved & (np.abs(e) > 0.5 + MAX_PUSH + 1e-3) & np.where(e > 0, q < QMAX, q > QMIN)
+        moved &= np.abs(e) <= 0.5
+        seen = np.zeros(n, np.int64)
+        for edge in (0.5 - e)[moved & (q < QMAX)], (0.5 + e)[moved & (q > QMIN)]:
+            seen += np.bincount(np.minimum((edge * n).astype(np.int64), n - 1), minlength=n)
+        return seen, int(np.count_nonzero(stray))
+
+    def code(p):
+        x, q, moved, b, f, s = place(p)
+        # A parent made with this rule has codes slightly past the nearest: its weights count
+        # as sitting on the edge they were pushed over.
+        e = x - q
+        past = (np.abs(e) > 0.5) & np.where(e > 0, q < QMAX, q > QMIN)
+        if past.any():
+            x = np.where(past, q + np.clip(e, -0.5, 0.5), x)
+        t = (f - b) / s
+        u = np.abs(t)
+        whole = np.floor(u)
+        part = u - whole
+        far = np.interp(part, share, dist).astype(np.float32)
+        far = whole + np.clip(far, part - np.float32(MAX_PUSH), part + np.float32(MAX_PUSH))
+        c = np.where(moved, np.clip(np.rint(x + np.copysign(far, t)), QMIN, QMAX), q)
+        if esc[p].any():
+            own = np.clip(codes_raw(f32[p], smap[p], group), QMIN, QMAX)
+            c = np.where(esc[p][..., None], own, c)
+        out[p] = c.reshape(out[p].shape)
+
+    out = np.empty(f32.shape, np.int8)
+    with ThreadPoolExecutor(min(cores(), XZ_THREADS, max(len(pieces), 1))) as pool:
+        counts = list(pool.map(count, pieces))          # numpy works outside Python's lock
+        seen = sum((c for c, _ in counts), np.zeros(n, np.int64))
+        total = int(seen.sum())                         # about two edges per weight
+        if total < 2 * MIN_MOVED or sum(k for _, k in counts) > 0.0005 * total:
+            return None
+        share = np.concatenate([[0], np.cumsum(seen)]) / total
+        dist = np.linspace(0, 1, n + 1)
+        list(pool.map(code, pieces))
+    return out
+
+
 def grid_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, group: int,
-                qF: np.ndarray | None = None, plan=None, codec: str = "lzma") -> dict:
+                qF: np.ndarray | None = None, plan=None, codec: str = "lzma",
+                src: np.ndarray | None = None) -> dict:
     """Return compressed streams for ΔQ = codes(F on base grid) − qB.
-    qF/plan: codes chosen by a calibrated encoder on grid_plan's scale map
-    (default: round to nearest)."""
-    esc, smap = plan if plan is not None else grid_plan(sB, f32, group, qB=qB)
+    qF/plan: codes chosen by a calibrated encoder on grid_plan's scale map.
+    src: the original weights that qB are the codes of, for moved_codes.
+    With neither, round to nearest."""
+    esc, smap = plan = plan if plan is not None else grid_plan(sB, f32, group, qB=qB)
+    if qF is None and src is not None:
+        qF = moved_codes(src, f32, qB, sB, plan, group)
     if qF is None:
         qF = np.clip(codes_raw(f32, smap, group), QMIN, QMAX).astype(np.int8)
     qFg = _groups(qF.reshape(f32.shape), group)

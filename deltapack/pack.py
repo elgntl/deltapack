@@ -524,7 +524,10 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
                     streams = Q.grid_encode(qB, sB, f32, g, codec=opt.codec,
                                             qF=gptq_codes(f32, plan[1], hess[name], g), plan=plan)
                 else:
-                    streams = Q.grid_encode(qB, sB, f32, g, codec=opt.codec)
+                    known = (bm["kind"] == "q4g" and bw is not None and name in bw
+                             and tuple(bw[name].get(name).shape) == t.shape)
+                    streams = Q.grid_encode(qB, sB, f32, g, codec=opt.codec, src=st.to_f32(
+                        bw[name].get(name)).reshape(mshape) if known else None)
                 q, s = Q.grid_apply(qB, sB, streams, g)  # encoder self-check
                 out = Q.digest_q4g(t.shape, q, s, g)
                 if out == bm["sha256"]:                  # codes and scales unchanged
