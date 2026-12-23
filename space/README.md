@@ -18,9 +18,12 @@ pick a model, turn its strength up or down, or compare two answers side by side.
 Made with [deltapack](https://github.com/elgntl/deltapack); it runs on CPU, so
 answers take a few seconds.
 
-Run the same on your computer:
+Run the same on your computer, with the deltas named in the Dockerfile:
 
 ```bash
 pip install "deltapack[torch]"
-deltapack serve MODELS
+deltapack serve YOUR-NAME/Qwen2.5-0.5B-Instruct-abliterated-v3-deltapack
 ```
+
+To make your own: copy this folder into a new Docker Space and put your deltas'
+names in `DELTAPACK_MODELS` in the Dockerfile.

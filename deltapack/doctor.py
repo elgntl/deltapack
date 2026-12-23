@@ -85,10 +85,21 @@ def _free(path: str) -> str:
         return "free space unknown"
 
 
+def _python() -> str:
+    """How to run this Python: its short name if that is what PATH finds, else its
+    full path (a venv that isn't active, say), so the fixes install in the right place."""
+    exe = sys.executable or "python"
+    short = os.path.basename(exe)
+    found = shutil.which(short)
+    if found and os.path.abspath(found) == os.path.abspath(exe):
+        return short
+    return f'"{exe}"' if " " in exe else exe
+
+
 def report() -> tuple[list[tuple[str, str, str]], list[str]]:
     """([(mark, what, detail)], [commands to fix things])."""
     rows, fixes = [], []
-    pip = f"{os.path.basename(sys.executable)} -m pip install"
+    pip = f"{_python()} -m pip install"
 
     def row(ok, what, detail=""):
         rows.append(("ok" if ok is True else "--" if ok is None else "!!", what, detail))
