@@ -21,7 +21,7 @@ model names in its form fields first.
 | Quick start | base pack + delta for a real model, sizes, answers side by side, a web chat, save to Drive or share on Hugging Face | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/quickstart.ipynb) |
 | LoRA adapters | turns a LoRA adapter into a delta and compares the answers | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/lora_adapter.ipynb) |
 | llama.cpp / Ollama | writes a GGUF file and chats with it in llama.cpp | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/gguf.ipynb) |
-| GPU check | checks the GPU builds the same bits as the CPU, and times loading and generation | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/gpu_check.ipynb) |
+| GPU check | checks the GPU builds the same numbers as the CPU (with the 0.6 release candidate), and times loading and generation | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/gpu_check.ipynb) |
 
 ## Install
 

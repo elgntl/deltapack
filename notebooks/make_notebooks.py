@@ -15,7 +15,7 @@ def colab_badge(name):
             f"(https://colab.research.google.com/github/{REPO}/blob/main/notebooks/{name})")
 
 
-def install(extras="torch", extra_pkgs=()):
+def install(extras="torch", extra_pkgs=(), version="0.5.0"):
     pkgs = "".join(f', "{p}"' for p in extra_pkgs)
     return f'''# @title Install deltapack {{ display-mode: "form" }}
 # Takes about a minute. Colab already has PyTorch and transformers.
@@ -26,7 +26,7 @@ def pip(*args):
 
 if not os.environ.get("DELTAPACK_SKIP_INSTALL"):
     # from PyPI, or straight from GitHub if this version isn't on PyPI yet
-    if not pip("deltapack[{extras}]>=0.5.0"{pkgs}):
+    if not pip("deltapack[{extras}]>={version}"{pkgs}):
         pip("deltapack[{extras}] @ git+https://github.com/{REPO}"{pkgs})
 
 import deltapack as dp
@@ -341,43 +341,122 @@ GPU = [
 {colab_badge("gpu_check.ipynb")}
 
 `dp.load` and `deltapack chat` build the weights straight on the GPU. This notebook
-checks that on a real GPU (Colab's free T4 is enough):
+checks that on a real GPU (Colab's free T4 is enough), with the **0.6 release candidate**:
 
-1. the GPU builds **exactly** the same numbers as the CPU (bit for bit),
-2. how long loading takes, against writing the model to disk first (the old way),
-3. how fast it generates.
+1. a real model has the same numbers on the GPU as on the CPU,
+2. so does every kind of update a delta can hold, including the new ones in 0.6,
+3. `deltapack serve` switches between two models on the GPU and back without a trace,
+4. how long loading takes, against writing the model to disk first (the old way),
+5. how fast it generates.
 
-Use **Runtime → Change runtime type → T4 GPU**, then **Runtime → Run all**. The last cell
-prints a short report; please paste it into a GitHub issue or send it to the author.
+Use **Runtime → Change runtime type → T4 GPU**, then **Runtime → Run all**. It takes a few
+minutes. The last cell prints a short report; please paste it into a GitHub issue or send
+it to the author.
 """),
-    code(install()),
+    # A version that names a release candidate lets pip install it, and only it: --pre would
+    # also allow pre-releases of PyTorch and the other packages.
+    code(install(version="0.6.0rc1")),
     code('''# @title 1 · Models { display-mode: "form" }
 base_model = "Qwen/Qwen2.5-0.5B-Instruct"  # @param {type:"string"}
 fine_tune = "huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3"  # @param {type:"string"}
 import platform, time, torch
 gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
 print("GPU:", gpu or "none: Runtime → Change runtime type → T4 GPU, then run again")
+dev = "cuda" if gpu else "cpu"
 base = dp.base(base_model)
 delta = dp.make(base, fine_tune)'''),
-    code('''# @title 2 · Same bits on GPU and CPU? { display-mode: "form" }
+    code('''# @title 2 · Same numbers on GPU and CPU? { display-mode: "form" }
 from deltapack import torch_backend as TB
 results = {}
+
+def compare(pairs):
+    """Counts (reference, built) pairs that are identical, and says if any other is
+    further off than one rounding step of its type (GPUs may round the last bit differently)."""
+    n = same = 0
+    ok = True
+    for want, got in pairs:
+        step = max(torch.finfo(got.dtype).eps, 2**-10)     # the packs themselves are fp16
+        want, got = want.float().cpu(), got.float().cpu()
+        n += 1
+        if want.shape == got.shape and torch.equal(want, got):
+            same += 1
+        else:
+            ok = ok and want.shape == got.shape and bool(
+                ((want - got).abs() <= want.abs() * step + 1e-6).all())
+    return f"{same}/{n} identical" + ("" if same == n else ", the rest within one rounding step"
+                                      if ok else ", SOME ARE WRONG")
+
 if gpu:
     view = dp.open(base, delta, quiet=True)
     for name, dt in (("fp16", torch.float16), ("bf16", torch.bfloat16), ("fp32", torch.float32)):
         cpu = TB.state_dict(view, "cpu", dt)
         cuda = TB.state_dict(view, "cuda", dt)
-        same = sum(torch.equal(cpu[n], cuda[n].cpu()) for n in cpu)
-        results[name] = f"{same}/{len(cpu)} tensors identical"
+        results[name] = compare((cpu[n], cuda[n]) for n in cpu)
         print(name, results[name])
         del cpu, cuda
         torch.cuda.empty_cache()
 else:
     print("skipped: no GPU")'''),
-    code('''# @title 3 · Loading time { display-mode: "form" }
+    code('''# @title 3 · Every kind of update, new ones included { display-mode: "form" }
+# Small made-up tensors. The reference is what `deltapack get` writes, built without PyTorch.
+import os, tempfile
+import numpy as np
+from deltapack import methods as M, pack as P, st
+rng = np.random.default_rng(0)
+a = rng.normal(0, .05, (512, 256)).astype("f")
+low = (rng.normal(0, .1, (512, 2)) @ rng.normal(0, .1, (2, 256))).astype("f")
+few = a.copy(); few.ravel()[::5000] += .3
+rows = a.copy(); rows[[3, 500]] *= -2
+block = a.copy(); block[7, 32:64] *= -2
+signs = a + .01 * np.sign(rng.normal(size=a.shape)).astype("f")
+cases = {"lowrank": a + low, "sparse": few, "lowrank+sparse": few + low, "sign1": signs,
+         "replace_rows": rows, "sparse_blocks": block, "append_rows": np.vstack((a, a[:4] * 2)),
+         "grid4": a + rng.normal(0, .02, a.shape).astype("f")}
+kinds = {}
+with tempfile.TemporaryDirectory() as tmp:
+    def model(name, weights):
+        os.makedirs(f"{tmp}/{name}")
+        st.write(f"{tmp}/{name}/model.safetensors", {"layer.weight": weights})
+        return f"{tmp}/{name}"
+    def tensors(view):
+        return [(torch.from_numpy(view.tensor_f32(n).copy()), t)
+                for n, t in TB.state_dict(view, dev).items()]
+    src = model("source", a)
+    small = dp.base(src, f"{tmp}/base.mbp", quiet=True)
+    opt = M.Options(codec="zlib")
+    for kind, w in cases.items():
+        d = dp.make(small, model(kind, w), f"{tmp}/{kind}.mdp", method=kind, base_weights=src,
+                    opt=opt, quiet=True)
+        assert dp.info(d)["kinds"] == {kind: 1}
+        view = dp.open(small, d, quiet=True)
+        P.write_view(view, f"{tmp}/{kind}.mbp")          # the same model as one pack
+        kinds[kind] = compare(tensors(view) + tensors(P.Pack(f"{tmp}/{kind}.mbp")))
+    top = dp.make(small, model("top", signs + low), f"{tmp}/top.mdp", on=(f"{tmp}/sign1.mdp",),
+                  method="lowrank+sparse", base_weights=f"{tmp}/sign1", opt=opt, quiet=True)
+    kinds["two deltas"] = compare(tensors(dp.open(small, f"{tmp}/sign1.mdp", top, quiet=True)))
+for k, v in kinds.items():
+    print(f"{k:15s} {v}")'''),
+    code('''# @title 4 · Switching models in `deltapack serve` { display-mode: "form" }
+import gc
+from deltapack.serve import Server
+server = Server(base, [delta], device=dev, dtype=torch.float16 if gpu else torch.float32, quiet=True)
+tuned = next(n for n in server.views if n != server.base_name)
+def live(name):
+    """The server's weights now, against `name` built on the CPU."""
+    want = TB.state_dict(server.views[name], "cpu", server.dtype)
+    return compare((want[n], server.params[n]) for n in want)
+swap = {}
+for name, label in ((tuned, "to the fine-tune"), (server.base_name, "back to the base")):
+    t = time.time(); server.activate(name)
+    if gpu: torch.cuda.synchronize()
+    swap[label] = f"{time.time() - t:.2f} s, {live(name)}"
+    print(f"{label:17s} {swap[label]}")
+del server
+gc.collect()
+torch.cuda.empty_cache() if gpu else None'''),
+    code('''# @title 5 · Loading time { display-mode: "form" }
 import shutil, tempfile, transformers
 from deltapack import hfout
-dev = "cuda" if gpu else "cpu"
 dtype = torch.float16 if gpu else torch.float32
 times = {"in memory": [], "via a folder on disk": []}
 for _ in range(2):                   # the first run also warms up caches
@@ -392,7 +471,7 @@ for _ in range(2):                   # the first run also warms up caches
     torch.cuda.empty_cache() if gpu else None
 for k, v in times.items():
     print(f"{k:22s} {min(v):6.1f} s")'''),
-    code('''# @title 4 · Generation speed { display-mode: "form" }
+    code('''# @title 6 · Generation speed { display-mode: "form" }
 model, tok = dp.load(base, delta, device=dev)
 x = tok.apply_chat_template([{"role": "user", "content": "Tell me a long story about a robot."}],
                             add_generation_prompt=True, return_tensors="pt", return_dict=True).to(dev)
@@ -403,11 +482,13 @@ out = model.generate(**x, max_new_tokens=200, min_new_tokens=200, do_sample=Fals
 if gpu: torch.cuda.synchronize()
 tps = (out.shape[1] - x["input_ids"].shape[1]) / (time.time() - t)
 print(f"{tps:.1f} tokens/s")'''),
-    code('''# @title 5 · Report (copy this) { display-mode: "form" }
+    code('''# @title 7 · Report (copy this) { display-mode: "form" }
 report = [f"deltapack {dp.__version__}, torch {torch.__version__}, transformers {transformers.__version__}",
           f"device: {gpu or 'CPU'} ({platform.processor() or platform.machine()})",
           f"models: {base_model} + {fine_tune}",
-          *[f"bits {k}: {v}" for k, v in results.items()],
+          *[f"model {k}: {v}" for k, v in results.items()],
+          *[f"kind {k}: {v}" for k, v in kinds.items()],
+          *[f"switch {k}: {v}" for k, v in swap.items()],
           *[f"load {k}: {min(v):.1f} s" for k, v in times.items()],
           f"generate: {tps:.1f} tokens/s"]
 print("\\n".join(report))'''),
