@@ -63,7 +63,9 @@ This is a real run on a 4-core CPU, with the models already downloaded:
   the hashes in the packs.
 
 A pack holds the model's config, tokenizer and chat template too, so the base
-pack and a delta are all a user needs.
+pack and a delta are all a user needs. A delta stores only what changed in those files:
+fine-tunes often come with a tokenizer file of 3 to 11 MB that was just saved again, and
+it takes less than 1 KB. Such deltas need deltapack 0.7 to open.
 
 ### Try it without leaving the terminal
 
@@ -191,7 +193,7 @@ deltapack merge Qwen2.5-0.5B-Instruct.mbp abliterated.mdp -o half.mdp --strength
 Low-rank and sparse updates merge exactly (their ranks add up), and a tensor that only one
 delta changes is copied as it is. Other changes are added up and stored on the base's
 grid; `merge` tells you if that loses a small change. On Qwen2.5-0.5B-Instruct, the abliterated delta (411 KB)
-merged with a Python LoRA delta (30.8 MB) gives one 31.2 MB delta that answers the
+merged with a Python LoRA delta (17.7 MB) gives one 18.1 MB delta that answers the
 exam question and writes the code. At strength 0.5 the abliterated delta no longer
 refuses but still warns.
 
@@ -217,7 +219,7 @@ deltapack make base.mbp ./fine-tune --max-kl 0.2 --eval-text prompts.txt
 Both use the new `auto-v2` method. It helps most when a fine-tune adds a few tokens to the
 vocabulary (3.4 KB instead of 2.2 MB in our test) or changes a few rows or weights. On
 ordinary fine-tunes it gives the same size as `auto` and takes longer, so `auto` stays the
-default. Deltas that use its new kinds need deltapack 0.6 to open; `deltapack get` turns
+default. Deltas that use its new kinds need deltapack 0.6 or later to open; `deltapack get` turns
 them into a normal model folder for anything else.
 
 For a family of related models, `collection` picks what each one builds on:
@@ -232,7 +234,7 @@ deltapack collection ./pretrained ./instruct ./arabic ./medical -o ./family
 
 `make` also takes a LoRA adapter (a PEFT folder or Hugging Face name) instead of a full
 fine-tune. The adapter already is a low-rank update, so it is stored as it is: no
-merging, no original weights needed, and it takes about a second.
+merging, no original weights needed, and it takes a few seconds.
 
 ```bash
 deltapack make Qwen2.5-0.5B-Instruct.mbp mavrii-dev/qwen2.5-0.5b-instruct-python-lora

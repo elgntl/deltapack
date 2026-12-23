@@ -2,7 +2,7 @@
 
 The optional [adaptive encoding extension](#11-adaptive-encoding-extension-06) is specified in §11.
 
-Status: draft v1.10 (2026-12-23): adaptive encoding (§11); merging copies tensors one delta changes and adds sparse layers exactly (§4.6). v1.9: `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+Status: draft v1.11 (2026-12-23): changed model files as patches (§4.4). v1.10: adaptive encoding (§11); merging copies tensors one delta changes and adds sparse layers exactly (§4.6). v1.9: `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -344,9 +344,9 @@ model: config, tokenizer, chat template, generation config.
 - Each file is a uint8 entry `__files__/<name>`.
 - `.mbp`: `files = {name: sha256}`, `files_root = root_hash(files)`.
 - `.mdp`: `files = {name: {kind, sha256}}` with kind `same` (parent's copy,
-  no bytes stored), `new` (bytes stored) or `deleted`; `files_root_out` is the
-  root hash of the resulting `{name: sha256}`. Applying checks every file hash
-  and the files root, like tensors.
+  no bytes stored), `new` (bytes stored), `patch` (below) or `deleted`;
+  `files_root_out` is the root hash of the resulting `{name: sha256}`. Applying
+  checks every file hash and the files root, like tensors.
 - Also recorded: `weights_name` (the weights file stem, e.g. `model` or
   `diffusion_pytorch_model`) and `source_dtype` (most common float dtype of the
   source weights), used when writing a normal model folder.
@@ -354,6 +354,37 @@ model: config, tokenizer, chat template, generation config.
   given, or only the folder name for local models: never a full local path.
 
 Packs without these keys (v1.4 and earlier) stay valid; they carry weights only.
+
+**Patches (v1.11, deltapack 0.7).** Training tools save the tokenizer again, so a
+fine-tune's `tokenizer.json` often differs from the base's in a few lines of many
+megabytes. A `patch` stores the difference. Its metadata entry has:
+
+- `sha256`, `size`: hash and length of the resulting file (at most 64 MiB);
+- `from` (optional): sha256 of the parent's file of the same name, which is the
+  source. A parent with another version is refused. Without `from` the source is empty;
+- `rewrite` (optional): only `"merge-pairs"`, applied to the source first (below);
+- `payload_sha256`: hash of the stored bytes, so a delta can be checked on its own.
+
+The stored bytes are one xz stream holding a `u32` step count, then three `u32` per
+step `(fresh, start, copy)`, then all the new text; integers are little-endian. Each
+step takes the next `fresh` bytes of the new text, then `copy` bytes of the source from
+offset `start`. Every copy is at least 32 bytes long, except that the last step may copy
+nothing when it has new text. A reader must refuse steps that leave the source, new text
+that is left over or missing, and a result that is not `size` bytes long.
+
+`merge-pairs` turns each vocabulary merge that is written on one line, `"a b"`, into the
+layout tokenizers has saved since 0.20, `["a", "b"]` over four lines. It replaces every
+match of this bytes regex (`^` and `$` match at line ends)
+
+```
+^( {1,16})"((?:[^"\\ \n]|\\.)+) ((?:[^"\\ \n]|\\.)+)"(,?)$
+```
+
+with `\1[⏎\1  "\2",⏎\1  "\3"⏎\1]\4`, where `⏎` is a line feed.
+
+The encoder uses patches only if they save at least 16 KiB over the whole delta.
+Otherwise the files are `new`, which every version since v1.5 reads. Base packs always
+store whole files.
 
 ### 4.5 GGUF export (informative)
 

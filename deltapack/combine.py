@@ -18,7 +18,6 @@ import time
 
 import numpy as np
 
-from . import files as F
 from . import methods as M
 from . import pack as P
 from . import patches as X
@@ -164,7 +163,7 @@ def merge(parent, deltas, out_path: str, strengths=None, target_id: str = "",
             meta_t[name] = _merge_tensor(name, parent, views, strengths, g, entries, codec, lost)
             k = meta_t[name]["kind"]
             counts[k] = counts.get(k, 0) + 1
-        files_meta, files_out, notes = _merge_files(parent, views, entries)
+        files_meta, notes = _merge_files(parent, views, entries)
         out_digests = {n: m["sha256_out"] for n, m in meta_t.items() if m["kind"] != "deleted"}
         meta = {"format": P.MDP, "base_root_sha256": parent.root, "group_size": g,
                 "target_id": target_id or " + ".join(v.meta.get("target_id") or "?" for v in views),
@@ -176,8 +175,7 @@ def merge(parent, deltas, out_path: str, strengths=None, target_id: str = "",
                 "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "tensors": json.dumps(meta_t, sort_keys=True),
                 "root_sha256_out": P.root_hash(out_digests),
-                "files": json.dumps(files_meta, sort_keys=True),
-                "files_root_out": P.root_hash(files_out),
+                **files_meta,
                 **{k: views[0].meta[k] for k in ("weights_name", "source_dtype")
                    if k in views[0].meta}}
         entries.close(meta)
@@ -316,23 +314,20 @@ def _merge_files(parent, views, entries):
     """Model files: a file changed by one delta comes from it; changed by several,
     the last one's version wins (returned as notes)."""
     names = set(getattr(parent, "files", {})).union(*(v.files for v in views))
-    files_meta, files_out, notes = {}, {}, []
+    out, new, notes = {}, {}, []
     pf = getattr(parent, "files", {})
     for fname in sorted(names):
         versions = [(i, v.files.get(fname)) for i, v in enumerate(views)
                     if v.files.get(fname) != pf.get(fname)]
         if not versions:
-            files_meta[fname] = {"kind": "same", "sha256": pf[fname]}
-            files_out[fname] = pf[fname]
+            out[fname] = pf[fname]
             continue
         if len({h for _, h in versions}) > 1:
             notes.append(fname)
         i, h = versions[-1]
-        if h is None:
-            files_meta[fname] = {"kind": "deleted"}
-            continue
-        F.check_name(fname)
-        entries[F.PREFIX + fname] = P._u8(views[i].file_bytes(fname))
-        files_meta[fname] = {"kind": "new", "sha256": h}
-        files_out[fname] = h
-    return files_meta, files_out, notes
+        if h is not None:
+            out[fname], new[fname] = h, views[i].file_bytes(fname)
+    files_meta, files = P.delta_files(parent, out, new)
+    for key, data in files.items():
+        entries[key] = P._u8(data)
+    return files_meta, notes

@@ -180,6 +180,38 @@ def _put_files(files: dict, entries) -> dict:
     return {"files": json.dumps(shas, sort_keys=True), "files_root": root_hash(shas)}
 
 
+def delta_files(parent, out: dict, new: dict) -> tuple[dict, dict]:
+    """Model files of a delta. out: {name: sha256} of the resulting model, new: the bytes
+    of (at least) the changed files -> metadata {files, files_root_out}, entries."""
+    old = getattr(parent, "files", {})
+    meta, entries, patches = {}, {}, {}
+    for name in sorted(set(old) | set(out)):
+        F.check_name(name)
+        if name not in out:
+            meta[name] = {"kind": "deleted"}
+        elif old.get(name) == out[name]:
+            meta[name] = {"kind": "same", "sha256": out[name]}
+        else:
+            meta[name] = {"kind": "new", "sha256": out[name]}
+            entries[F.PREFIX + name] = new[name]
+    if sum(map(len, entries.values())) >= F.PATCH_SAVES:
+        for key, data in entries.items():
+            name = key[len(F.PREFIX):]
+            before = parent.file_bytes(name) if name in old else b""
+            if max(len(before), len(data)) > F.MAX_FILE:
+                continue
+            m, patch = F.make_patch(before, data)
+            if len(patch) + 256 < len(data) and F.apply_patch(before, patch, m) == data:
+                patches[key] = patch, {"kind": "patch", "sha256": out[name], **m,
+                                       "payload_sha256": F.sha(patch),
+                                       **({"from": old[name]} if name in old else {})}
+    if sum(len(entries[k]) - len(p) for k, (p, _) in patches.items()) >= F.PATCH_SAVES:
+        for key, (patch, m) in patches.items():
+            entries[key], meta[key[len(F.PREFIX):]] = patch, m
+    return ({"files": json.dumps(meta, sort_keys=True), "files_root_out": root_hash(out)},
+            entries)
+
+
 def _source_digest(t):
     """Hash source values before quantization, without copying a large tensor."""
     return Q.digest_raw(t.dtype, t.shape, memoryview(t.array.reshape(-1)).cast("B"))
@@ -523,20 +555,10 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
             log(f"{name:60s} {kind}" + (f" rank={meta_t[name]['delta_meta']['rank']}"
                                          if kind == "lowrank" else ""))
     out_digests = {n: m["sha256_out"] for n, m in meta_t.items() if m["kind"] != "deleted"}
-    ft_files, files_meta, files_out = F.collect(finetune_path), {}, {}
-    parent_files = getattr(base, "files", {})
-    for fname in sorted(set(ft_files) | set(parent_files)):
-        if fname not in ft_files:
-            files_meta[fname] = {"kind": "deleted"}
-            continue
-        h = F.sha(ft_files[fname])
-        if parent_files.get(fname) == h:
-            files_meta[fname] = {"kind": "same", "sha256": h}
-        else:
-            F.check_name(fname)
-            entries[F.PREFIX + fname] = _u8(ft_files[fname])
-            files_meta[fname] = {"kind": "new", "sha256": h}
-        files_out[fname] = h
+    ft_files = F.collect(finetune_path)
+    files_meta, files = delta_files(base, {n: F.sha(b) for n, b in ft_files.items()}, ft_files)
+    for key, data in files.items():
+        entries[key] = _u8(data)
     for name, m in meta_t.items():
         if m["kind"] in M.UNMERGED and len(layers_of(base.tensors[name])) >= MAX_LAYERS:
             raise ValueError(f"{name}: parent already has {MAX_LAYERS} unmerged layers; "
@@ -548,7 +570,7 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "tensors": json.dumps(meta_t, sort_keys=True),
             "root_sha256_out": root_hash(out_digests),
-            "files": json.dumps(files_meta, sort_keys=True), "files_root_out": root_hash(files_out),
+            **files_meta,
             "source_weights_sha256": root_hash(source_digests),
             "weights_name": F.weights_name(finetune_path), **_model_info(ft)}
     entries.close(meta)
@@ -650,16 +672,23 @@ class Applied:
             elif fm["kind"] == "same":
                 if self.files.get(name) != fm["sha256"]:
                     raise IntegrityError(f"file {name}: parent has a different version")
+            elif fm["kind"] == "patch":
+                if "from" in fm and self.files.get(name) != fm["from"]:
+                    raise IntegrityError(f"file {name}: parent has a different version")
+                self.files[name] = fm["sha256"]
             elif fm["kind"] == "new":
                 self.files[name] = fm["sha256"]
             else:
                 raise st.FormatError(f"file {name}: unknown kind {fm['kind']}")
 
+    @_malformed
     def file_bytes(self, name) -> bytes:
         fm = self.dfiles.get(name)
         if fm is None or fm["kind"] == "same":
             return self.parent.file_bytes(name)
         b = self.d.get_bytes(F.PREFIX + name)
+        if fm["kind"] == "patch":
+            b = F.apply_patch(self.parent.file_bytes(name) if "from" in fm else b"", b, fm)
         if F.sha(b) != self.files[name]:
             raise IntegrityError(f"file {name}: hash mismatch")
         return b
@@ -865,6 +894,7 @@ def verify_delta(path: str) -> dict:
             raise st.FormatError(f"tensor {name}: unknown kind {tm['kind']}")
     for fname, fm in json.loads(m.get("files", "{}")).items():
         F.check_name(fname)
-        if fm["kind"] == "new" and F.sha(d.get_bytes(F.PREFIX + fname)) != fm["sha256"]:
+        if fm["kind"] in ("new", "patch") and F.sha(d.get_bytes(F.PREFIX + fname)) != fm[
+                "sha256" if fm["kind"] == "new" else "payload_sha256"]:
             raise IntegrityError(f"file {fname}: hash mismatch")
     return {"tensors": len(tmeta), "base_root_sha256": m["base_root_sha256"]}

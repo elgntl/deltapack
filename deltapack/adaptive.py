@@ -317,22 +317,6 @@ def choices(parent, name, t, src, out8, opt, method, h, budget, exact, equal):
         yield Candidate(dict(kind="same", sha256_out=dg), {}, **fresh)
 
 
-def _files(parent, target):
-    old = parent.files
-    meta, hashes, payload = {}, {}, {}
-    for name in sorted(set(old) | set(target)):
-        F.check_name(name)
-        if name not in target:
-            meta[name] = {"kind": "deleted"}
-            continue
-        dg = hashes[name] = F.sha(target[name])
-        kind = "same" if old.get(name) == dg else "new"
-        meta[name] = dict(kind=kind, sha256=dg)
-        if kind == "new":
-            payload[F.PREFIX + name] = target[name]
-    return dict(files=json.dumps(meta, sort_keys=True), files_root_out=P.root_hash(hashes)), payload
-
-
 def _serialize(fixed, selected, files, spool, dest=None):
     """Size prediction uses the writer's actual header serializer."""
     tensors = {n: c.entry for n, c in selected.items()}
@@ -599,7 +583,7 @@ def build(base_pack, ft_path, out, target_id, parent_id, method, base_weights,
         raise P.SourceMismatch("wrong source checkpoint for parent, check --base-weights")
     target = F.collect(ft_path)
     out8 = P.output_names(ft, target) if P.uses_q8(parent) else set()
-    files_meta, files = _files(parent, target)
+    files_meta, files = P.delta_files(parent, {n: F.sha(b) for n, b in target.items()}, target)
     fixed = dict(format=P.MDP, base_root_sha256=parent.root, group_size=parent.group,
                  parent_id=parent_id or P._label(parent), target_id=target_id, method=method,
                  encoder="adaptive-1", options=json.dumps(vars(opt)), optimize=goal,

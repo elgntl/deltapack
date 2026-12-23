@@ -191,18 +191,11 @@ def pack_lora(base_pack, adapter_path: str, out_path: str, target_id: str = "",
             k = meta_t[name]["kind"]
             counts[k] = counts.get(k, 0) + 1
 
-        files_meta, files_out = {}, {}
         new_files = {f: b for f, b in F.collect(adapter_path).items() if TOKENIZER_FILES.match(f)}
-        for fname, h in getattr(base, "files", {}).items():
-            files_meta[fname] = {"kind": "same", "sha256": h}
-            files_out[fname] = h
-        for fname, b in sorted(new_files.items()):
-            h = F.sha(b)
-            if files_out.get(fname) == h:
-                continue
-            entries[F.PREFIX + fname] = P._u8(b)
-            files_meta[fname] = {"kind": "new", "sha256": h}
-            files_out[fname] = h
+        files_meta, files = P.delta_files(base, {**getattr(base, "files", {}), **{
+            f: F.sha(b) for f, b in new_files.items()}}, new_files)
+        for key, data in files.items():
+            entries[key] = P._u8(data)
         out_digests = {n: mm["sha256_out"] for n, mm in meta_t.items()}
         meta = {"format": P.MDP, "base_root_sha256": base.root, "group_size": g,
                 "target_id": target_id, "parent_id": parent_id, "method": "lora",
@@ -212,8 +205,7 @@ def pack_lora(base_pack, adapter_path: str, out_path: str, target_id: str = "",
                 "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "tensors": json.dumps(meta_t, sort_keys=True),
                 "root_sha256_out": P.root_hash(out_digests),
-                "files": json.dumps(files_meta, sort_keys=True),
-                "files_root_out": P.root_hash(files_out),
+                **files_meta,
                 **{k: base.meta[k] for k in ("weights_name", "source_dtype") if k in base.meta}}
         entries.close(meta)
     except BaseException:
