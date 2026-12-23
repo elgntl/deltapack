@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "deltapack"
-version = "0.6.1"
+version = "0.7.0"
 description = "Ship a base model once, then each fine-tune as a small delta pack"
 readme = "README.md"
 requires-python = ">=3.10"
