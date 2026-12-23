@@ -2,10 +2,11 @@
 
 **Ship a base model once, then each fine-tune as a small delta.**
 
-A 7B fine-tune is a 15 GB download, or about 4 GB as a 4-bit copy. Most fine-tunes
+A 7B fine-tune is a 15 GB download, or about 4 GB as a 4-bit copy. Many fine-tunes
 change little of their base model. deltapack stores that change: download a 4-bit
-**base pack** once, then each fine-tune of it is a **delta pack** of a few megabytes
-that rebuilds it at the same quality as a plain 4-bit copy.
+**base pack** once, then each fine-tune of it is a **delta pack** that rebuilds it, in
+most cases about as well as a plain 4-bit copy. A light fine-tune takes a few megabytes,
+and one that changed a lot takes more: [ten random examples](https://github.com/elgntl/deltapack/blob/main/docs/real-finetunes.md).
 
 ![How deltapack works](https://raw.githubusercontent.com/elgntl/deltapack/main/docs/img/how-it-works.png)
 
@@ -97,6 +98,35 @@ See [examples/quickstart.py](https://github.com/elgntl/deltapack/blob/main/examp
 
 ## How small, and how good?
 
+### Ten fine-tunes picked at random
+
+We drew ten public fine-tunes at random (135M to 1.1B parameters) and made a delta for each
+with the default settings of deltapack 0.7:
+
+![Delta size of ten random fine-tunes as a share of a 4-bit copy](https://raw.githubusercontent.com/elgntl/deltapack/main/docs/img/real-finetunes.png)
+
+| Fine-tune | Delta | 4-bit copy | Quality vs the 4-bit copy (KL) |
+|---|---|---|---|
+| [tinyllama-1.1b-chat-v1.0-arena-hh-dpo](https://huggingface.co/NicholasCorrado/tinyllama-1.1b-chat-v1.0-arena-hh-dpo) | 1.6 MB | 654 MB | slightly better (0.050 vs 0.053) |
+| [Oprius-3.0-1.1B](https://huggingface.co/zzzekryo/Oprius-3.0-1.1B) | 7.9 MB | 656 MB | same (0.048 vs 0.045) |
+| [SmolLM2-FT-MyDataset-2026](https://huggingface.co/wfajri/SmolLM2-FT-MyDataset-2026) | 1.2 MB | 93.5 MB | same (0.370 vs 0.368) |
+| [my-other-awesome-model](https://huggingface.co/qgallouedec/my-other-awesome-model) | 18.9 MB | 358 MB | slightly worse (0.157 vs 0.145) |
+| [SmolLM2-135M-Instruct-pirate-frugl](https://huggingface.co/ambuj1/SmolLM2-135M-Instruct-pirate-frugl) | 8.4 MB | 92.2 MB | slightly better (0.304 vs 0.322) |
+| [SmolLM2-FT1](https://huggingface.co/lgxz/SmolLM2-FT1) | 14.9 MB | 94.8 MB | worse (0.285 vs 0.207) |
+| [QwQ-0.5B-Distilled-SFT](https://huggingface.co/kz919/QwQ-0.5B-Distilled-SFT) | 83.2 MB | 362 MB | same (0.183 vs 0.180) |
+| [TinyPoliticaLlama-1.1B](https://huggingface.co/h4rz3rk4s3/TinyPoliticaLlama-1.1B) | 372 MB | 654 MB | same (0.032 vs 0.033) |
+| [LittleLamb](https://huggingface.co/MultiverseComputingCAI/LittleLamb) | 206 MB | 222 MB | same (0.127 vs 0.127) |
+| [qwen2.5_0.5b_llamafac_130k-stack](https://huggingface.co/ahmedheakl/qwen2.5_0.5b_llamafac_130k-stack) | 464 MB | 439 MB | same (0.017 vs 0.017) |
+
+The middle of the ten is 12% of a 4-bit copy, and seven are under 25%. The more a fine-tune
+changes, the bigger its delta. deltapack doesn't help when the layers have other sizes than
+the base's (LittleLamb), and it did worst on a fine-tune whose file holds the same table
+twice (the last row). KL is the distance from the original fine-tune's answers: lower is
+better, and "same" means within 5%.
+[How they were picked, and what went wrong](https://github.com/elgntl/deltapack/blob/main/docs/real-finetunes.md).
+
+### A 7B model, and an image model
+
 Measured on Qwen2.5-7B-Instruct and its abliterated fine-tune, on CPU:
 
 ![Download size for one more 7B fine-tune](https://raw.githubusercontent.com/elgntl/deltapack/main/docs/img/sizes-7b.png)
@@ -113,10 +143,7 @@ model, which refuses; with the delta, it answers like the fine-tune.
 | Qwen2.5-7B-Instruct → Uncensored (SFT + DPO) | 22.6 MB | 179× | same (chat KL 0.174 vs 0.175) |
 | SD1.5 UNet → DreamShaper-8 | 210 MB | 2.2× | same style (below); noise error 0.079 vs 0.077 |
 
-The more a fine-tune changes, the bigger its delta. A light edit costs megabytes. A heavy
-full fine-tune costs about a third of a 4-bit copy (89.9 MB vs 263 MB at 0.5B).
-
-These were measured with deltapack 0.2. Since 0.3, base packs are more accurate:
+These three were measured with deltapack 0.2. Since 0.3, base packs are more accurate:
 
 ### Base pack quality
 
@@ -449,6 +476,7 @@ These commands are for measuring, tuning and serving:
 
 The file format and every numeric definition are in [SPEC.md](https://github.com/elgntl/deltapack/blob/main/SPEC.md). Evaluation
 details:
+- [Ten random fine-tunes](https://github.com/elgntl/deltapack/blob/main/docs/real-finetunes.md)
 - [0.5B results](https://github.com/elgntl/deltapack/blob/main/docs/eval-results.md)
 - [7B, image and chain results](https://github.com/elgntl/deltapack/blob/main/docs/eval3-results.md)
 
@@ -464,7 +492,7 @@ python -m pytest -q
 ```
 
 The README images are drawn by `docs/img/make_images.py`. Its numbers come from the
-measured results in `docs/eval3/`, and the terminal images are real transcripts.
+measured results in `docs/eval3/` and `docs/real-finetunes.json`, and the terminal images are real transcripts.
 The Colab notebooks are written by `notebooks/make_notebooks.py`.
 
 ## License

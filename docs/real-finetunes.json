@@ -1,0 +1,272 @@
+{
+ "order": "the listed fine-tunes in random order (numpy default_rng(2026)), taken from the top",
+ "skipped": [
+  {
+   "finetune": "zzzekryo/Oprius-1.1B",
+   "base": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+   "why": "author already in"
+  },
+  {
+   "finetune": "DuoNeural/Sub-Lattice-v3-Euclidean-17M",
+   "base": "HuggingFaceTB/SmolLM2-360M-Instruct",
+   "why": "other model type None"
+  },
+  {
+   "finetune": "davanstrien/test-unsloth-datasets-metadata",
+   "base": "HuggingFaceTB/SmolLM2-135M",
+   "why": "no weight differs from the base"
+  },
+  {
+   "finetune": "ahmedheakl/asm2asm-qwen2.5coder-0.5b-500k-2ep-tokenizer",
+   "base": "Qwen/Qwen2.5-Coder-0.5B-Instruct",
+   "why": "author already in"
+  }
+ ],
+ "results": [
+  {
+   "base": "Qwen/Qwen2.5-Coder-0.5B-Instruct",
+   "finetune": "ahmedheakl/qwen2.5_0.5b_llamafac_130k-stack",
+   "deltapack": "0.7.0",
+   "changed": 291,
+   "tensors": 291,
+   "delta": 463763406,
+   "copy": 438910748,
+   "delta_files": 43538,
+   "kinds": {
+    "q8g": 1,
+    "grid8": 1,
+    "raw": 121,
+    "grid4": 167,
+    "lowrank": 1
+   },
+   "chat": true,
+   "delta_kl": 0.01727,
+   "delta_top1": 0.9844,
+   "copy_kl": 0.0166,
+   "copy_top1": 0.9854,
+   "base_kl": 2.05582,
+   "base_top1": 0.668,
+   "tokens": 1024,
+   "finetune_bytes": 1260000000
+  },
+  {
+   "base": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+   "finetune": "zzzekryo/Oprius-3.0-1.1B",
+   "deltapack": "0.7.0",
+   "changed": 44,
+   "tensors": 201,
+   "delta": 7896197,
+   "copy": 655560716,
+   "delta_files": 1653,
+   "kinds": {
+    "grid8": 1,
+    "lowrank": 155,
+    "raw": 45
+   },
+   "chat": true,
+   "delta_kl": 0.04759,
+   "delta_top1": 0.9033,
+   "copy_kl": 0.04538,
+   "copy_top1": 0.901,
+   "base_kl": 0.75456,
+   "base_top1": 0.7124,
+   "tokens": 838,
+   "finetune_bytes": 4400000000
+  },
+  {
+   "base": "Qwen/Qwen2.5-0.5B",
+   "finetune": "qgallouedec/my-other-awesome-model",
+   "deltapack": "0.7.0",
+   "changed": 290,
+   "tensors": 290,
+   "delta": 18927725,
+   "copy": 357738610,
+   "delta_files": 1717,
+   "kinds": {
+    "grid8": 1,
+    "raw": 121,
+    "grid4": 168
+   },
+   "chat": true,
+   "delta_kl": 0.15732,
+   "delta_top1": 0.8232,
+   "copy_kl": 0.14547,
+   "copy_top1": 0.8291,
+   "base_kl": 0.26833,
+   "base_top1": 0.7783,
+   "tokens": 1024,
+   "finetune_bytes": 1980000000
+  },
+  {
+   "base": "HuggingFaceTB/SmolLM2-135M",
+   "finetune": "wfajri/SmolLM2-FT-MyDataset-2026",
+   "deltapack": "0.7.0",
+   "changed": 239,
+   "tensors": 272,
+   "delta": 1240401,
+   "copy": 93499663,
+   "delta_files": 1321,
+   "kinds": {
+    "grid8": 1,
+    "raw": 28,
+    "grid4": 181,
+    "same": 62
+   },
+   "chat": true,
+   "delta_kl": 0.37033,
+   "delta_top1": 0.8047,
+   "copy_kl": 0.36821,
+   "copy_top1": 0.8047,
+   "base_kl": 0.37295,
+   "base_top1": 0.8066,
+   "tokens": 1024,
+   "finetune_bytes": 270000000
+  },
+  {
+   "base": "HuggingFaceTB/SmolLM2-135M",
+   "finetune": "lgxz/SmolLM2-FT1",
+   "deltapack": "0.7.0",
+   "changed": 272,
+   "tensors": 272,
+   "delta": 14914660,
+   "copy": 94840209,
+   "delta_files": 1052,
+   "kinds": {
+    "grid8": 1,
+    "raw": 61,
+    "grid4": 210
+   },
+   "chat": true,
+   "delta_kl": 0.28522,
+   "delta_top1": 0.8105,
+   "copy_kl": 0.20651,
+   "copy_top1": 0.835,
+   "base_kl": 0.56359,
+   "base_top1": 0.7568,
+   "tokens": 1024,
+   "finetune_bytes": 540000000
+  },
+  {
+   "base": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+   "finetune": "NicholasCorrado/tinyllama-1.1b-chat-v1.0-arena-hh-dpo",
+   "deltapack": "0.7.0",
+   "changed": 180,
+   "tensors": 201,
+   "delta": 1601937,
+   "copy": 654124943,
+   "delta_files": 6029,
+   "kinds": {
+    "grid8": 1,
+    "grid4": 155,
+    "raw": 24,
+    "same": 21
+   },
+   "chat": true,
+   "delta_kl": 0.04952,
+   "delta_top1": 0.8994,
+   "copy_kl": 0.05307,
+   "copy_top1": 0.9004,
+   "base_kl": 0.07101,
+   "base_top1": 0.8955,
+   "tokens": 1024,
+   "finetune_bytes": 2200000000
+  },
+  {
+   "base": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
+   "finetune": "h4rz3rk4s3/TinyPoliticaLlama-1.1B",
+   "deltapack": "0.7.0",
+   "changed": 154,
+   "tensors": 201,
+   "delta": 371840745,
+   "copy": 653601327,
+   "delta_files": 2145,
+   "kinds": {
+    "same": 47,
+    "grid4": 152,
+    "lowrank": 2
+   },
+   "chat": true,
+   "delta_kl": 0.03188,
+   "delta_top1": 0.9189,
+   "copy_kl": 0.03271,
+   "copy_top1": 0.9131,
+   "base_kl": 0.63014,
+   "base_top1": 0.7236,
+   "tokens": 1024,
+   "finetune_bytes": 2200000000
+  },
+  {
+   "base": "Qwen/Qwen3-0.6B",
+   "finetune": "MultiverseComputingCAI/LittleLamb",
+   "deltapack": "0.7.0",
+   "changed": 310,
+   "tensors": 310,
+   "delta": 206468998,
+   "copy": 222338714,
+   "delta_files": 12494,
+   "kinds": {
+    "deleted": 1,
+    "q8g": 1,
+    "raw": 113,
+    "q4g": 196
+   },
+   "chat": true,
+   "delta_kl": 0.12719,
+   "delta_top1": 0.875,
+   "copy_kl": 0.12719,
+   "copy_top1": 0.875,
+   "base_kl": null,
+   "tokens": 1024,
+   "finetune_bytes": 590000000
+  },
+  {
+   "base": "Qwen/Qwen2.5-0.5B-Instruct",
+   "finetune": "kz919/QwQ-0.5B-Distilled-SFT",
+   "deltapack": "0.7.0",
+   "changed": 248,
+   "tensors": 290,
+   "delta": 83222638,
+   "copy": 362049881,
+   "delta_files": 1430,
+   "kinds": {
+    "grid8": 1,
+    "same": 42,
+    "grid4": 168,
+    "raw": 79
+   },
+   "chat": true,
+   "delta_kl": 0.18341,
+   "delta_top1": 0.8119,
+   "copy_kl": 0.17975,
+   "copy_top1": 0.8199,
+   "base_kl": 0.48004,
+   "base_top1": 0.7254,
+   "tokens": 1005,
+   "finetune_bytes": 990000000
+  },
+  {
+   "base": "HuggingFaceTB/SmolLM2-135M-Instruct",
+   "finetune": "ambuj1/SmolLM2-135M-Instruct-pirate-frugl",
+   "deltapack": "0.7.0",
+   "changed": 210,
+   "tensors": 272,
+   "delta": 8369652,
+   "copy": 92154065,
+   "delta_files": 0,
+   "kinds": {
+    "grid8": 1,
+    "raw": 61,
+    "lowrank": 210
+   },
+   "chat": true,
+   "delta_kl": 0.30358,
+   "delta_top1": 0.7121,
+   "copy_kl": 0.32189,
+   "copy_top1": 0.7089,
+   "base_kl": 1.45392,
+   "base_top1": 0.4538,
+   "tokens": 639,
+   "finetune_bytes": 540000000
+  }
+ ]
+}

@@ -1,6 +1,6 @@
 """Draw the README images: python3 docs/img/make_images.py (needs Node + Playwright).
 
-Numbers come from the measured results in docs/eval3/*.json and docs/eval3-results.md;
+Numbers come from docs/eval3/*.json, docs/eval3-results.md and docs/real-finetunes.json;
 terminal images are real transcripts (quickstart.txt, chat.txt).
 """
 import html
@@ -43,7 +43,7 @@ def bars(rows, scale, ticks, fmt, width=520, label_w=250):
     for i, (label, v, ours) in enumerate(rows):
         y = i * h_row + (h_row - bar_h) / 2
         w = max(scale(v) * width, 3)
-        x0, r = label_w, 4
+        x0, r = label_w, min(4, w / 2)
         c = BLUE if ours else GRAY
         # square at the baseline, 4px rounded data end
         out.append(f'<path d="M{x0},{y} h{w - r} a{r},{r} 0 0 1 {r},{r} v{bar_h - 2 * r} '
@@ -82,6 +82,21 @@ def fig_sizes():
             "Log scale: each gridline is 10×.</div>"
             + bars(rows, scale, ticks, fmt) + legend())
     return page(body)
+
+
+def fig_real():
+    """Delta size of the randomly picked fine-tunes, as a share of a plain 4-bit copy."""
+    with open(os.path.join(HERE, "..", "real-finetunes.json"), encoding="utf-8") as f:
+        done = sorted(json.load(f)["results"], key=lambda r: r["delta"] / r["copy"])
+    share = [r["delta"] / r["copy"] for r in done]
+    text = {v: f"{100 * v:.{0 if v >= .1 else 1}f}% ({r['delta'] / 1e6:.0f} MB)"
+            for v, r in zip(share, done)}
+    rows = [(r["finetune"].split("/")[1], v, True) for v, r in zip(share, done)]
+    svg = bars(rows, lambda v: v / 1.15, [(t / 4, f"{25 * t}%") for t in range(5)], text.get,
+               width=390, label_w=300)
+    return page("<h1>Ten randomly picked fine-tunes: how big is the delta?</h1><div class=sub>"
+                "Delta size as a share of a plain 4-bit copy of the same fine-tune. "
+                "Shorter is better.</div>" + svg)
 
 
 def fig_quality():
@@ -224,7 +239,8 @@ const { chromium } = require('playwright');
 """
 
 if __name__ == "__main__":
-    figs = {"how-it-works": fig_how(), "sizes-7b": fig_sizes(), "quality-7b": fig_quality(),
+    figs = {"how-it-works": fig_how(), "sizes-7b": fig_sizes(), "real-finetunes": fig_real(),
+            "quality-7b": fig_quality(),
             "chain-7b": fig_chain(), "term-quickstart": fig_term("quickstart.txt"),
             "term-chat": fig_term("chat.txt")}
     tmp = tempfile.mkdtemp()
