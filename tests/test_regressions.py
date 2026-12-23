@@ -18,7 +18,7 @@ def model(folder, weights, template=None):
     folder.mkdir(exist_ok=True)
     st.write(str(folder / "model.safetensors"), weights)
     if template is not None:
-        (folder / "chat_template.jinja").write_text(template, encoding="utf-8")
+        (folder / "chat_template.jinja").write_bytes(template.encode())   # same on Windows
     return str(folder)
 
 
