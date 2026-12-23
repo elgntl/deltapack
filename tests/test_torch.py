@@ -40,7 +40,7 @@ def tiny(tmp_path_factory):
 
 
 def test_peft_export_matches_our_delta(tiny, tmp_path):
-    from peft import PeftModel
+    PeftModel = pytest.importorskip("peft").PeftModel
     from deltapack.export import export_lora
     from deltapack import tlm
     d, cfg = tiny
