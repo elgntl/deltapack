@@ -159,7 +159,8 @@ def test_chains(tied, tmp_path):
 
 
 def merged(tied, tmp_path, *deltas, **kw):
-    out = str(tmp_path / "merged.mdp")
+    # A new file each time: Windows can't replace one that is still open.
+    out = str(tmp_path / f"merged{len(list(tmp_path.glob('merged*')))}.mdp")
     combine.merge(tied[0], list(deltas), out, **kw)
     v = P.Applied(tied[0], out)
     v.verify()
@@ -172,7 +173,7 @@ def test_merging(tied, tmp_path):
     d = make(tied, tmp_path, "ft", {EMB: new, HEAD: new})
     layer = make(tied, tmp_path, "layer", {UP: B[UP] * 1.3})
     m, v = merged(tied, tmp_path, d, layer)
-    assert m[HEAD]["kind"] == "copy" and stored(str(tmp_path / "merged.mdp"), HEAD) == 0
+    assert m[HEAD]["kind"] == "copy" and stored(str(tmp_path / "merged0.mdp"), HEAD) == 0
     assert np.array_equal(v.tensor_f16(HEAD), P.Applied(base, d).tensor_f16(HEAD))
     # The base shares one table, so a delta that changes it changes the output too.
     more = make(tied, tmp_path, "more", {EMB: B[EMB] * 1.2})
