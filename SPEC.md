@@ -2,7 +2,7 @@
 
 The optional [adaptive encoding extension](#11-adaptive-encoding-extension-06) is specified in §11.
 
-Status: draft v1.11 (2026-12-23): changed model files as patches (§4.4). v1.10: adaptive encoding (§11); merging copies tensors one delta changes and adds sparse layers exactly (§4.6). v1.9: `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+Status: draft v1.12 (2026-12-23): `copy` for a table that is stored twice, and xz streams with several blocks (§3.3). v1.11: changed model files as patches (§4.4). v1.10: adaptive encoding (§11); merging copies tensors one delta changes and adds sparse layers exactly (§4.6). v1.9: `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -179,6 +179,10 @@ Each stream is compressed with **lzma (xz)** by default, or zlib (`--codec`).
 Streams identify themselves by magic bytes, so decoders need no flag; every
 decompression is capped at the stream's maximum legal size.
 
+Since v1.12 the encoder writes data longer than 8 MiB as **one** xz stream with one block
+per 8 MiB, each with a dictionary of that size, so that blocks can be compressed at the same
+time. This is ordinary xz: decoders of every version read it.
+
 Measured on a real merged-LoRA delta: lzma is 8.4% smaller than zlib, and the
 order-0 entropy bound is only 12% below zlib; conditioning on the base code
 adds < 1%. A dedicated context coder is therefore worth ~1.1×, not the 1.3–1.8×
@@ -187,6 +191,16 @@ estimated in v0, and is deferred.
 Other tensor kinds: `raw` (original dtype bytes, used for norms, new tokens,
 shape mismatches); `same` (identical to base, no payload); `lowrank` and
 `sign1` (§3.4).
+
+**`copy` (v1.12, deltapack 0.7.1).** Models with tied weights use one table as both the input
+embedding and the output layer. Some training tools save a fine-tune of such a model with both,
+equal. The delta then stores the table once, and the output layer's entry is
+`{kind: "copy", of, shape, sha256_out}`: no payload, and the result is the resulting tensor
+named `of`, with the same `shape` and `sha256_out`. `of` must be in the same delta, must not be
+`copy` or `deleted`, and must result in a `q8g` or `raw` tensor; a reader refuses anything
+else. The encoder uses it for an output layer (§3.1) that equals a table the base stores as
+`q8g`, if the base has no such output layer or has it equal to that table too. Applying the
+delta writes both tensors.
 
 ### 3.4 Delta methods (user-selectable, `--method`)
 
@@ -426,7 +440,8 @@ config.json, as the converter does).
 delta of a chain applied at α, `W = P + α·(A − P)` where `P` is the parent's tensor and
 `A` the delta's. `lowrank` layers the delta adds are scaled exactly (`U' = fp16(α·U)`);
 other changed tensors are blended in fp32 and served as fp16 (GGUF: §4.5's merged
-type). Tensors the delta adds or reshapes are used as they are. α = 0 is the parent,
+type). Tensors the delta adds or reshapes are used as they are, except a `copy` (§3.3) that
+the parent doesn't have, which repeats its table at α too. α = 0 is the parent,
 α = 1 the delta as made, α > 1 extrapolates. A strength view's root is
 `sha256("<delta root>:strength=<repr(α)>")`, an identifier, not a content hash.
 
@@ -442,7 +457,10 @@ optional strength (default 1: their changes add up). Per tensor:
 - otherwise: `P + Σ αᵢ(Aᵢ − P)` in fp32, coded on the parent's grid (`grid4` /
   `grid8`), or written `raw`;
 - added or reshaped (new tokens): copied from the one delta that does it, at strength 1
-  only; two deltas reshaping the same tensor is an error.
+  only; two deltas reshaping the same tensor is an error;
+- a `copy` that the parent doesn't have: a `copy` of the merged table, at any strength,
+  since the parent uses that table for both. If the parent has the tensor, it stays a `copy`
+  only while the merged table is the one it repeats.
 A merger should report `grid4` tensors that keep less than half of the added-up change.
 A model file changed by several deltas comes from the last one. The output carries
 `method: "merge"` and `merged_from` (each input's target, root and strength); it is

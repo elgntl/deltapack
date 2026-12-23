@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import lzma
+import os
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -206,12 +208,63 @@ def grid_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, group: int,
 CODECS = ("zlib", "lzma")
 _XZ_MAGIC = b"\xfd7zXZ\x00"
 _LZMA_FILTERS = [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME}]
+XZ_BLOCK = 8 << 20     # longer streams are compressed in blocks of this size (encoder only)
+XZ_THREADS = 8         # at most: each needs about 95 MB
+
+
+def cores() -> int:
+    """CPU cores this process may use."""
+    try:
+        return len(os.sched_getaffinity(0)) or 1
+    except AttributeError:                                 # macOS, Windows
+        return os.cpu_count() or 1
+
+
+def _varint(n: int) -> bytes:
+    out = bytearray()
+    while n > 127:
+        out.append(n & 127 | 128)
+        n >>= 7
+    return bytes(out) + bytes([n])
+
+
+def _xz_blocks(b: bytes) -> bytes:
+    """One xz stream of independently compressed blocks, which any xz reader accepts. The
+    bytes depend only on the data, not on the number of cores."""
+    filters = [dict(_LZMA_FILTERS[0], dict_size=XZ_BLOCK)]
+    view = memoryview(b)
+
+    def one(i):
+        part = view[i:i + XZ_BLOCK]
+        c = lzma.compress(part, format=lzma.FORMAT_XZ, check=lzma.CHECK_NONE, filters=filters)
+        # header (12 bytes), one block, index, footer (12: CRC32, index size, flags, "YZ")
+        block_end = len(c) - 12 - 4 * (int.from_bytes(c[-8:-4], "little") + 1)
+        # The index has the block's size without its padding, then the data's size.
+        size, shift, at = 0, 0, block_end + 2
+        while True:
+            size |= (c[at] & 127) << shift
+            shift, at = shift + 7, at + 1
+            if c[at - 1] < 128:
+                break
+        return c[:12], c[12:block_end], _varint(size) + _varint(len(part)), c[-4:-2]
+
+    starts = range(0, len(b), XZ_BLOCK)
+    with ThreadPoolExecutor(min(cores(), XZ_THREADS, len(starts))) as pool:
+        parts = list(pool.map(one, starts))                # lzma works outside Python's lock
+    crc = lambda x: zlib.crc32(x).to_bytes(4, "little")
+    index = b"\0" + _varint(len(parts)) + b"".join(p[2] for p in parts)
+    index += bytes(-len(index) % 4)
+    tail = (len(index) // 4).to_bytes(4, "little") + parts[0][3]
+    return b"".join([parts[0][0], *(p[1] for p in parts), index, crc(index),
+                     crc(tail), tail, b"YZ"])
 
 
 def z(b: bytes, codec: str = "lzma") -> bytes:
     """Compress one stream. Streams are self-identifying (zlib / xz magic)."""
     if codec == "zlib":
         return zlib.compress(b, 9)
+    if codec == "lzma" and len(b) > XZ_BLOCK:
+        return _xz_blocks(b)
     if codec == "lzma":
         return lzma.compress(b, format=lzma.FORMAT_XZ, check=lzma.CHECK_NONE,
                              filters=_LZMA_FILTERS)

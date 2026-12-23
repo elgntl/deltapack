@@ -55,13 +55,15 @@ class Scaled:
         self.meta = dict(applied.meta, strength=repr(alpha))
         self.files, self.dtensors, self.dfiles = applied.files, applied.dtensors, applied.dfiles
         self.root = hashlib.sha256(f"{applied.root}:strength={alpha!r}".encode()).hexdigest()
-        self.tensors, self.mode, self.unscaled = {}, {}, []
+        self.tensors, self.mode, self.unscaled, self.same_as = {}, {}, [], {}
         pt = self.parent.tensors
         for name, e in applied.tensors.items():
             kind = applied.dtensors.get(name, {"kind": "same"})["kind"]
             tag = hashlib.sha256(f"{e['sha256']}:{alpha!r}".encode()).hexdigest()
             if kind == "same" or alpha == 1.0:
                 self.tensors[name], self.mode[name] = dict(e), "pass"
+            elif kind == "copy" and name not in pt:      # the parent shares one table: so does this
+                self.same_as[name] = applied.dtensors[name]["of"]
             elif name not in pt or list(pt[name]["shape"]) != list(e["shape"]) or (
                     e["kind"] == "raw" and e["dtype"] not in st.FLOAT_DTYPES):
                 self.tensors[name], self.mode[name] = dict(e), "pass"   # new/resized: as is
@@ -74,6 +76,8 @@ class Scaled:
                 self.tensors[name] = {"kind": "raw", "dtype": dt, "shape": e["shape"],
                                       "sha256": tag, "merged": True}
                 self.mode[name] = "blend"
+        for name, of in self.same_as.items():
+            self.tensors[name], self.mode[name] = dict(self.tensors[of]), self.mode[of]
         self._cache = (None, None)
 
     def file_bytes(self, name) -> bytes:
@@ -82,6 +86,7 @@ class Scaled:
     def _pass(self, name, fn, *a):
         if self.mode[name] == "blend":
             raise st.FormatError(f"tensor {name}: blended by strength, read it as raw")
+        name = self.same_as.get(name, name)
         return getattr(self.applied, fn)(name, *a)
 
     def q4g(self, name):
@@ -98,6 +103,7 @@ class Scaled:
         return layers
 
     def raw(self, name) -> bytes:
+        name = self.same_as.get(name, name)
         if self.mode[name] != "blend":
             return self.applied.raw(name)
         if self._cache[0] == name:
@@ -154,13 +160,17 @@ def merge(parent, deltas, out_path: str, strengths=None, target_id: str = "",
         raise ValueError(f"{len(strengths)} strengths for {len(deltas)} deltas")
     views = [P.Applied(parent, d) for d in deltas]
     g = parent.group
-    names = sorted(set(parent.tensors).union(*(v.dtensors for v in views)))
+    copied = {n for v in views for n, m in v.dtensors.items() if m["kind"] == "copy"}
+    names = sorted(set(parent.tensors).union(*(v.dtensors for v in views)),
+                   key=lambda n: (n in copied, n))       # a copy after what it repeats
     entries, meta_t, counts, lost = st.Writer(out_path), {}, {}, []
     try:
         for i, name in enumerate(names):
             if progress:
                 progress(i, len(names), name)
-            meta_t[name] = _merge_tensor(name, parent, views, strengths, g, entries, codec, lost)
+            meta_t[name] = (_merge_copy(name, parent, views, strengths, meta_t) if name in copied
+                            else None) or _merge_tensor(name, parent, views, strengths, g,
+                                                        entries, codec, lost)
             k = meta_t[name]["kind"]
             counts[k] = counts.get(k, 0) + 1
         files_meta, notes = _merge_files(parent, views, entries)
@@ -248,6 +258,22 @@ def _add_layers(name, parent, views, strengths, changed, kinds, entries) -> dict
             "sha256_out": M.digest_unmerged(kind, pe["sha256"], streams, dmeta)}
 
 
+def _merge_copy(name, parent, views, strengths, done) -> dict | None:
+    """The merged entry of a table that is stored as a copy, if it still is one."""
+    own = parent.tensors.get(name)
+    changes = [(v.dtensors[name], a) for v, a in zip(views, strengths) if name in v.dtensors
+               and not (own and v.dtensors[name].get("sha256_out") == own["sha256"])]
+    of = changes[0][0].get("of") if changes else None
+    if of is None or any(m.get("of") != of for m, _ in changes) or done[of]["kind"] == "deleted":
+        return None
+    # With no such table in the parent, the parent uses `of` for both, and so does the merge.
+    # With one, the two may have moved apart.
+    if own and [(m["sha256_out"], a) for m, a in changes] != [(done[of]["sha256_out"], 1.0)]:
+        return None
+    return {"kind": "copy", "of": of, "sha256_out": done[of]["sha256_out"],
+            "shape": done[of].get("shape") or parent.tensors[of]["shape"]}
+
+
 def _merge_tensor(name, parent, views, strengths, g, entries, codec, lost) -> dict:
     pe = parent.tensors.get(name)
     kinds = [v.dtensors.get(name, {"kind": "same"})["kind"] for v in views]
@@ -259,7 +285,7 @@ def _merge_tensor(name, parent, views, strengths, g, entries, codec, lost) -> di
         if all(kinds[i] == "deleted" for i in changed):
             return {"kind": "deleted"}
         raise ValueError(f"{name}: one delta deletes this tensor and another changes it")
-    if len(changed) == 1 and strengths[changed[0]] == 1.0:
+    if len(changed) == 1 and strengths[changed[0]] == 1.0 and kinds[changed[0]] != "copy":
         return _copy_entry(name, views[changed[0]], entries)
     shapes = {tuple(views[i].tensors[name]["shape"]) for i in changed}
     if pe is None or shapes != {tuple(pe["shape"])}:

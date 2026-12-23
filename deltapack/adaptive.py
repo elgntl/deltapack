@@ -320,6 +320,9 @@ def choices(parent, name, t, src, out8, opt, method, h, budget, exact, equal):
 def _serialize(fixed, selected, files, spool, dest=None):
     """Size prediction uses the writer's actual header serializer."""
     tensors = {n: c.entry for n, c in selected.items()}
+    for n, e in tensors.items():
+        if e["kind"] == "copy":
+            tensors[n] = dict(e, sha256_out=tensors[e["of"]]["sha256_out"])
     out = {n: e["sha256_out"] for n, e in tensors.items() if e["kind"] != "deleted"}
     counts = collections.Counter(t["kind"] for t in tensors.values())
     meta = dict(fixed, tensors=json.dumps(tensors, sort_keys=True),
@@ -599,6 +602,7 @@ def build(base_pack, ft_path, out, target_id, parent_id, method, base_weights,
     if max_error is not None:
         fixed["max_error"] = str(max_error)
     names = sorted(set(parent.tensors) | set(ft))
+    copies = P.copied_tables(ft, parent)
     root = os.path.dirname(os.path.abspath(out))
     with tempfile.TemporaryDirectory(dir=root, prefix=".deltapack-") as tmp, \
             tempfile.TemporaryFile(dir=tmp) as spool:
@@ -615,6 +619,9 @@ def build(base_pack, ft_path, out, target_id, parent_id, method, base_weights,
             if equal and not exact and method != "full" and max_error is None and name in parent.tensors:
                 pe = parent.tensors[name]
                 row = [Candidate(dict(kind="same", sha256_out=pe["sha256"]), {}, 0., 0.).estimate(name)]
+            elif name in copies:                     # its hash depends on the plan: _serialize
+                row = [Candidate(dict(kind="copy", of=copies[name], shape=list(t.shape),
+                                      sha256_out="0" * 64), {}, 0., 0.).estimate(name)]
             else:
                 opts = choices(parent, name, t, src[name].get(name) if name in src else None,
                                out8, opt, method, (hess or {}).get(name), limit is not None, exact, equal)

@@ -101,6 +101,24 @@ def output_names(names, files: dict | None = None) -> set:
                                             "word_embeddings.weight"))}
 
 
+def copied_tables(ft, base) -> dict:
+    """{output layer: table} for a fine-tune saved with both, equal, of a base that has one
+    (tied weights) or has them equal too. Only when the base keeps that table at 8 bits,
+    so sharing it costs the output layer no accuracy (SPEC §3.3)."""
+    q8 = {n: e["sha256"] for n, e in base.tensors.items() if e["kind"] == "q8g" and n in ft}
+    out = {}
+    for name in sorted(output_names(ft)) if q8 else ():
+        t, own = ft[name].get(name), base.tensors.get(name)
+        for table in sorted(q8):
+            if table == name or table in out or (own and own["sha256"] != q8[table]):
+                continue
+            u = ft[table].get(table)
+            if (u.dtype, u.shape) == (t.dtype, t.shape) and np.array_equal(u.array, t.array):
+                out[name] = table
+                break
+    return out
+
+
 def uses_q8(view) -> bool:
     return any(e["kind"] == "q8g" for e in view.tensors.values())
 
@@ -459,6 +477,7 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
     entries, meta_t, counts = st.Writer(out_path), {}, {}
     names = sorted(set(ft) | set(base.tensors))
     ft_out8 = output_names(ft, F.collect(finetune_path)) if uses_q8(base) else set()
+    copies = copied_tables(ft, base)
     for i, name in enumerate(names):
         if progress:
             progress(i, len(names), name)
@@ -473,6 +492,8 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
                 and bw[name].entries[name][0] == t.dtype
                 and bw[name].get_bytes(name) == ft[name].get_bytes(name)):
             meta_t[name] = {"kind": "same", "sha256_out": bm["sha256"]}
+        elif name in copies:                         # its hash is known after the loop
+            meta_t[name] = {"kind": "copy", "of": copies[name], "shape": list(t.shape)}
         elif same_shape and bm["kind"] == "q8g" and t.dtype in st.FLOAT_DTYPES:
             # the 8-bit output layer: coded on the base's q8g grid, whatever the method
             qB, sB = base.q8g(name)
@@ -554,6 +575,9 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
         if log:
             log(f"{name:60s} {kind}" + (f" rank={meta_t[name]['delta_meta']['rank']}"
                                          if kind == "lowrank" else ""))
+    for m in meta_t.values():
+        if m["kind"] == "copy":
+            m["sha256_out"] = meta_t[m["of"]]["sha256_out"]
     out_digests = {n: m["sha256_out"] for n, m in meta_t.items() if m["kind"] != "deleted"}
     ft_files = F.collect(finetune_path)
     files_meta, files = delta_files(base, {n: F.sha(b) for n, b in ft_files.items()}, ft_files)
@@ -627,6 +651,19 @@ def write_view(v, out_path: str, progress=None) -> dict:
     return meta
 
 
+def _check_copy(name, tensors: dict) -> str:
+    """The table a `copy` entry of a delta repeats; refuses one that can't be resolved."""
+    m = tensors[name]
+    of = m["of"]
+    if not isinstance(of, str) or tensors.get(of, {"kind": "deleted"})["kind"] in ("copy", "deleted"):
+        raise st.FormatError(f"tensor {name}: copy of {of!r}, which this delta doesn't store")
+    if m["sha256_out"] != tensors[of]["sha256_out"]:
+        raise IntegrityError(f"tensor {name}: not the hash of {of}, which it copies")
+    if "shape" in tensors[of] and m["shape"] != tensors[of]["shape"]:
+        raise st.FormatError(f"tensor {name}: not the shape of {of}, which it copies")
+    return of
+
+
 _GRID4_KEYS = ("mask", "vals", "esc_idx", "esc_scale", "esc_codes")
 
 
@@ -659,7 +696,7 @@ class Applied:
         self.root = m["root_sha256_out"]
         self.dtensors = json.loads(m["tensors"])
         self.tensors = {}
-        for name, tm in self.dtensors.items():
+        for name, tm in sorted(self.dtensors.items(), key=lambda x: x[1]["kind"] == "copy"):
             if tm["kind"] != "deleted":
                 self.tensors[name] = self._entry(name, tm)
         self._cache = (None, None)
@@ -697,6 +734,11 @@ class Applied:
         kind = tm["kind"]
         if kind == "same":
             return dict(self.parent.tensors[name])
+        if kind == "copy":
+            e = dict(self.tensors[_check_copy(name, self.dtensors)])
+            if e["kind"] not in ("q8g", "raw") or e["shape"] != tm["shape"]:
+                raise st.FormatError(f"tensor {name}: can't be a copy of {tm['of']} ({e['kind']})")
+            return e
         if kind in X.INDEXED:
             return {"kind": f"q{int(tm['bits'])}g", "shape": tm["shape"], "sha256": tm["sha256_out"]}
         if kind in ("grid4", "q4g"):
@@ -737,6 +779,8 @@ class Applied:
             res = ("raw", p.raw(name)) if e["kind"] == "raw" else \
                 ("q8g", *p.q8g(name), []) if e["kind"] == "q8g" else \
                 ("q4g", *p.q4g(name), p.layers(name) if e["kind"] != "q4g" else [])
+        elif kind == "copy":
+            res = self._resolve(tm["of"])
         elif kind in X.INDEXED:
             streams = {k: d.get_bytes(f"{name}::{k}") for k in tm["streams"]}
             if _stream_hash(streams) != tm["payload_sha256"]:
@@ -890,6 +934,8 @@ def verify_delta(path: str) -> dict:
                 digest = Q.digest_q4g(shape, q, s, group)
             if digest != tm["sha256_out"]:
                 raise IntegrityError(f"tensor {name}: output hash mismatch")
+        elif tm["kind"] == "copy":
+            _check_copy(name, tmeta)
         elif tm["kind"] not in ("same", "deleted"):
             raise st.FormatError(f"tensor {name}: unknown kind {tm['kind']}")
     for fname, fm in json.loads(m.get("files", "{}")).items():

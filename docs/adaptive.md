@@ -109,7 +109,7 @@ The planner grows a tree from the root. Each step adds the cheapest measured adm
 
 ## Compatibility and runtime
 
-The containers still use MBP1 and MDP1. Readers need 0.6 or later to interpret the new kinds, and 0.7 if the delta patches a changed tokenizer file. To hand a model to an older runtime, use `deltapack get ... -o ./model-folder`. A baked MBP can retain sparse layers. Pure LoRA export remains limited to representable adapter layers. The server requires fixed shapes. Bake a resized vocabulary into a new base before serving.
+The containers still use MBP1 and MDP1. Readers need 0.6 or later to interpret the new kinds, 0.7 if the delta patches a changed tokenizer file, and 0.7.1 if the fine-tune was saved with its shared input and output table twice, which the delta stores once. To hand a model to an older runtime, use `deltapack get ... -o ./model-folder`. A baked MBP can retain sparse layers. Pure LoRA export remains limited to representable adapter layers. The server requires fixed shapes. Bake a resized vocabulary into a new base before serving.
 
 The Torch backend can unpack Q4 base codes and adapter chains, expand sign bits, multiply factors and apply sparse corrections on the chosen device. Compressed grid streams, indexed replacements and integrity checks still use CPU work. The server checks matching output digests and can keep shared parameters in place on unscaled switches. A failed switch forces restoration on the next activation. The GPU path gave the same numbers as the CPU for every kind on a Tesla T4 (`notebooks/gpu_check.ipynb`). GPU timings and large-model memory use require measurement on the deployment hardware.
 
