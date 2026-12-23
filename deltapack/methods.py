@@ -109,11 +109,18 @@ def lowrank_encode(d, opt: Options, plan=None, H=None, d_fit=None):
     return {"U": u.astype("<f2").tobytes(), "V": v.astype("<f2").tobytes()}, {"rank": int(u.shape[1])}
 
 
-def lowrank_decode(streams, shape, meta) -> np.ndarray:
+def validate_lowrank(streams, shape, meta) -> int:
+    """Check factor sizes without allocating or computing the dense update."""
     m, n = shape
     r = int(meta["rank"])
-    if len(streams["U"]) != 2 * m * r or len(streams["V"]) != 2 * r * n:
+    if r < 1 or len(streams["U"]) != 2 * m * r or len(streams["V"]) != 2 * r * n:
         raise ValueError("lowrank stream size mismatch")
+    return r
+
+
+def lowrank_decode(streams, shape, meta) -> np.ndarray:
+    m, n = shape
+    r = validate_lowrank(streams, shape, meta)
     u = np.frombuffer(streams["U"], "<f2").reshape(m, r).astype(np.float32)
     v = np.frombuffer(streams["V"], "<f2").reshape(r, n).astype(np.float32)
     return u @ v

@@ -1,6 +1,6 @@
 # deltapack — Specification v1
 
-Status: draft v1.8 (2026-12-22): pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+Status: draft v1.9 (2026-12-23): `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -141,8 +141,10 @@ model's values, which predict WikiText better; KL shows it is further from Instr
 
 `grid4`'s 8-bit twin, used for every changed `q8g` tensor of the same shape:
 `qF_raw = round_half_even(fp32(F) / fp32(s))`; a group escapes when any
-|qF_raw| > 127, or by the shrink rule of §3.2 (with max |qB| over 8-bit codes);
-escape groups get `s', q'` by §3.1.1. Streams (each compressed, §3.3): `diff`
+|qF_raw| > 127, when a base group with all zero codes acquires nonzero
+weights, or when the shrink rule of §3.2 applies (with max |qB| over 8-bit codes).
+The zero group needs a new scale because its original scale was a placeholder.
+Escape groups get `s', q'` by §3.1.1. Streams (each compressed, §3.3): `diff`
 (int16 `qF − qB` for every element, 0 in escape groups), `esc_idx` (int32 group
 indices), `esc_scale` (fp16), `esc_codes` (int8, 32 per escape group). Apply:
 `q = qB + diff` (must stay in −127..127), then escapes. The result is a `q8g`
@@ -234,7 +236,10 @@ The collection's base need not be the pretrained model. `pick-base` estimates,
 for every candidate `c` and every other model `j`, the `auto` cost of `j`
 relative to `c` (on a deterministic row sample, default 25%) and recommends
 `argmin_c Σ_j cost(c → j)`. It also reports how much of each update the chosen
-representation keeps.
+representation keeps. When a matrix update exceeds the rank cap, the picker
+estimates the default group-32 grid4 payload by encoding the sampled rows
+and scaling their byte count to the full row count. Sampling, 8-bit output
+layers and file overhead can still affect the final ranking.
 
 ## 4. File format
 
@@ -258,6 +263,20 @@ fingerprint (optional), eval (optional), signature (optional, ed25519)
 
 `sha256_out` is the hash of the tensor **after apply** (codes ‖ scales, or raw
 bytes). The loader recomputes it; mismatch → reject.
+
+A standalone delta check can verify the stored update streams and the full
+replacement tensors (`raw`, `q4g` and `q8g`). Verifying the reconstructed
+weights of a dependent update requires its parent.
+
+Packs made from a full checkpoint may include `source_weights_sha256`. The
+encoder computes the usual root over the original tensors' raw digests,
+including each dtype and shape. For a full-model delta this describes its
+target checkpoint. Baking the delta into a base pack preserves the field.
+When source weights are supplied explicitly or located automatically, the
+encoder compares them with this field in the parent before computing updates. A
+mismatch refuses weights given explicitly; weights located automatically (from the
+parent's `source`/`target_id`) are dropped instead, and `auto` falls back to `grid4`,
+which needs none. Packs without the field remain readable. They lack this check.
 
 **Root hash**: sha256 over the sorted list of `name ‖ 0x00 ‖ sha256` lines.
 Independent of sharding and file order.
@@ -408,6 +427,8 @@ when there are several). Given a delta first, the packs below it are found by ro
 in order: the delta's folder and the working folder; packs in the Hugging Face cache
 (`models--org--repo/snapshots/*/`, which also works offline); then the Hub through
 the `root` tags. Every candidate's root is checked against `base_root_sha256`.
+Lookup skips already selected pack paths. A template-only delta can share
+its parent's tensor root, so a repeated root alone does not establish a cycle.
 
 **Card fields (v1.8).** `push` with no repo uses `<user>/<pack stem>-deltapack`. The
 card's YAML header carries `library_name: deltapack`, the tags above, `base_model:`
@@ -471,6 +492,10 @@ the `<!-- deltapack:packs` … `<!-- deltapack:end -->` block is kept.
   name. A request for another name copies in the tensors that differ (decoded and
   hash-checked from the packs) and restores the base's for tensors the previous
   model changed; the live weights are then bit-identical to `load()` of that chain.
+  If a swap fails, the server marks its live model as unknown and reports
+  HTTP 503 on `/health` until the next successful activation. That activation
+  reloads any weights potentially affected by the interrupted swap.
+  Streaming holds back enough text to recognize stop strings split across chunks.
   Requests run one at a time. Deltas that reshape or delete tensors are refused
   (serve them from their own base pack). v1.8: a request may carry `strength` (0–4,
   §4.6) for its model's last delta (views are cached, at most 16); `/v1/models`

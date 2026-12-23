@@ -20,13 +20,27 @@ def _sample_rows(a: np.ndarray, frac: float) -> np.ndarray:
     return a[::stride]
 
 
-def pair_cost(d_s: np.ndarray, full_shape, opt: M.Options) -> tuple[float, float, str]:
+def pair_cost(d_s: np.ndarray, full_shape, opt: M.Options, *,
+              sampled_pair=None) -> tuple[float, float, str]:
     """Estimated bytes and kept-update cosine for one tensor update (sampled rows)."""
     if not np.any(d_s):
         return 0.0, 1.0, "same"
     m, n = full_shape
     sign_bytes = M.sign1_bytes(full_shape, opt)
     r, parts = M.lowrank_plan(d_s, opt)
+    # With both checkpoints, follow the actual packer's capped-rank fallback.
+    # A caller passing just the difference has no base grid to measure.
+    if r is None and sampled_pair is not None and n % 32 == 0:
+        src, target = sampled_pair
+        q, s = Q.quantize(src, 32)
+        streams = Q.grid_encode(q, s, target, 32, codec=opt.codec)
+        updated, scales = Q.grid_apply(q, s, streams, 32)
+        if np.array_equal(q, updated) and np.array_equal(s, scales):
+            return 0.0, 0.0, "same"
+        kept = (Q.dequant(updated, scales, 32).astype(np.float32)
+                - Q.dequant(q, s, 32).astype(np.float32))
+        cost = sum(map(len, streams.values())) * m / d_s.shape[0]
+        return cost, M.fidelity(d_s, kept)["cosine"], "grid4"
     if M.auto_prefers_lowrank(full_shape, r, opt):
         cum = parts[3]
         r_eff = r if r is not None else len(cum)  # target not reached: max rank
@@ -65,7 +79,7 @@ def pick_base(paths: list[str], opt: M.Options | None = None, sample: float = 0.
                 if c == j:
                     continue
                 d = xs[j] - xs[c]
-                b, cs, _ = pair_cost(d, full, opt)
+                b, cs, _ = pair_cost(d, full, opt, sampled_pair=(xs[c], xs[j]))
                 e = float(np.sum(d.astype(np.float64) ** 2))
                 cost[c, j] += b
                 cos_w[c, j] += cs * e

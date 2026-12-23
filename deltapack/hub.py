@@ -162,7 +162,7 @@ def out_root(path: str) -> str | None:
     return _ROOTS[key]
 
 
-def find_local(root: str, dirs=()) -> str | None:
+def find_local(root: str, dirs=(), *, exclude=()) -> str | None:
     """A pack on this computer that makes `root`: in `dirs`, then among downloads."""
     seen = set()
     for d in dirs:
@@ -174,10 +174,10 @@ def find_local(root: str, dirs=()) -> str | None:
             p = os.path.abspath(os.path.join(d, f))
             if f.endswith(PACK_EXT) and p not in seen and os.path.isfile(p):
                 seen.add(p)
-                if out_root(p) == root:
+                if out_root(p) == root and os.path.realpath(p) not in exclude:
                     return p
     for _, p in cached_packs():
-        if out_root(p) == root:
+        if out_root(p) == root and os.path.realpath(p) not in exclude:
             return p
     return None
 
@@ -195,18 +195,30 @@ def resolve(refs, log=None) -> list[str]:
     got = [fetch(r, log) for r in refs]
     path, repo = got[0]
     below = []
+    # A template-only update can share its parent's tensor root. Walk distinct
+    # pack paths, allowing such a delta while never choosing it as its own parent.
+    visited = {os.path.realpath(p) for p, _ in got}
+    hub_seen = {r for r in refs if HUB_FILE.match(r)}
+    if repo:
+        hub_seen.add(f"{repo}/{os.path.basename(path)}")
     for _ in range(P.MAX_LAYERS + 64):
         meta = st.SafeFile(path).metadata
         if meta.get("format") != P.MDP:
             return below[::-1] + [p for p, _ in got]
         root = meta["base_root_sha256"]
-        local = find_local(root, [os.path.dirname(os.path.abspath(path)), os.getcwd()])
+        local = find_local(root, [os.path.dirname(os.path.abspath(path)), os.getcwd()],
+                           exclude=visited)
         if local:
             path = local
         else:
-            ref = _find_root(root, repo, log, meta.get("parent_id"))
+            ref = _find_root(root, repo, log, meta.get("parent_id"), exclude=hub_seen)
+            hub_seen.add(ref)
             path = pack(ref, log)
             repo = ref[: -len(HUB_FILE.match(ref).group(1)) - 1]
+        real = os.path.realpath(path)
+        if real in visited:
+            raise ValueError(f"{refs[0]}: cycle in pack chain at {path}")
+        visited.add(real)
         if log:
             log(f"goes on: {path}")
         below.append(path)
@@ -420,7 +432,8 @@ def push(path: str, repo: str | None = None, private: bool = False, log=None) ->
     return f"{repo}/{name}"
 
 
-def _find_root(root: str, near: str | None, log=None, label: str | None = None) -> str:
+def _find_root(root: str, near: str | None, log=None, label: str | None = None,
+               *, exclude=()) -> str:
     """A Hub pack 'org/repo/file' whose output root is `root`: in `near` first,
     then in any repo tagged with that root."""
     repos = [near] if near else []
@@ -431,7 +444,7 @@ def _find_root(root: str, near: str | None, log=None, label: str | None = None) 
         pass
     for r in repos:
         for name, p in _card_packs(_read_card(r) or "").items():
-            if p.get("root") == root:
+            if p.get("root") == root and f"{r}/{name}" not in exclude:
                 return f"{r}/{name}"
     hint = (f" If it is the base pack of {label}, `deltapack base {label}` remakes it "
             "(with the deltapack version that made the delta)." if label and REPO.match(label)

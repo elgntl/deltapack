@@ -20,6 +20,10 @@ class IntegrityError(Exception):
     pass
 
 
+class SourceMismatch(IntegrityError):
+    """The original weights given for a delta are not the ones its parent was made from."""
+
+
 def _malformed(fn):
     """Structural surprises in untrusted metadata become FormatError."""
     import functools
@@ -175,6 +179,11 @@ def _put_files(files: dict, entries) -> dict:
     return {"files": json.dumps(shas, sort_keys=True), "files_root": root_hash(shas)}
 
 
+def _source_digest(t):
+    """Hash source values before quantization, without copying a large tensor."""
+    return Q.digest_raw(t.dtype, t.shape, memoryview(t.array.reshape(-1)).cast("B"))
+
+
 def _model_info(model) -> dict:
     """Most common float dtype of the source weights (by element count)."""
     count = {}
@@ -209,10 +218,12 @@ def pack_base(model_path: str, out_path: str, group: int = 32, source: str = "",
     files = F.collect(model_path)
     out8 = output_names(model, files) if output_bits == 8 else set()
     entries, meta_t = st.Writer(out_path), {}
+    source_digests = {}
     for i, name in enumerate(sorted(model)):
         if progress:
             progress(i, len(model), name)
         t = model[name].get(name)
+        source_digests[name] = _source_digest(t)
         if name in out8 and Q.eligible(t.shape, t.dtype, Q.Q8_GROUP):
             meta_t[name] = _q8g_entry(name, t.shape, *Q.quantize8(
                 st.to_f32(t).reshape(Q.mat(t.shape))), entries)
@@ -229,6 +240,7 @@ def pack_base(model_path: str, out_path: str, group: int = 32, source: str = "",
             meta_t[name] = _raw_entry(name, t.dtype, t.shape, model[name].get_bytes(name), entries)
     meta = {"format": MBP, "quant": "q4g", "group_size": group, "source": source,
             "scale_rule": Q.SCALE_RULE,
+            "source_weights_sha256": root_hash(source_digests),
             "tensors": json.dumps(meta_t, sort_keys=True),
             "root_sha256": root_hash({n: m["sha256"] for n, m in meta_t.items()}),
             "weights_name": F.weights_name(model_path), **_model_info(model),
@@ -375,6 +387,14 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
     g = base.group
     ft = st.open_model(finetune_path)
     bw = st.open_model(base_weights) if base_weights else None
+    expected = base.meta.get("source_weights_sha256")
+    if bw is not None and expected:
+        found = root_hash({n: _source_digest(sf.get(n)) for n, sf in bw.items()})
+        if found != expected:
+            raise SourceMismatch(f"{base_weights}: not the weights the pack this delta goes "
+                                 "on was made from; pass those with --base-weights, or use "
+                                 "--method grid4 (which needs no original weights)")
+    source_digests = {}
     entries, meta_t, counts = st.Writer(out_path), {}, {}
     names = sorted(set(ft) | set(base.tensors))
     ft_out8 = output_names(ft, F.collect(finetune_path)) if uses_q8(base) else set()
@@ -385,6 +405,7 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
             meta_t[name] = {"kind": "deleted"}
             continue
         t = ft[name].get(name)
+        source_digests[name] = _source_digest(t)
         bm = base.tensors.get(name)
         same_shape = bm is not None and tuple(bm["shape"]) == t.shape
         if (bw is not None and same_shape and name in bw
@@ -499,6 +520,7 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
             "tensors": json.dumps(meta_t, sort_keys=True),
             "root_sha256_out": root_hash(out_digests),
             "files": json.dumps(files_meta, sort_keys=True), "files_root_out": root_hash(files_out),
+            "source_weights_sha256": root_hash(source_digests),
             "weights_name": F.weights_name(finetune_path), **_model_info(ft)}
     entries.close(meta)
     return meta
@@ -545,7 +567,8 @@ def write_view(v, out_path: str, progress=None) -> dict:
         meta = {"format": MBP, "quant": "q4g", "group_size": g,
                 "source": v.meta.get("target_id", v.meta.get("source", "")),
                 "tensors": json.dumps(out_t, sort_keys=True), "root_sha256": root, **fmeta,
-                **{k: v.meta[k] for k in ("weights_name", "source_dtype") if k in v.meta}}
+                **{k: v.meta[k] for k in ("weights_name", "source_dtype", "source_weights_sha256")
+                   if k in v.meta}}
         entries.close(meta)
     except BaseException:
         entries.abort()
@@ -677,7 +700,10 @@ class Applied:
             streams = {k: d.get_bytes(f"{name}::d::{k}") for k in tm["streams"]}
             if _stream_hash(streams) != tm["payload_sha256"]:
                 raise IntegrityError(f"tensor {name}: payload hash mismatch")
-            M.decode(kind, streams, Q.mat(tm["shape"]), tm["delta_meta"])  # structural check
+            if kind == "lowrank":
+                M.validate_lowrank(streams, Q.mat(tm["shape"]), tm["delta_meta"])
+            else:
+                M.decode(kind, streams, Q.mat(tm["shape"]), tm["delta_meta"])
             p = self.parent
             below = p.layers(name) if p.tensors[name]["kind"] != "q4g" else []
             res = ("q4g", *p.q4g(name), below + [(kind, streams, tm["delta_meta"])])
@@ -766,6 +792,28 @@ def verify_delta(path: str) -> dict:
             pre = f"{name}::d::" if tm["kind"] in M.UNMERGED else f"{name}::"
             if _stream_hash({k: d.get_bytes(pre + k) for k in keys}) != tm["payload_sha256"]:
                 raise IntegrityError(f"tensor {name}: payload hash mismatch")
+        elif tm["kind"] in ("raw", "q4g", "q8g"):
+            # New and resized tensors carry their entire output in the delta.
+            shape = tm["shape"]
+            if tm["kind"] == "raw":
+                digest = Q.digest_raw(tm["dtype"], shape, d.get_bytes(f"{name}::raw"))
+            elif tm["kind"] == "q8g":
+                q, s = Q.unpack_q8(d.get_bytes(f"{name}::codes8"),
+                                   d.get_bytes(f"{name}::scales"), Q.mat(shape))
+                digest = Q.digest_q8g(shape, q, s)
+            else:
+                group = int(m["group_size"])
+                rows, cols = Q.mat(shape)
+                codes = d.get_bytes(f"{name}::codes")
+                if group < 1 or cols % group or len(codes) != (rows * cols + 1) // 2:
+                    raise st.FormatError(f"tensor {name}: invalid q4g layout")
+                q = Q.unpack_nibbles(codes, (rows, cols))
+                s = np.frombuffer(d.get_bytes(f"{name}::scales"), "<f2").reshape(rows, cols // group)
+                digest = Q.digest_q4g(shape, q, s, group)
+            if digest != tm["sha256_out"]:
+                raise IntegrityError(f"tensor {name}: output hash mismatch")
+        elif tm["kind"] not in ("same", "deleted"):
+            raise st.FormatError(f"tensor {name}: unknown kind {tm['kind']}")
     for fname, fm in json.loads(m.get("files", "{}")).items():
         F.check_name(fname)
         if fm["kind"] == "new" and F.sha(d.get_bytes(F.PREFIX + fname)) != fm["sha256"]:

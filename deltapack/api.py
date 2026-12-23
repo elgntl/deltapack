@@ -107,7 +107,8 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
         mix = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
         bar.done(f"{out}  {size(file_size(out))}  ({mix})")
         return out
-    bw = base_weights or _parent_weights(parent)
+    found = None if base_weights else _parent_weights(parent)
+    bw = base_weights or found
     if method != "grid4" and not bw:
         if method != "auto":
             raise ValueError(f"method {method} needs the original weights of the model the "
@@ -117,8 +118,20 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
         method = "grid4"
     bw_path = hub.model(bw, log) if method != "grid4" else None
     bar = Progress("delta pack", quiet)
-    meta = P.pack_delta(parent, ft, out, target_id=_ref(finetune), parent_id=P._label(parent),
-                        method=method, base_weights=bw_path, opt=opt, progress=bar)
+    try:
+        meta = P.pack_delta(parent, ft, out, target_id=_ref(finetune), parent_id=P._label(parent),
+                            method=method, base_weights=bw_path, opt=opt, progress=bar)
+    except P.SourceMismatch:
+        if not (found and method == "auto"):
+            raise
+        # Found by name, not given: the model there changed since the base pack was
+        # made (a new upload, a replaced folder). grid4 needs no original weights.
+        say(f"note: {found} has changed since the pack this delta goes on was made, so "
+            "using grid4 (pass the original weights with --base-weights for smaller deltas)",
+            quiet)
+        bar = Progress("delta pack", quiet)
+        meta = P.pack_delta(parent, ft, out, target_id=_ref(finetune),
+                            parent_id=P._label(parent), method="grid4", opt=opt, progress=bar)
     counts = json.loads(meta.get("kinds", "{}"))
     mix = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
     bar.done(f"{out}  {size(file_size(out))}" + (f"  ({mix})" if mix else ""))

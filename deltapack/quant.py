@@ -322,6 +322,9 @@ def grid8_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, codec: str = "
     esc = (np.abs(raw) > limit).any(axis=2)
     own = np.abs(_groups(f32, G)).max(axis=2)
     base = np.abs(_groups(qB, G)).max(axis=2).astype(np.float32) * np.abs(sB.astype(np.float32))
+    # An all-zero group uses a placeholder scale of 1. Give it a real scale
+    # as soon as the target needs nonzero weights.
+    esc |= (base == 0) & (own > 0)
     ratio = np.divide(own, base, out=np.ones_like(own), where=base > 0)
     if np.median(ratio) < SHRUNK:
         esc |= ratio < np.float32(RESCALE)

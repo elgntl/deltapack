@@ -34,7 +34,9 @@ def tensor_stats(b32: np.ndarray, f32: np.ndarray, group: int, svd_rank: int = 0
         r.update({
             "codes_changed": float(np.mean(qF != qB)),
             "escape_groups": n_esc / n_groups,
-            "update_cosine": float(kept @ dd) / denom if denom else float("nan"),
+            # A nonzero change rounded entirely away counts as zero retention.
+            # An unchanged source has no update to score.
+            "update_cosine": float(kept @ dd) / denom if denom else (0.0 if np.any(dd) else None),
             "q4_bytes": b32.size // 2 + 2 * n_groups,
             "delta_bytes": sum(len(v) for v in streams.values()),
         })
@@ -96,14 +98,16 @@ def measure(base_path: str, ft_path: str, group: int = 64, svd_rank: int = 0,
             tot["delta_bytes"] += r["delta_bytes"]
             tot["codes_changed"] += r["codes_changed"] * r["n"]
             tot["q4_n"] += r["n"]
-            if np.isfinite(r["update_cosine"]):
+            if r["update_cosine"] is not None and np.isfinite(r["update_cosine"]):
                 tot["cos"] += r["update_cosine"] * r["n"]
                 tot["cos_n"] += r["n"]
         elif r["changed_exact"] > 0:
             tot["raw_bytes"] += tf.array.nbytes
+        cosine = r.get("update_cosine")
+        cosine_text = f"{cosine:.3f}" if cosine is not None else "n/a"
         log(f"{name:60s} rel_rms={r['rel_rms']:.4f} moved={r['moved_1pct']:.3f}"
             + (f" codes_chg={r['codes_changed']:.4f} esc={r['escape_groups']:.4f}"
-               f" upd_cos={r['update_cosine']:.3f}"
+               f" upd_cos={cosine_text}"
                f" ratio={r['q4_bytes'] / max(r['delta_bytes'], 1):.1f}x" if "q4_bytes" in r else ""))
     for name in only_f:
         tot["raw_bytes"] += F[name].entries[name][3] - F[name].entries[name][2]
@@ -114,7 +118,7 @@ def measure(base_path: str, ft_path: str, group: int = 64, svd_rank: int = 0,
         for k, v in r.get("methods", {}).items():
             a = meth.setdefault(k, {"bytes": 0, "cw": 0.0, "e": 0.0, "kinds": {}})
             a["bytes"] += v["bytes"]
-            if r["energy"] > 0 and np.isfinite(v["cosine"]):
+            if r["energy"] > 0 and v["cosine"] is not None and np.isfinite(v["cosine"]):
                 a["cw"] += v["cosine"] * r["energy"]
                 a["e"] += r["energy"]
             a["kinds"][v["kind"]] = a["kinds"].get(v["kind"], 0) + 1

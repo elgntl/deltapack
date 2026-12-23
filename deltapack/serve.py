@@ -41,6 +41,30 @@ def changed_names(v) -> set:
     return out
 
 
+def _before_stop(pieces, stop):
+    """Hold back a possible stop prefix and drain the generator after a match."""
+    if not stop:
+        yield from pieces
+        return
+    hold = max(len(s) for s in stop) - 1
+    pending, stopped = "", False
+    for piece in pieces:
+        if stopped or not piece:
+            continue
+        pending += piece
+        first = min((pending.find(s) for s in stop if s in pending), default=None)
+        if first is not None:
+            if first:
+                yield pending[:first]
+            pending, stopped = "", True
+        elif len(pending) > hold:
+            safe = len(pending) - hold
+            yield pending[:safe]
+            pending = pending[safe:]
+    if pending:
+        yield pending
+
+
 def parse_model(spec: str) -> tuple[str, list[str]]:
     """NAME=DELTA[,DELTA...] or DELTA -> (name, [delta refs])."""
     name, eq, refs = spec.partition("=")
@@ -163,11 +187,18 @@ class Server:
         t0 = time.time()
         v = self.view(name, strength)
         want = changed_names(v)
-        with self.torch.no_grad():
-            for n in sorted(self.live - want):           # back to the base
-                self.params[n].copy_(TB.tensor(self.base, n, self.device, self.params[n].dtype))
-            for n in sorted(want):
-                self.params[n].copy_(TB.tensor(v, n, self.device, self.params[n].dtype))
+        try:
+            with self.torch.no_grad():
+                for n in sorted(self.live - want):           # back to the base
+                    self.params[n].copy_(TB.tensor(self.base, n, self.device, self.params[n].dtype))
+                for n in sorted(want):
+                    self.params[n].copy_(TB.tensor(v, n, self.device, self.params[n].dtype))
+        except BaseException:
+            # We may have overwritten any subset of these tensors. Force a full
+            # repair on the next activation, including a request for the old key.
+            self.live = self.live | want
+            self.current = (None, 1.0)
+            raise
         self.live, self.current = want, key
         return time.time() - t0
 
@@ -219,7 +250,7 @@ class Server:
                 t = threading.Thread(target=run, daemon=True)
                 t.start()
                 gone = None
-                for piece in streamer:
+                for piece in _before_stop(streamer, stop):
                     if piece and gone is None:
                         try:
                             stream_cb(piece)
@@ -302,7 +333,10 @@ def make_handler(srv: Server, api_key: str | None = None, max_tokens_cap: int | 
                     return self.wfile.write(page)
                 self._auth()
                 if self.path.rstrip("/") == "/health":
-                    return self._send(200, {"status": "ok", "model": srv.current[0]})
+                    current = srv.current[0]
+                    if current is None:
+                        return self._send(503, {"status": "reload required", "model": None})
+                    return self._send(200, {"status": "ok", "model": current})
                 if self.path.rstrip("/") == "/v1/models":
                     return self._send(200, {"object": "list", "data": [
                         {"id": n, "object": "model", "created": srv.created,
@@ -362,7 +396,12 @@ def make_handler(srv: Server, api_key: str | None = None, max_tokens_cap: int | 
                 if not hasattr(srv.views[name], "dtensors"):
                     raise BadRequest(f"{name} is the base model: strength needs a delta")
             stop = req.get("stop")
-            stop = [stop] if isinstance(stop, str) else list(stop or [])
+            if stop is None:
+                stop = []
+            if isinstance(stop, str):
+                stop = [stop]
+            if not isinstance(stop, list) or not all(isinstance(s, str) and s for s in stop):
+                raise BadRequest("stop must contain non-empty strings")
             if chat:
                 msgs = req.get("messages")
                 if not isinstance(msgs, list) or not msgs:
