@@ -26,10 +26,10 @@
   {
    "base": "Qwen/Qwen2.5-Coder-0.5B-Instruct",
    "finetune": "ahmedheakl/qwen2.5_0.5b_llamafac_130k-stack",
-   "deltapack": "0.7.1",
+   "deltapack": "0.7.2",
    "changed": 291,
    "tensors": 291,
-   "delta": 319718578,
+   "delta": 319758078,
    "copy": 438910748,
    "delta_files": 43538,
    "kinds": {
@@ -40,31 +40,57 @@
     "lowrank": 1
    },
    "chat": true,
-   "delta_kl": 0.01727,
-   "delta_top1": 0.9844,
+   "delta_kl": 0.01826,
+   "delta_top1": 0.9834,
    "copy_kl": 0.0166,
    "copy_top1": 0.9854,
    "base_kl": 2.05582,
    "base_top1": 0.668,
    "tokens": 1024,
    "finetune_bytes": 1260000000,
-   "with_0.7.0": {
-    "delta": 463763406,
-    "copy": 438910748,
-    "delta_files": 43538,
-    "kinds": {
-     "q8g": 1,
-     "grid8": 1,
-     "raw": 121,
-     "grid4": 167,
-     "lowrank": 1
+   "earlier": {
+    "0.7.0": {
+     "delta": 463763406,
+     "kinds": {
+      "q8g": 1,
+      "grid8": 1,
+      "raw": 121,
+      "grid4": 167,
+      "lowrank": 1
+     },
+     "delta_kl": 0.01727,
+     "delta_top1": 0.9844
     },
-    "delta_kl": 0.01727,
-    "delta_top1": 0.9844,
-    "copy_kl": 0.0166,
-    "copy_top1": 0.9854,
-    "base_kl": 2.05582,
-    "base_top1": 0.668
+    "0.7.1": {
+     "delta": 319718578,
+     "kinds": {
+      "copy": 1,
+      "grid8": 1,
+      "raw": 121,
+      "grid4": 167,
+      "lowrank": 1
+     },
+     "delta_kl": 0.01727,
+     "delta_top1": 0.9844
+    }
+   },
+   "more_questions": {
+    "questions": 32,
+    "copy_kl": 0.01624,
+    "kl_0.7.1": 0.01606,
+    "kl_0.7.2": 0.01774,
+    "0.7.2_vs_0.7.1": 1.104,
+    "interval_95": [
+     1.05,
+     1.158
+    ]
+   },
+   "shaken": {
+    "versions": 6,
+    "kl_0.7.1": 0.01724,
+    "sd_0.7.1": 0.00086,
+    "kl_0.7.2": 0.01714,
+    "sd_0.7.2": 0.00102
    }
   },
   {
@@ -94,10 +120,10 @@
   {
    "base": "Qwen/Qwen2.5-0.5B",
    "finetune": "qgallouedec/my-other-awesome-model",
-   "deltapack": "0.7.0",
+   "deltapack": "0.7.2",
    "changed": 290,
    "tensors": 290,
-   "delta": 18927725,
+   "delta": 20883137,
    "copy": 357738610,
    "delta_files": 1717,
    "kinds": {
@@ -106,47 +132,108 @@
     "grid4": 168
    },
    "chat": true,
-   "delta_kl": 0.15732,
+   "delta_kl": 0.14906,
    "delta_top1": 0.8232,
    "copy_kl": 0.14547,
    "copy_top1": 0.8291,
    "base_kl": 0.26833,
    "base_top1": 0.7783,
    "tokens": 1024,
-   "finetune_bytes": 1980000000
+   "finetune_bytes": 1980000000,
+   "earlier": {
+    "0.7.0": {
+     "delta": 18927725,
+     "kinds": {
+      "grid8": 1,
+      "raw": 121,
+      "grid4": 168
+     },
+     "delta_kl": 0.15732,
+     "delta_top1": 0.8232
+    }
+   },
+   "more_questions": {
+    "questions": 32,
+    "copy_kl": 0.15871,
+    "kl_0.7.1": 0.16982,
+    "kl_0.7.2": 0.16239,
+    "0.7.2_vs_0.7.1": 0.956,
+    "interval_95": [
+     0.933,
+     0.978
+    ]
+   },
+   "shaken": {
+    "versions": 6,
+    "kl_0.7.1": 0.16812,
+    "sd_0.7.1": 0.00134,
+    "kl_0.7.2": 0.16369,
+    "sd_0.7.2": 0.00236
+   }
   },
   {
    "base": "HuggingFaceTB/SmolLM2-135M",
    "finetune": "wfajri/SmolLM2-FT-MyDataset-2026",
-   "deltapack": "0.7.0",
-   "changed": 239,
+   "deltapack": "0.7.2",
+   "changed": 228,
    "tensors": 272,
-   "delta": 1240401,
+   "delta": 1343773,
    "copy": 93499663,
    "delta_files": 1321,
    "kinds": {
     "grid8": 1,
     "raw": 28,
-    "grid4": 181,
-    "same": 62
+    "grid4": 199,
+    "same": 44
    },
    "chat": true,
-   "delta_kl": 0.37033,
-   "delta_top1": 0.8047,
+   "delta_kl": 0.36304,
+   "delta_top1": 0.8057,
    "copy_kl": 0.36821,
    "copy_top1": 0.8047,
    "base_kl": 0.37295,
    "base_top1": 0.8066,
    "tokens": 1024,
-   "finetune_bytes": 270000000
+   "finetune_bytes": 270000000,
+   "earlier": {
+    "0.7.0": {
+     "delta": 1240401,
+     "kinds": {
+      "grid8": 1,
+      "raw": 28,
+      "grid4": 181,
+      "same": 62
+     },
+     "delta_kl": 0.37033,
+     "delta_top1": 0.8047
+    }
+   },
+   "more_questions": {
+    "questions": 32,
+    "copy_kl": 0.38715,
+    "kl_0.7.1": 0.39014,
+    "kl_0.7.2": 0.38228,
+    "0.7.2_vs_0.7.1": 0.98,
+    "interval_95": [
+     0.975,
+     0.985
+    ]
+   },
+   "shaken": {
+    "versions": 8,
+    "kl_0.7.1": 0.38986,
+    "sd_0.7.1": 0.00113,
+    "kl_0.7.2": 0.38185,
+    "sd_0.7.2": 0.00133
+   }
   },
   {
    "base": "HuggingFaceTB/SmolLM2-135M",
    "finetune": "lgxz/SmolLM2-FT1",
-   "deltapack": "0.7.1",
+   "deltapack": "0.7.2",
    "changed": 272,
    "tensors": 272,
-   "delta": 15068180,
+   "delta": 15783376,
    "copy": 94840209,
    "delta_files": 1052,
    "kinds": {
@@ -155,38 +242,62 @@
     "grid4": 210
    },
    "chat": true,
-   "delta_kl": 0.28522,
-   "delta_top1": 0.8105,
+   "delta_kl": 0.22591,
+   "delta_top1": 0.8252,
    "copy_kl": 0.20651,
    "copy_top1": 0.835,
    "base_kl": 0.56359,
    "base_top1": 0.7568,
    "tokens": 1024,
    "finetune_bytes": 540000000,
-   "with_0.7.0": {
-    "delta": 14914660,
-    "copy": 94840209,
-    "delta_files": 1052,
-    "kinds": {
-     "grid8": 1,
-     "raw": 61,
-     "grid4": 210
+   "earlier": {
+    "0.7.0": {
+     "delta": 14914660,
+     "kinds": {
+      "grid8": 1,
+      "raw": 61,
+      "grid4": 210
+     },
+     "delta_kl": 0.28522,
+     "delta_top1": 0.8105
     },
-    "delta_kl": 0.28522,
-    "delta_top1": 0.8105,
-    "copy_kl": 0.20651,
-    "copy_top1": 0.835,
-    "base_kl": 0.56359,
-    "base_top1": 0.7568
+    "0.7.1": {
+     "delta": 15068180,
+     "kinds": {
+      "grid8": 1,
+      "raw": 61,
+      "grid4": 210
+     },
+     "delta_kl": 0.28522,
+     "delta_top1": 0.8105
+    }
+   },
+   "more_questions": {
+    "questions": 64,
+    "copy_kl": 0.22548,
+    "kl_0.7.1": 0.28741,
+    "kl_0.7.2": 0.24206,
+    "0.7.2_vs_0.7.1": 0.842,
+    "interval_95": [
+     0.785,
+     0.901
+    ]
+   },
+   "shaken": {
+    "versions": 8,
+    "kl_0.7.1": 0.28306,
+    "sd_0.7.1": 0.00934,
+    "kl_0.7.2": 0.23087,
+    "sd_0.7.2": 0.00686
    }
   },
   {
    "base": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
    "finetune": "NicholasCorrado/tinyllama-1.1b-chat-v1.0-arena-hh-dpo",
-   "deltapack": "0.7.0",
+   "deltapack": "0.7.2",
    "changed": 180,
    "tensors": 201,
-   "delta": 1601937,
+   "delta": 1896897,
    "copy": 654124943,
    "delta_files": 6029,
    "kinds": {
@@ -196,22 +307,46 @@
     "same": 21
    },
    "chat": true,
-   "delta_kl": 0.04952,
-   "delta_top1": 0.8994,
+   "delta_kl": 0.05058,
+   "delta_top1": 0.9033,
    "copy_kl": 0.05307,
    "copy_top1": 0.9004,
    "base_kl": 0.07101,
    "base_top1": 0.8955,
    "tokens": 1024,
-   "finetune_bytes": 2200000000
+   "finetune_bytes": 2200000000,
+   "earlier": {
+    "0.7.0": {
+     "delta": 1601937,
+     "kinds": {
+      "grid8": 1,
+      "grid4": 155,
+      "raw": 24,
+      "same": 21
+     },
+     "delta_kl": 0.04952,
+     "delta_top1": 0.8994
+    }
+   },
+   "more_questions": {
+    "questions": 32,
+    "copy_kl": 0.05717,
+    "kl_0.7.1": 0.05481,
+    "kl_0.7.2": 0.05518,
+    "0.7.2_vs_0.7.1": 1.007,
+    "interval_95": [
+     0.977,
+     1.041
+    ]
+   }
   },
   {
    "base": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
    "finetune": "h4rz3rk4s3/TinyPoliticaLlama-1.1B",
-   "deltapack": "0.7.0",
+   "deltapack": "0.7.2",
    "changed": 154,
    "tensors": 201,
-   "delta": 371840745,
+   "delta": 373210097,
    "copy": 653601327,
    "delta_files": 2145,
    "kinds": {
@@ -220,14 +355,37 @@
     "lowrank": 2
    },
    "chat": true,
-   "delta_kl": 0.03188,
-   "delta_top1": 0.9189,
+   "delta_kl": 0.03142,
+   "delta_top1": 0.9229,
    "copy_kl": 0.03271,
    "copy_top1": 0.9131,
    "base_kl": 0.63014,
    "base_top1": 0.7236,
    "tokens": 1024,
-   "finetune_bytes": 2200000000
+   "finetune_bytes": 2200000000,
+   "earlier": {
+    "0.7.0": {
+     "delta": 371840745,
+     "kinds": {
+      "same": 47,
+      "grid4": 152,
+      "lowrank": 2
+     },
+     "delta_kl": 0.03188,
+     "delta_top1": 0.9189
+    }
+   },
+   "more_questions": {
+    "questions": 32,
+    "copy_kl": 0.0314,
+    "kl_0.7.1": 0.03093,
+    "kl_0.7.2": 0.03066,
+    "0.7.2_vs_0.7.1": 0.991,
+    "interval_95": [
+     0.979,
+     1.003
+    ]
+   }
   },
   {
    "base": "Qwen/Qwen3-0.6B",
@@ -252,30 +410,27 @@
    "base_kl": null,
    "tokens": 1024,
    "finetune_bytes": 590000000,
-   "with_0.7.0": {
-    "delta": 206468998,
-    "copy": 222338714,
-    "delta_files": 12494,
-    "kinds": {
-     "deleted": 1,
-     "q8g": 1,
-     "raw": 113,
-     "q4g": 196
-    },
-    "delta_kl": 0.12719,
-    "delta_top1": 0.875,
-    "copy_kl": 0.12719,
-    "copy_top1": 0.875,
-    "base_kl": null
+   "earlier": {
+    "0.7.0": {
+     "delta": 206468998,
+     "kinds": {
+      "deleted": 1,
+      "q8g": 1,
+      "raw": 113,
+      "q4g": 196
+     },
+     "delta_kl": 0.12719,
+     "delta_top1": 0.875
+    }
    }
   },
   {
    "base": "Qwen/Qwen2.5-0.5B-Instruct",
    "finetune": "kz919/QwQ-0.5B-Distilled-SFT",
-   "deltapack": "0.7.0",
+   "deltapack": "0.7.2",
    "changed": 248,
    "tensors": 290,
-   "delta": 83222638,
+   "delta": 84816106,
    "copy": 362049881,
    "delta_files": 1430,
    "kinds": {
@@ -285,14 +440,45 @@
     "raw": 79
    },
    "chat": true,
-   "delta_kl": 0.18341,
-   "delta_top1": 0.8119,
+   "delta_kl": 0.17955,
+   "delta_top1": 0.804,
    "copy_kl": 0.17975,
    "copy_top1": 0.8199,
    "base_kl": 0.48004,
    "base_top1": 0.7254,
    "tokens": 1005,
-   "finetune_bytes": 990000000
+   "finetune_bytes": 990000000,
+   "earlier": {
+    "0.7.0": {
+     "delta": 83222638,
+     "kinds": {
+      "grid8": 1,
+      "same": 42,
+      "grid4": 168,
+      "raw": 79
+     },
+     "delta_kl": 0.18341,
+     "delta_top1": 0.8119
+    }
+   },
+   "more_questions": {
+    "questions": 32,
+    "copy_kl": 0.17432,
+    "kl_0.7.1": 0.18081,
+    "kl_0.7.2": 0.17593,
+    "0.7.2_vs_0.7.1": 0.973,
+    "interval_95": [
+     0.961,
+     0.985
+    ]
+   },
+   "shaken": {
+    "versions": 6,
+    "kl_0.7.1": 0.18141,
+    "sd_0.7.1": 0.00287,
+    "kl_0.7.2": 0.17708,
+    "sd_0.7.2": 0.00252
+   }
   },
   {
    "base": "HuggingFaceTB/SmolLM2-135M-Instruct",

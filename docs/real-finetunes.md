@@ -8,20 +8,21 @@ before anything was measured, and every result is shown.
 
 | Fine-tune | Base | Delta | 4-bit copy | Share | KL: delta | KL: 4-bit copy | KL: base alone |
 |---|---|---|---|---|---|---|---|
-| [NicholasCorrado/tinyllama-1.1b-chat-v1.0-arena-hh-dpo](https://huggingface.co/NicholasCorrado/tinyllama-1.1b-chat-v1.0-arena-hh-dpo) | TinyLlama-1.1B-Chat-v1.0 | 1.6 MB | 654 MB | 0.2% | 0.050 | 0.053 | 0.071 |
-| [zzzekryo/Oprius-3.0-1.1B](https://huggingface.co/zzzekryo/Oprius-3.0-1.1B) | TinyLlama-1.1B-Chat-v1.0 | 7.9 MB | 656 MB | 1.2% | 0.048 | 0.045 | 0.755 |
-| [wfajri/SmolLM2-FT-MyDataset-2026](https://huggingface.co/wfajri/SmolLM2-FT-MyDataset-2026) | SmolLM2-135M | 1.2 MB | 93.5 MB | 1.3% | 0.370 | 0.368 | 0.373 |
-| [qgallouedec/my-other-awesome-model](https://huggingface.co/qgallouedec/my-other-awesome-model) | Qwen2.5-0.5B | 18.9 MB | 358 MB | 5.3% | 0.157 | 0.145 | 0.268 |
-| [ambuj1/SmolLM2-135M-Instruct-pirate-frugl](https://huggingface.co/ambuj1/SmolLM2-135M-Instruct-pirate-frugl) | SmolLM2-135M-Instruct | 8.4 MB | 92.2 MB | 9.1% | 0.304 | 0.322 | 1.454 |
-| [lgxz/SmolLM2-FT1](https://huggingface.co/lgxz/SmolLM2-FT1) (0.7.1) | SmolLM2-135M | 15.1 MB | 94.8 MB | 16% | 0.285 | 0.207 | 0.564 |
-| [kz919/QwQ-0.5B-Distilled-SFT](https://huggingface.co/kz919/QwQ-0.5B-Distilled-SFT) | Qwen2.5-0.5B-Instruct | 83.2 MB | 362 MB | 23% | 0.183 | 0.180 | 0.480 |
-| [h4rz3rk4s3/TinyPoliticaLlama-1.1B](https://huggingface.co/h4rz3rk4s3/TinyPoliticaLlama-1.1B) | TinyLlama-1.1B-Chat-v1.0 | 372 MB | 654 MB | 57% | 0.032 | 0.033 | 0.630 |
-| [ahmedheakl/qwen2.5_0.5b_llamafac_130k-stack](https://huggingface.co/ahmedheakl/qwen2.5_0.5b_llamafac_130k-stack) (0.7.1) | Qwen2.5-Coder-0.5B-Instruct | 320 MB | 439 MB | 73% | 0.017 | 0.017 | 2.056 |
+| [NicholasCorrado/tinyllama-1.1b-chat-v1.0-arena-hh-dpo](https://huggingface.co/NicholasCorrado/tinyllama-1.1b-chat-v1.0-arena-hh-dpo) (0.7.2) | TinyLlama-1.1B-Chat-v1.0 | 1.9 MB | 654 MB | 0.3% | 0.051 | 0.053 | 0.071 |
+| [zzzekryo/Oprius-3.0-1.1B](https://huggingface.co/zzzekryo/Oprius-3.0-1.1B) (0.7.0) | TinyLlama-1.1B-Chat-v1.0 | 7.9 MB | 656 MB | 1.2% | 0.048 | 0.045 | 0.755 |
+| [wfajri/SmolLM2-FT-MyDataset-2026](https://huggingface.co/wfajri/SmolLM2-FT-MyDataset-2026) (0.7.2) | SmolLM2-135M | 1.3 MB | 93.5 MB | 1.4% | 0.363 | 0.368 | 0.373 |
+| [qgallouedec/my-other-awesome-model](https://huggingface.co/qgallouedec/my-other-awesome-model) (0.7.2) | Qwen2.5-0.5B | 20.9 MB | 358 MB | 5.8% | 0.149 | 0.145 | 0.268 |
+| [ambuj1/SmolLM2-135M-Instruct-pirate-frugl](https://huggingface.co/ambuj1/SmolLM2-135M-Instruct-pirate-frugl) (0.7.0) | SmolLM2-135M-Instruct | 8.4 MB | 92.2 MB | 9.1% | 0.304 | 0.322 | 1.454 |
+| [lgxz/SmolLM2-FT1](https://huggingface.co/lgxz/SmolLM2-FT1) (0.7.2) | SmolLM2-135M | 15.8 MB | 94.8 MB | 17% | 0.226 | 0.207 | 0.564 |
+| [kz919/QwQ-0.5B-Distilled-SFT](https://huggingface.co/kz919/QwQ-0.5B-Distilled-SFT) (0.7.2) | Qwen2.5-0.5B-Instruct | 84.8 MB | 362 MB | 23% | 0.180 | 0.180 | 0.480 |
+| [h4rz3rk4s3/TinyPoliticaLlama-1.1B](https://huggingface.co/h4rz3rk4s3/TinyPoliticaLlama-1.1B) (0.7.2) | TinyLlama-1.1B-Chat-v1.0 | 373 MB | 654 MB | 57% | 0.031 | 0.033 | 0.630 |
+| [ahmedheakl/qwen2.5_0.5b_llamafac_130k-stack](https://huggingface.co/ahmedheakl/qwen2.5_0.5b_llamafac_130k-stack) (0.7.2) | Qwen2.5-Coder-0.5B-Instruct | 320 MB | 439 MB | 73% | 0.018 | 0.017 | 2.056 |
 | [MultiverseComputingCAI/LittleLamb](https://huggingface.co/MultiverseComputingCAI/LittleLamb) (0.7.1) | Qwen3-0.6B | 206 MB | 222 MB | 93% | 0.127 | 0.127 | n/a |
 
-- **Delta:** the file `deltapack make` writes with its default settings. Seven were made with
-  deltapack 0.7.0. The three marked 0.7.1 did badly with 0.7.0 and were measured again after
-  two fixes ([before and after](#before-and-after-071)).
+- **Delta:** the file `deltapack make` writes with its default settings, and the version that
+  made it. We measure a fine-tune again when a new version changes its delta
+  ([0.7.2](#before-and-after-072), [0.7.1](#before-and-after-071)). 0.7.2 changes nothing for
+  the three with an older version: their layers are stored in other ways.
 - **4-bit copy:** the same fine-tune as a base pack of its own, which is what you would
   download without deltapack. Tokenizer files are included on both sides.
 - **KL:** how far the word probabilities are from the original fine-tune's; 0 is identical,
@@ -29,11 +30,47 @@ before anything was measured, and every result is shown.
 
 ## What it shows
 
-- **Size:** the middle of the ten is 12% of a 4-bit copy. Seven are under 25%, five are
-  under 10%, and two are over 70%. All ten together: 1.03 GB instead of 3.62 GB.
-- **Quality:** nine are within about 8% of the 4-bit copy's KL, some better and some worse.
-  One, SmolLM2-FT1, is clearly worse (0.285 against 0.207).
+- **Size:** the middle of the ten is 13% of a 4-bit copy. Seven are under 25%, five are
+  under 10%, and two are over 70%. All ten together: 1.04 GB instead of 3.62 GB.
+- **Quality:** all ten are within about 10% of the 4-bit copy's KL, some better and some worse.
 - SmolLM2-FT-MyDataset-2026 says little about quality: its base alone scores the same.
+
+## Before and after 0.7.2
+
+SmolLM2-FT1 was clearly worse than its 4-bit copy (0.285 against 0.207), so we looked for the
+reason. Its weights moved by about 0.014 of a 4-bit step. The base pack's steps are chosen to
+fit the base's weights, which leaves few of them close to the point where they would round the
+other way. So a small move rarely changed a code, and only 62% of the training arrived. 0.7.2
+rounds with that in mind, and 97% arrives. The format is the same, and older versions open
+these deltas.
+
+| Fine-tune | Delta, 0.7.1 | Delta, 0.7.2 | KL, 0.7.1 | KL, 0.7.2 | Change | KL: 4-bit copy |
+|---|---|---|---|---|---|---|
+| SmolLM2-FT1 | 15.1 MB | 15.8 MB | 0.2831 ± 0.0093 | 0.2309 ± 0.0069 | -18.4% | 0.2255 |
+| my-other-awesome-model | 19.4 MB | 20.9 MB | 0.1681 ± 0.0013 | 0.1637 ± 0.0024 | -2.6% | 0.1587 |
+| QwQ-0.5B-Distilled-SFT | 84.5 MB | 84.8 MB | 0.1814 ± 0.0029 | 0.1771 ± 0.0025 | -2.4% | 0.1743 |
+| SmolLM2-FT-MyDataset-2026 | 1.3 MB | 1.3 MB | 0.3899 ± 0.0011 | 0.3819 ± 0.0013 | -2.1% | 0.3871 |
+| qwen2.5_0.5b_llamafac_130k-stack | 320 MB | 320 MB | 0.0172 ± 0.0009 | 0.0171 ± 0.0010 | -0.6% | 0.0162 |
+| tinyllama-1.1b-chat-v1.0-arena-hh-dpo | 1.6 MB | 1.9 MB | 0.0548 | 0.0552 | +0.7% | 0.0572 |
+| TinyPoliticaLlama-1.1B | 372 MB | 373 MB | 0.0309 | 0.0307 | -0.9% | 0.0314 |
+
+These KL numbers use more questions than the first table (32, or 64 for SmolLM2-FT1), so they
+differ from it. In the first five rows they are also averages. A few codes that round
+differently can move a model's KL by several percent either way, without being better or worse.
+To see past that luck, we made 6 or 8 versions of each delta with slightly shaken rounding; the
+± is how much they differ. The two TinyLlama models and the 4-bit copies were scored once.
+
+- **Clearly better:** SmolLM2-FT1. It is now close to its 4-bit copy.
+- **Slightly better:** my-other-awesome-model and QwQ-0.5B-Distilled-SFT.
+- **No real difference:** the other four. SmolLM2-FT-MyDataset-2026 scores 2% better, but its
+  base alone scores about the same, so that says little.
+
+The single 0.7.2 delta of qwen2.5_0.5b_llamafac_130k-stack in the first table was an unlucky
+one: 0.018, where 0.7.1 had 0.017. On average the two versions are the same there.
+
+The deltas get slightly bigger, because they carry more of the change. The new rounding needs
+the base's original weights. `make` finds them by itself when it knows where the base came
+from; without them, it rounds as before.
 
 ## Before and after 0.7.1
 
@@ -66,10 +103,6 @@ Only the first got better. Nothing in 0.7.1 was meant to help the other two.
   still large.
 - **LittleLamb (93%).** A compressed version of its base, with layers of other sizes. There
   is nothing to take a difference from, so the delta holds the whole model.
-- **SmolLM2-FT1 (KL 0.285 against 0.207).** Its weights moved by about 0.6%, less than the
-  4-bit steps of the base pack. No setting we tried closes the gap below the size of a whole
-  copy: `--method full` matches it at 90 MB, and `--target-size 40MB` was worse than the
-  default (0.321). These settings were tried with 0.7.0.
 
 ## How they were picked
 

@@ -108,25 +108,25 @@ with the default settings:
 
 | Fine-tune | Delta | 4-bit copy | Quality vs the 4-bit copy (KL) |
 |---|---|---|---|
-| [tinyllama-1.1b-chat-v1.0-arena-hh-dpo](https://huggingface.co/NicholasCorrado/tinyllama-1.1b-chat-v1.0-arena-hh-dpo) | 1.6 MB | 654 MB | slightly better (0.050 vs 0.053) |
+| [tinyllama-1.1b-chat-v1.0-arena-hh-dpo](https://huggingface.co/NicholasCorrado/tinyllama-1.1b-chat-v1.0-arena-hh-dpo) | 1.9 MB | 654 MB | same (0.051 vs 0.053) |
 | [Oprius-3.0-1.1B](https://huggingface.co/zzzekryo/Oprius-3.0-1.1B) | 7.9 MB | 656 MB | same (0.048 vs 0.045) |
-| [SmolLM2-FT-MyDataset-2026](https://huggingface.co/wfajri/SmolLM2-FT-MyDataset-2026) | 1.2 MB | 93.5 MB | same (0.370 vs 0.368) |
-| [my-other-awesome-model](https://huggingface.co/qgallouedec/my-other-awesome-model) | 18.9 MB | 358 MB | slightly worse (0.157 vs 0.145) |
+| [SmolLM2-FT-MyDataset-2026](https://huggingface.co/wfajri/SmolLM2-FT-MyDataset-2026) | 1.3 MB | 93.5 MB | same (0.363 vs 0.368) |
+| [my-other-awesome-model](https://huggingface.co/qgallouedec/my-other-awesome-model) | 20.9 MB | 358 MB | same (0.149 vs 0.145) |
 | [SmolLM2-135M-Instruct-pirate-frugl](https://huggingface.co/ambuj1/SmolLM2-135M-Instruct-pirate-frugl) | 8.4 MB | 92.2 MB | slightly better (0.304 vs 0.322) |
-| [SmolLM2-FT1](https://huggingface.co/lgxz/SmolLM2-FT1) | 15.1 MB | 94.8 MB | worse (0.285 vs 0.207) |
-| [QwQ-0.5B-Distilled-SFT](https://huggingface.co/kz919/QwQ-0.5B-Distilled-SFT) | 83.2 MB | 362 MB | same (0.183 vs 0.180) |
-| [TinyPoliticaLlama-1.1B](https://huggingface.co/h4rz3rk4s3/TinyPoliticaLlama-1.1B) | 372 MB | 654 MB | same (0.032 vs 0.033) |
-| [qwen2.5_0.5b_llamafac_130k-stack](https://huggingface.co/ahmedheakl/qwen2.5_0.5b_llamafac_130k-stack) | 320 MB | 439 MB | same (0.017 vs 0.017) |
+| [SmolLM2-FT1](https://huggingface.co/lgxz/SmolLM2-FT1) | 15.8 MB | 94.8 MB | slightly worse (0.226 vs 0.207) |
+| [QwQ-0.5B-Distilled-SFT](https://huggingface.co/kz919/QwQ-0.5B-Distilled-SFT) | 84.8 MB | 362 MB | same (0.180 vs 0.180) |
+| [TinyPoliticaLlama-1.1B](https://huggingface.co/h4rz3rk4s3/TinyPoliticaLlama-1.1B) | 373 MB | 654 MB | same (0.031 vs 0.033) |
+| [qwen2.5_0.5b_llamafac_130k-stack](https://huggingface.co/ahmedheakl/qwen2.5_0.5b_llamafac_130k-stack) | 320 MB | 439 MB | slightly worse (0.018 vs 0.017) |
 | [LittleLamb](https://huggingface.co/MultiverseComputingCAI/LittleLamb) | 206 MB | 222 MB | same (0.127 vs 0.127) |
 
-The middle of the ten is 12% of a 4-bit copy, and seven are under 25%. The more a fine-tune
+The middle of the ten is 13% of a 4-bit copy, and seven are under 25%. The more a fine-tune
 changes, the bigger its delta, and deltapack doesn't help when the layers have other sizes
 than the base's (LittleLamb). KL is the distance from the original fine-tune's answers: lower
 is better, and "same" means within 5%.
 
-Three did badly with version 0.7.0 (SmolLM2-FT1 and the last two), so we measured them again
-with 0.7.1. One got better: qwen2.5_0.5b_llamafac_130k-stack went from 464 to 320 MB, because
-its file holds the same table twice and 0.7.1 stores it once. The other two didn't change.
+We fixed what this test showed. 0.7.1 stores a table that a file holds twice only once:
+qwen2.5_0.5b_llamafac_130k-stack went from 464 to 320 MB. 0.7.2 keeps small changes that
+rounding used to lose: SmolLM2-FT1 went from 0.285 to 0.226, close to its 4-bit copy.
 [How they were picked, and what went wrong](https://github.com/elgntl/deltapack/blob/main/docs/real-finetunes.md).
 
 ### A 7B model, and an image model
@@ -462,7 +462,7 @@ to choose:
 `auto` needs the original weights of the model the delta goes on. When the base pack
 was made from a Hugging Face name, `make` downloads them by itself; otherwise pass
 `--base-weights FOLDER`. Without them `make` uses `grid4`, which always works but
-makes larger deltas.
+makes larger deltas and loses part of very small changes.
 
 ## Advanced
 
