@@ -1,6 +1,6 @@
 # deltapack — Specification v1
 
-The optional [adaptive encoding extension](#11-adaptive-encoding-extension-draft-060rc1) is specified in §11.
+The optional [adaptive encoding extension](#11-adaptive-encoding-extension-06) is specified in §11.
 
 Status: draft v1.10 (2026-12-23): adaptive encoding (§11); merging copies tensors one delta changes and adds sparse layers exactly (§4.6). v1.9: `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
@@ -550,7 +550,7 @@ BitDelta, DeltaZip, Delta-CoMe, ComPEFT, DARE, TIES-merging, task arithmetic,
 Hugging Face Xet storage. Novelty claimed: the shared-grid integer delta,
 the format, integrity model and safe hot-swap — not delta compression itself.
 
-## 11. Adaptive encoding extension (draft, 0.6.0rc1)
+## 11. Adaptive encoding extension (0.6)
 
 MBP1 and MDP1 retain the v1.9 envelope. Existing kinds retain their previous semantics. Unknown kinds must be rejected. An adaptive delta declares `encoder=adaptive-1`. `optimize`, `target_bytes`, `max_error`, `max_kl`, `kl` and `eval_tokens` describe encoder choices or measurements. They have no effect on decoding. Decimal strings represent limits, counts and scores. All offsets below are zero-based. Tensor shapes use the row-major matrix view from §3.1.
 

@@ -7,7 +7,7 @@
 
 See README.md and SPEC.md.
 """
-__version__ = "0.6.0rc1"
+__version__ = "0.6.0"
 
 __all__ = ["collection", "open_collection", "base", "make", "get", "gguf", "info", "load", "merge", "ollama", "open", "packs",
            "pull", "push", "search", "IntegrityError"]

@@ -341,7 +341,7 @@ GPU = [
 {colab_badge("gpu_check.ipynb")}
 
 `dp.load` and `deltapack chat` build the weights straight on the GPU. This notebook
-checks that on a real GPU (Colab's free T4 is enough), with the **0.6 release candidate**:
+checks that on a real GPU (Colab's free T4 is enough):
 
 1. a real model has the same numbers on the GPU as on the CPU,
 2. so does every kind of update a delta can hold, including the new ones in 0.6,
@@ -353,9 +353,7 @@ Use **Runtime → Change runtime type → T4 GPU**, then **Runtime → Run all**
 minutes. The last cell prints a short report; please paste it into a GitHub issue or send
 it to the author.
 """),
-    # A version that names a release candidate lets pip install it, and only it: --pre would
-    # also allow pre-releases of PyTorch and the other packages.
-    code(install(version="0.6.0rc1")),
+    code(install(version="0.6.0")),
     code('''# @title 1 · Models { display-mode: "form" }
 base_model = "Qwen/Qwen2.5-0.5B-Instruct"  # @param {type:"string"}
 fine_tune = "huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3"  # @param {type:"string"}
