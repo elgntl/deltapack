@@ -23,6 +23,6 @@ jobs:
           python-version: ${{ matrix.python }}
       - if: matrix.torch
         run: pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - run: pip install -e ".[test,sign${{ matrix.torch && ',torch' || '' }}]"
+      - run: pip install -e ".[test,sign${{ matrix.torch && ',torch,gguf' || '' }}]"
       - run: python -m pytest -q
       - run: deltapack doctor

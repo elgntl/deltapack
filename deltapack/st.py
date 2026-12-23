@@ -93,6 +93,10 @@ class SafeFile:
     def names(self):
         return list(self.entries)
 
+    def close(self):
+        """Drop this object's memory map (views from get() keep it until they go)."""
+        self._mm = None
+
     def get(self, name: str) -> TensorRef:
         dt, shape, a, b = self.entries[name]
         view = self._mm[self._base + a: self._base + b].view(_NP[dt]).reshape(shape)
@@ -101,6 +105,17 @@ class SafeFile:
     def get_bytes(self, name: str) -> bytes:
         dt, shape, a, b = self.entries[name]
         return bytes(self._mm[self._base + a: self._base + b])
+
+
+_OPEN_WRITERS: dict = {}     # path -> Writer not yet closed (see abort_open)
+
+
+def abort_open(path: str) -> None:
+    """Close and delete the temp file of an unfinished Writer for `path` (Windows
+    can't delete a file that is still open)."""
+    w = _OPEN_WRITERS.get(os.path.abspath(path))
+    if w is not None:
+        w.abort()
 
 
 class Writer:
@@ -114,6 +129,7 @@ class Writer:
         self._tmp_data = path + ".data.tmp"
         self._f = open(self._tmp_data, "wb")
         self._header, self._off = {}, 0
+        _OPEN_WRITERS[os.path.abspath(path)] = self
 
     def __setitem__(self, name, value):
         dt, shape, data = value if isinstance(value, tuple) else (
@@ -150,8 +166,10 @@ class Writer:
             f.flush()
             os.fsync(f.fileno())
         os.replace(self._tmp_data, self.path)  # atomic publish
+        _OPEN_WRITERS.pop(os.path.abspath(self.path), None)
 
     def abort(self):
+        _OPEN_WRITERS.pop(os.path.abspath(self.path), None)
         self._f.close()
         for p in (self._tmp_data, self.path + ".tmp"):
             if os.path.exists(p):
@@ -164,29 +182,26 @@ def _header_bytes(header) -> bytes:
     return struct.pack("<Q", len(hb)) + hb
 
 
-def _assemble(path, header, data_path=None, data_src=None):
-    tmp = path + ".tmp"
-    with open(tmp, "wb") as f:
-        f.write(_header_bytes(header))
-        src = open(data_path, "rb") if data_path else data_src
-        try:
-            while chunk := src.read(1 << 24):
-                f.write(chunk)
-        finally:
-            if data_path:
-                src.close()
-    os.replace(tmp, path)  # atomic publish
-
-
 def rewrite_metadata(path: str, updates: dict):
-    """Add/replace __metadata__ keys; tensor bytes are copied unchanged."""
+    """Add/replace __metadata__ keys; tensor bytes are copied unchanged. The
+    file must not be open elsewhere in this process on Windows."""
     sf = SafeFile(path)
     header = {n: {"dtype": dt, "shape": list(sh), "data_offsets": [a, b]}
               for n, (dt, sh, a, b) in sf.entries.items()}
     header["__metadata__"] = {**sf.metadata, **{k: str(v) for k, v in updates.items()}}
-    with open(path, "rb") as src:
-        src.seek(sf._base)
-        _assemble(path, header, data_src=src)
+    start = sf._base
+    sf.close()
+    del sf
+    if os.name == "nt":
+        import gc
+        gc.collect()               # drop views of the file still waiting in cycles
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f, open(path, "rb") as src:
+        f.write(_header_bytes(header))
+        src.seek(start)
+        while chunk := src.read(1 << 24):
+            f.write(chunk)
+    os.replace(tmp, path)  # atomic publish
 
 
 def write(path: str, tensors: dict, metadata: dict | None = None):

@@ -92,9 +92,11 @@ def stack(tmp_path_factory):
 def test_mutated_chains_fail_cleanly(stack, which, tmp_path):
     rng = np.random.default_rng(7 if which == "stacked" else 8)
     src = open(stack[which], "rb").read()
-    bad, out = str(tmp_path / "bad"), str(tmp_path / "out.mbp")
-    for _ in range(int(os.environ.get("FUZZ_ITERS", "60"))):
-        open(bad, "wb").write(_mutate(src, rng))
+    out = str(tmp_path / "out.mbp")
+    for i in range(int(os.environ.get("FUZZ_ITERS", "60"))):
+        bad = str(tmp_path / f"bad{i}")    # a new file: Windows can't rewrite one still mapped
+        with open(bad, "wb") as f:
+            f.write(_mutate(src, rng))
         try:
             if which == "stacked":
                 p = P.Pack(bad)

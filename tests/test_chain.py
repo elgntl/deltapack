@@ -130,6 +130,7 @@ def test_stack_layer_order_is_hashed(chain):
     P.write_view(P.open_chain(base, str(t / "d1.mdp"), str(t / "d2.mdp")), str(t / "A.mbp"))
     f = st.SafeFile(str(t / "A.mbp"))
     tensors = json.loads(f.metadata["tensors"])
+    f.close()
     name = next(n for n, e in tensors.items() if e["kind"] == "q4g+stack")
     tensors[name]["layers"].reverse()
     st.rewrite_metadata(str(t / "A.mbp"), {"tensors": json.dumps(tensors)})

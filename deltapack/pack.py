@@ -44,6 +44,7 @@ def _cleanup_on_error(fn):
         try:
             return fn(*args, **kw)
         except BaseException:
+            st.abort_open(out)
             for p in (out + ".data.tmp", out + ".tmp"):
                 if os.path.exists(p):
                     os.remove(p)
