@@ -48,6 +48,9 @@ class Candidate:
     loss: float
     error: float
     cost: int = 0
+    lost: float = 0.       # share of the edit's energy that doesn't arrive, can exceed 1
+    edit: float = 0.       # the edit's energy
+    keeps: bool = True     # carries the edit well enough, see _mark_keepers
 
     def estimate(self, name):
         # Include stream names, offset fields and escaped JSON. Final allocation
@@ -219,10 +222,11 @@ def choices(parent, name, t, src, out8, opt, method, h, budget, exact, equal):
         err = energy(actual - w, h)
         # Prefer preserving real small changes over rounding them to zero.
         lost = energy((actual - previous) - d, h) if d is not None else 0.
-        return (err + min(lost, delta_energy) if d is not None else err,
-                math.sqrt(err / baseline))
+        return dict(loss=err + min(lost, delta_energy), error=math.sqrt(err / baseline),
+                    lost=lost / delta_energy if delta_energy else 0., edit=delta_energy)
 
-    full.loss, full.error = score(independent)
+    fresh = score(independent)
+    full = Candidate(full.entry, full.blobs, **fresh)
     del independent
     # A full copy that collapses back to the parent cannot carry the update.
     # Keep it only as a fallback when no useful encoding fits the rank cap.
@@ -233,7 +237,7 @@ def choices(parent, name, t, src, out8, opt, method, h, budget, exact, equal):
         groups = np.any((qb != q).reshape(len(q), -1, g), axis=2) | (sb.view("u2") != s.view("u2"))
         if not groups.any():
             if not delta_energy or method != "auto-v2":
-                yield Candidate(dict(kind="same", sha256_out=pe["sha256"]), {}, full.loss, full.error)
+                yield Candidate(dict(kind="same", sha256_out=pe["sha256"]), {}, **fresh)
         else:
             for kind, changed in (("replace_rows", groups.any(axis=1)), ("sparse_blocks", groups)):
                 if method not in ("auto-v2", kind):
@@ -242,7 +246,7 @@ def choices(parent, name, t, src, out8, opt, method, h, budget, exact, equal):
                     continue
                 pos = np.flatnonzero(changed)
                 entry, payload = _indexed(kind, shape, bits, q, s, g, dg, pos)
-                yield Candidate(entry, payload, full.loss, full.error)
+                yield Candidate(entry, payload, **fresh)
         if method != "auto-v2":
             return
     if method == "append_rows" or (not plain and method in X.INDEXED):
@@ -265,15 +269,15 @@ def choices(parent, name, t, src, out8, opt, method, h, budget, exact, equal):
             qf, sf = Q.grid_apply(qb, sb, streams, g)
             out = Q.digest_q4g(shape, qf, sf, g)
         actual = Q.dequant(qf, sf, g).astype(np.float32)
-        loss, error = score(actual)
+        scores = score(actual)
         if out == pe["sha256"]:
             if not delta_energy or bits == 8:
-                yield Candidate(dict(kind="same", sha256_out=out), {}, loss, error)
+                yield Candidate(dict(kind="same", sha256_out=out), {}, **scores)
         else:
             entry = dict(kind=f"grid{bits}", shape=shape, sha256_out=out,
                          payload_sha256=M.stream_hash(streams))
             have_grid = True
-            yield Candidate(entry, streams, loss, error)
+            yield Candidate(entry, streams, **scores)
         del qf, sf, actual, streams
     if bits != 4 or d is None or not delta_energy:
         if method in X.RESIDUAL and bits == 4 and not delta_energy:
@@ -283,7 +287,7 @@ def choices(parent, name, t, src, out8, opt, method, h, budget, exact, equal):
         if method in X.RESIDUAL:
             raise ValueError(f"{name}: adapter stack is full")
         if erased and not have_grid:
-            yield Candidate(dict(kind="same", sha256_out=dg), {}, full.loss, full.error)
+            yield Candidate(dict(kind="same", sha256_out=dg), {}, **fresh)
         return
     base = previous if plain else Q.dequant(qb, sb, g).astype(np.float32) + parent.delta_f32(name)
     have_adapter = False
@@ -293,18 +297,24 @@ def choices(parent, name, t, src, out8, opt, method, h, budget, exact, equal):
         actual = (base + update).astype(np.float16).astype(np.float32)
         if not np.isfinite(actual).all():
             continue
-        loss, error = score(actual)
+        scores = score(actual)
+        lost = energy(update - d, h) / delta_energy
         # Without an explicit budget the energy target is a floor for adapters.
-        if (method == "auto-v2" and not budget and
-                energy(update - d, h) > (1 - opt.energy + 1e-6) * delta_energy and not opt.absorb):
+        if method == "auto-v2" and not budget and lost > _floor(opt) and not opt.absorb:
             continue
+        if opt.absorb:
+            # The update also undoes some of the base's rounding error, so it moves more
+            # than the edit. Look only along the edit's own direction.
+            arrived = (energy(update, h) / delta_energy + 1 - lost) / 2
+            lost = (1 - arrived) ** 2
+        scores["lost"] = lost
         entry = dict(kind=kind, shape=shape, streams=sorted(streams), delta_meta=meta,
                      payload_sha256=M.stream_hash(streams),
                      sha256_out=M.digest_unmerged(kind, pe["sha256"], streams, meta))
         have_adapter = True
-        yield Candidate(entry, {"d::" + k: v for k, v in streams.items()}, loss, error)
+        yield Candidate(entry, {"d::" + k: v for k, v in streams.items()}, **scores)
     if erased and not (have_adapter or have_grid) and method == "auto-v2":
-        yield Candidate(dict(kind="same", sha256_out=dg), {}, full.loss, full.error)
+        yield Candidate(dict(kind="same", sha256_out=dg), {}, **fresh)
 
 
 def _files(parent, target):
@@ -361,8 +371,8 @@ def _serialize(fixed, selected, files, spool, dest=None):
 
 
 def _allocate(bank, size_of, limit, goal):
-    # Start at the smallest representation. Upgrade by marginal reduction in
-    # squared error per byte. Each selected representation is a valid pack.
+    # Start at the smallest representation. Each selected representation is a valid pack.
+    # Pay for the edits themselves first, then lower the remaining error.
     plan = {n: row[0] for n, row in bank.items()}
     if limit is None:
         if goal == "quality":
@@ -372,26 +382,34 @@ def _allocate(bank, size_of, limit, goal):
     if initial > limit:
         raise ConstraintError(f"target size {limit:,} bytes too small for the smallest plan "
                          f"found ({initial:,} bytes including files and metadata)")
-    if goal == "size":
-        return plan
+    _upgrade(plan, bank, size_of, limit, lambda c: min(1., c.lost) * c.edit,
+             lambda cur, alt: alt.keeps and not cur.keeps)
+    if goal == "quality":
+        _upgrade(plan, bank, size_of, limit, lambda c: c.loss,
+                 lambda cur, alt: alt.keeps or not cur.keeps)
+    return plan
+
+
+def _upgrade(plan, bank, size_of, limit, value, allowed):
+    """Improve `plan` in place while it fits, by marginal reduction in `value` per byte."""
     import heapq
     heap = []
 
     def push(n):
         cur = plan[n]
         for j, alt in enumerate(bank[n]):
-            if alt.loss < cur.loss and alt.cost >= cur.cost:
-                gain = (cur.loss - alt.loss) / max(1, alt.cost - cur.cost)
+            if value(alt) < value(cur) and alt.cost >= cur.cost and allowed(cur, alt):
+                gain = (value(cur) - value(alt)) / max(1, alt.cost - cur.cost)
                 heapq.heappush(heap, (-gain, n, j, cur.cost))
     for n in bank:
         push(n)
-    current = initial
+    current = size_of(plan)
     history = []
     while heap:
         _, n, j, old = heapq.heappop(heap)
         prev = plan[n]
         alt = bank[n][j]
-        if prev.cost != old or alt.loss >= prev.loss:
+        if prev.cost != old or value(alt) >= value(prev):
             continue
         delta = alt.cost - prev.cost
         if current + delta > limit + 256:
@@ -410,12 +428,35 @@ def _allocate(bank, size_of, limit, goal):
     while size_of(plan) > limit:
         n, prev = history.pop()
         plan[n] = prev
-    return plan
 
 
-def _filter(name, candidates, method, max_error, constrained):
-    row = [c.estimate(name) for c in candidates if math.isfinite(c.loss)
-           and (max_error is None or c.error <= max_error)]
+def _floor(opt):
+    """Share of an edit's energy that an update meant to carry all of it may lose."""
+    return 1 - opt.energy + 1e-6
+
+
+def _mark_keepers(row, opt):
+    """Mark the candidates that carry the edit. A small edit is far below 4-bit rounding
+    error, so the weight error can't show whether it arrives. The measure is what `auto`
+    sends: a low-rank update where one reaches the energy target, else new codes. If the
+    codes lose the edit and an update that keeps it takes at most twice the bytes, only
+    such updates qualify."""
+    exact = [c for c in row if c.lost <= _floor(opt)]
+    codes = [c for c in row if c.entry["kind"] in ("grid4", "grid8")]
+    auto = min(codes or row, key=lambda c: c.cost)
+    if any(c.entry["kind"] == "lowrank" or c.cost <= 2 * auto.cost for c in exact):
+        most = _floor(opt)
+    else:
+        most = max(_floor(opt), 1.10 * auto.lost)
+    for c in row:
+        c.keeps = c.lost <= most
+
+
+def _filter(name, candidates, method, max_error, constrained, limited, opt):
+    row = [c.estimate(name) for c in candidates if math.isfinite(c.loss)]
+    if method == "auto-v2" and row:
+        _mark_keepers(row, opt)
+    row = [c for c in row if max_error is None or c.error <= max_error]
     if not row:
         raise ConstraintError(f"{name}: no encoding satisfies the requested error limit")
     if method == "auto-v2" and not constrained and max_error is None:
@@ -423,13 +464,18 @@ def _filter(name, candidates, method, max_error, constrained):
         bound = next((c.error for c in row if c.entry["kind"] in ("q4g", "q8g")), None)
         if bound is not None:
             row = [c for c in row if c.error <= bound * 1.10 + 1e-7]
+    if not limited:
+        row = [c for c in row if c.keeps] or row
     if method == "lowrank+sparse" and any(c.entry["kind"] == method for c in row):
         return [min((c for c in row if c.entry["kind"] == method), key=lambda c: c.loss)]
     row.sort(key=lambda c: (c.cost, c.loss))
-    best = []
+    best, loss = [], math.inf
     for c in row:
-        if not best or c.loss < best[-1].loss:
+        # Under a size limit the cheapest encoding may lose the edit: also keep the
+        # cheapest one that carries it, even if its weight error is a little higher.
+        if c.loss < loss or (c.keeps and not any(b.keeps for b in best)):
             best.append(c)
+            loss = min(loss, c.loss)
     return best
 
 
@@ -588,8 +634,9 @@ def build(base_pack, ft_path, out, target_id, parent_id, method, base_weights,
             else:
                 opts = choices(parent, name, t, src[name].get(name) if name in src else None,
                                out8, opt, method, (hess or {}).get(name), limit is not None, exact, equal)
-                row = _filter(name, opts, method, max_error, limit is not None or goal == "quality")
-            if goal == "size" and max_kl is None:
+                row = _filter(name, opts, method, max_error, limit is not None or goal == "quality",
+                              limit is not None, opt)
+            if goal == "size" and max_kl is None and limit is None:
                 row = row[:1]
             elif ceiling is not None:
                 # Avoid spooling a multi-GB raw tensor into a small-budget run.

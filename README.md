@@ -206,8 +206,8 @@ deltapack make base.mbp ./fine-tune --target-size 50MB
 deltapack make base.mbp ./fine-tune --max-kl 0.2 --eval-text prompts.txt
 ```
 
-- **`--target-size`** is a hard limit on the file. `make` uses the space where it
-  helps most.
+- **`--target-size`** is a hard limit on the file. `make` saves the fine-tune's changes
+  first, then uses the space where it helps most.
 - **`--max-kl`** runs both models on your prompts (one per line) and writes the delta only
   if their answers stay that close. 0 is identical. A 4-bit copy always differs a little:
   on Qwen2.5-0.5B, the 411 KB abliterated delta scores 0.13 on four short questions. A
