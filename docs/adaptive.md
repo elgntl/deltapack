@@ -69,7 +69,7 @@ The first five new method names, plus `full`, can also be requested directly. A 
 
 ### Hybrid updates on real fine-tunes
 
-`lowrank+sparse` saves 74% on the synthetic benchmark below, but such changes are rare in practice. We sampled four weight matrices from each of 518 public fine-tunes of Qwen2.5, Qwen3, SmolLM2 and TinyLlama models. In 14 of them at least one matrix had a mostly low-rank change with a few large exceptions. We then encoded the three most mixed ones, plus three more with a clear change, with and without hybrid. The sizes cover the changed weight matrices only.
+`lowrank+sparse` saves 74% on the synthetic benchmark below, but such changes are rare in practice. We sampled four weight matrices from each of 518 public fine-tunes of Qwen2.5, Qwen3, SmolLM2 and TinyLlama models. In 14 of them at least one matrix had a mostly low-rank change with a few large exceptions. We then encoded the three most mixed ones, plus three more with a clear change, with and without hybrid. The second and third in the table are almost identical to their base models. The sizes cover the changed weights only, compressed with zlib.
 
 | Fine-tune | With hybrid (as shipped) | With a wider search |
 | --- | ---: | ---: |
@@ -80,7 +80,7 @@ The first five new method names, plus `full`, can also be requested directly. A 
 | Macromrit/SmolLM2-135M-GRPO-Trained-For-Reasoning | same | less than 0.1% smaller |
 | Corianas/Smol_thinker360_16bit | same | 1.6% smaller |
 
-The wider search tried six densities from 0.01% to 1% at up to five ranks, on a sample of the layers for the larger models. For the first model, 99 MB of the 131 MB delta is a resized vocabulary and the tokenizer, so even 21.5% would save about 5% of the file. Hybrid therefore stays part of the optional `auto-v2`.
+The wider search tried six densities from 0.01% to 1% at up to five ranks, on a sample of the layers for the larger models. The TinyLlama model was sampled in both columns. For the first model, 99 MB of the 131 MB delta is a resized vocabulary and the tokenizer, so even 21.5% would save about 5% of the file. Hybrid therefore stays part of the optional `auto-v2`.
 
 ## Build a collection
 
