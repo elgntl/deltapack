@@ -279,14 +279,16 @@ def test_mutated_patches_fail_cleanly(base):
     at = good.index(f.get_bytes(F.PREFIX + "tokenizer.json"), n)
     about = good.index(b'\\"payload_sha256\\"', good.index(b'"files": "' if b'"files": "' in good
                                                                else b'"files":"'))
-    bad, survived = str(t / "bad.mdp"), 0
+    survived = 0
     for i in range(int(os.environ.get("FUZZ_ITERS", "60")) * 3):
         data = bytearray(_mutate(good, rng) if i % 3 == 0 else good)
         if i % 3 == 1:                                   # the patch's own metadata
             data[about + int(rng.integers(-60, 260))] = int(rng.integers(32, 127))
         elif i % 3 == 2:                                 # the patch itself
             data[at + int(rng.integers(stored(d, "tokenizer.json")))] ^= 1 << int(rng.integers(8))
-        open(bad, "wb").write(bytes(data))
+        bad = str(t / f"bad{i}.mdp")                     # Windows can't rewrite an open pack
+        with open(bad, "wb") as out:
+            out.write(bytes(data))
         try:
             v = P.Applied(b, bad)
             v.verify()
