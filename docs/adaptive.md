@@ -61,11 +61,26 @@ The first five new method names, plus `full`, can also be requested directly. A 
 
 - Supply the **immediate parent's original weights** with `--base-weights`, including when using `--on`. Without the flag they are found by name, as for `auto`, and a note says so when they can't be. Source hashes are checked when available (packs made with 0.5.1 or later). If an inferred source has changed, automatic selection continues with the available quantized choices. Incorrect explicitly supplied weights fail.
 - `--optimize size` is the default without a cap. With both, spare bytes are used only to keep edits. In the unconstrained search it aims to keep adapters within the update energy tolerance and limits relative error to approximately 1.1 times a fresh quantized copy's error when that candidate exists. The existing `auto` method can deliver a smaller or more accurate result on some inputs.
-- A small edit is far below 4-bit rounding error, so a tensor's overall error can't show whether the edit arrived. The encoder therefore measures the edit separately. It keeps at least about as much of it as `auto` does, and uses an update that carries all of it (within `--energy`) when that takes at most twice the bytes of new 4-bit codes. With a cap too small for every edit, the ones that fit are kept. A very small change to every weight can still be lost, as with `auto`: an exact update would cost several times more.
+- A small edit is far below 4-bit rounding error, so a tensor's overall error can't show whether the edit arrived. The encoder therefore measures the edit separately. It keeps at least about as much of it as `auto` does, and uses an update that carries all of it (within `--energy`) when that takes at most twice the bytes of new 4-bit codes. With a cap too small for every edit, the ones that fit are kept. A very small change to every weight arrives only in part, as with `auto` (about three quarters of it in one reinforcement-learned model we measured): an exact update would cost several times more.
 - `--optimize quality` is the default with a cap. The planner starts with the smallest candidate per tensor. It pays for the edits themselves first (see below), then spends spare bytes on the largest estimated error reduction per added byte. It can keep original raw tensors. Without a cap this can approach full checkpoint size. The proxy combines squared reconstruction error with a penalty for losing updates. Supplying `--calib FILE` uses activation statistics from `deltapack calibrate` to weight the error and guide rounding.
 - `--max-error 0.10` bounds each tensor's relative RMS error against its target, including inherited tensors. With calibration the ratio is measured in activation-weighted output space. `--max-rank`, `--energy` and `--outliers` control the search. Hybrid fitting also tries a trimmed SVD when a few entries dominate.
 - Candidate ranking uses actual payload lengths plus an estimate of the per-tensor header. The final file uses exact serialized lengths, followed by a physical size check and a verified reconstruction. The greedy search can miss a feasible or better plan. A failed gate or insufficient budget leaves the requested destination untouched.
 - Search can require several copies of the largest tensor in memory. Non-dominated alternatives use temporary storage beside the output. Allow extra space for the candidate streams and the final file. Use `--codec zlib` for faster trials.
+
+### Hybrid updates on real fine-tunes
+
+`lowrank+sparse` saves 74% on the synthetic benchmark below, but such changes are rare in practice. We sampled four weight matrices from each of 518 public fine-tunes of Qwen2.5, Qwen3, SmolLM2 and TinyLlama models. In 14 of them at least one matrix had a mostly low-rank change with a few large exceptions. We then encoded the three most mixed ones, plus three more with a clear change, with and without hybrid. The sizes cover the changed weight matrices only.
+
+| Fine-tune | With hybrid (as shipped) | With a wider search |
+| --- | ---: | ---: |
+| farbodtavakkoli/OTel-Reranker-0.6B | 9.0% larger, keeps more of the change | 21.5% smaller, 0.1% larger when it must keep 99% |
+| TheBlueObserver/SmolLM2-360M-Instruct-MLX | same | same |
+| howkewlisthat/axsy-tinyllama | same | 0.3% smaller |
+| danew87/SmolLM2-135M-Arithmetic-DPO | 0.1% smaller | 0.1% smaller |
+| Macromrit/SmolLM2-135M-GRPO-Trained-For-Reasoning | same | less than 0.1% smaller |
+| Corianas/Smol_thinker360_16bit | same | 1.6% smaller |
+
+The wider search tried six densities from 0.01% to 1% at up to five ranks, on a sample of the layers for the larger models. For the first model, 99 MB of the 131 MB delta is a resized vocabulary and the tokenizer, so even 21.5% would save about 5% of the file. Hybrid therefore stays part of the optional `auto-v2`.
 
 ## Build a collection
 
