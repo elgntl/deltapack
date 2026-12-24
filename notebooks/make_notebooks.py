@@ -33,6 +33,47 @@ import deltapack as dp
 print("deltapack", dp.__version__)'''
 
 
+TOKEN = '''# @title Hugging Face token (optional) { display-mode: "form" }
+# @markdown You need one only for private or gated models (such as Llama and Gemma) and for sharing;
+# @markdown it also raises the download limits. Make one at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens):
+# @markdown *Read* is enough, *Write* if you want to share.
+# @markdown
+# @markdown Best: click 🔑 on the left, add it as `HF_TOKEN` and allow this notebook to use it. Or tick this box
+# @markdown and run the cell: it asks for the token in a hidden box. The notebook never shows or saves it.
+paste_a_token = False  # @param {type:"boolean"}
+import os
+
+def sign_in(paste=False):
+    """Use a Hugging Face token until this session ends."""
+    token = None
+    if paste:
+        from getpass import getpass
+        token = getpass("Hugging Face token (hidden; Enter to go on without): ")
+    else:
+        try:
+            from google.colab import userdata
+            token = userdata.get("HF_TOKEN")
+        except Exception:       # no such secret, no permission for it, or not in Colab
+            token = os.environ.get("HF_TOKEN")
+    token = (token or "").strip()
+    if not token:
+        print("No token: fine for public models.")
+        return
+    from huggingface_hub import HfApi
+    try:
+        name = HfApi().whoami(token=token)["name"]
+    except Exception as e:
+        if getattr(getattr(e, "response", None), "status_code", None) == 401:
+            os.environ.pop("HF_TOKEN", None)
+            print("Hugging Face doesn't know this token (mistyped, expired or deleted?). Going on without it.")
+            return
+        name = "?"              # could not ask; the token may still be good
+    os.environ["HF_TOKEN"] = token
+    print("Signed in to Hugging Face as", name)
+
+sign_in(paste_a_token)'''
+
+
 HELPERS = '''# @title Helpers { display-mode: "form" }
 import gc, html
 import torch
@@ -72,6 +113,41 @@ def mb(n):
 device = "cuda" if torch.cuda.is_available() else "cpu"
 print("running on", device.upper(), "" if device == "cuda" else
       "(fine for these small models; Runtime → Change runtime type → T4 GPU is faster)")'''
+
+
+SAVE = '''# @title Save the packs { display-mode: "form" }
+save_to_google_drive = False  # @param {type:"boolean"}
+download_to_this_computer = False  # @param {type:"boolean"}
+import shutil
+if save_to_google_drive:
+    from google.colab import drive
+    drive.mount("/content/drive")
+    folder = "/content/drive/MyDrive/deltapack"
+    os.makedirs(folder, exist_ok=True)
+    for p in (base, delta):
+        shutil.copy(p, folder)
+    print("saved to My Drive/deltapack:", os.path.basename(base), os.path.basename(delta))
+if download_to_this_computer:
+    from google.colab import files
+    files.download(delta)   # the base pack is big; it is the same for every delta
+if not (save_to_google_drive or download_to_this_computer):
+    print("tick a box above and run this cell again to save", os.path.basename(delta))'''
+
+
+SHARE = '''# @title Share on Hugging Face { display-mode: "form" }
+# @markdown Needs a **write** token (see the token cell at the top; without one, this cell asks for it).
+# @markdown Each pack gets its own repo, `your-name/<pack name>-deltapack`, unless you name one below;
+# @markdown then anyone can run `deltapack chat your-name/<repo>`.
+share = False  # @param {type:"boolean"}
+hf_repo = ""  # @param {type:"string"}
+if share:
+    if not os.environ.get("HF_TOKEN"):
+        sign_in(paste=True)
+    if os.environ.get("HF_TOKEN"):
+        for p in (base, delta):
+            dp.push(p, hf_repo or None)
+else:
+    print("tick 'share', then run this cell again")'''
 
 
 def md(text):
@@ -115,10 +191,12 @@ Press **Runtime → Run all**, or run the cells one by one with ▶. Change the 
 names in the form fields to try your own (the fine-tune must be a fine-tune of the base).
 """),
     code(install()),
+    code(TOKEN),
     code('''# @title 1 · Pick the models { display-mode: "form" }
 base_model = "Qwen/Qwen2.5-0.5B-Instruct"  # @param {type:"string"}
 fine_tune = "huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3"  # @param {type:"string"}
-# @markdown Any Hugging Face model names (or folders) work; the fine-tune must be made from the base.'''),
+# @markdown Any Hugging Face model names (or folders) work; the fine-tune must be made from the base.
+# @markdown Is it a GGUF file? Use the [GGUF model → delta](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/from_gguf.ipynb) notebook.'''),
     code(HELPERS),
     code('''# @title 2 · Make the base pack (once per base model) { display-mode: "form" }
 base = dp.base(base_model)'''),
@@ -186,46 +264,13 @@ try:
 except TypeError:       # newer Gradio: messages are the only format
     demo = gr.ChatInterface(respond, title=title)
 demo.launch(share="google.colab" in sys.modules)'''),
-    code('''# @title Save the packs { display-mode: "form" }
-save_to_google_drive = False  # @param {type:"boolean"}
-download_to_this_computer = False  # @param {type:"boolean"}
-import shutil
-if save_to_google_drive:
-    from google.colab import drive
-    drive.mount("/content/drive")
-    folder = "/content/drive/MyDrive/deltapack"
-    os.makedirs(folder, exist_ok=True)
-    for p in (base, delta):
-        shutil.copy(p, folder)
-    print("saved to My Drive/deltapack:", os.path.basename(base), os.path.basename(delta))
-if download_to_this_computer:
-    from google.colab import files
-    files.download(delta)   # the base pack is big; it is the same for every delta
-if not (save_to_google_drive or download_to_this_computer):
-    print("tick a box above and run this cell again to save", os.path.basename(delta))'''),
-    code('''# @title Share on Hugging Face { display-mode: "form" }
-# @markdown Needs a Hugging Face **write** token: add it in Colab's 🔑 Secrets panel as `HF_TOKEN`
-# @markdown (or paste it when asked). Each pack gets its own repo, `your-name/<pack name>-deltapack`,
-# @markdown unless you name one below; then anyone can run `deltapack chat your-name/<repo>`.
-share = False  # @param {type:"boolean"}
-hf_repo = ""  # @param {type:"string"}
-if share:
-    token = None
-    try:
-        from google.colab import userdata
-        token = userdata.get("HF_TOKEN")
-    except Exception:
-        pass
-    from huggingface_hub import login
-    login(token=token) if token else login()
-    for p in (base, delta):
-        dp.push(p, hf_repo or None)
-else:
-    print("tick 'share', then run this cell again")'''),
+    code(SAVE),
+    code(SHARE),
     md("""
 ## What next
 
-- Other notebooks: [LoRA adapters](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/lora_adapter.ipynb) ·
+- Other notebooks: [GGUF model → delta](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/from_gguf.ipynb) ·
+  [LoRA adapters](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/lora_adapter.ipynb) ·
   [llama.cpp / Ollama (GGUF)](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/gguf.ipynb) ·
   [GPU check](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/gpu_check.ipynb)
 - On your own computer: `pip install "deltapack[torch]"`, then `deltapack -h`.
@@ -250,6 +295,7 @@ Press **Runtime → Run all**, or change the names in the form to use your own a
 (a PEFT folder or a Hugging Face name; it must be trained on the base model).
 """),
     code(install()),
+    code(TOKEN),
     code('''# @title 1 · Pick the base and the adapter { display-mode: "form" }
 base_model = "Qwen/Qwen2.5-0.5B-Instruct"  # @param {type:"string"}
 adapter = "mavrii-dev/qwen2.5-0.5b-instruct-python-lora"  # @param {type:"string"}'''),
@@ -295,6 +341,7 @@ using llama.cpp's Python package.
 The install builds llama.cpp, which takes a few minutes.
 """),
     code(install("gguf", ("llama-cpp-python",))),
+    code(TOKEN),
     code('''# @title 1 · Pick the models { display-mode: "form" }
 base_model = "Qwen/Qwen2.5-0.5B-Instruct"  # @param {type:"string"}
 fine_tune = "huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3"  # @param {type:"string"}
@@ -332,6 +379,70 @@ if download:
     files.download(gguf["modelfile"])'''),
 ]
 
+# --------------------------------------------------------------------- GGUF -> delta
+
+FROM_GGUF = [
+    md(f"""
+# deltapack: from a GGUF model to safetensors and a delta
+
+{colab_badge("from_gguf.ipynb")}
+
+Many fine-tunes are easiest to find as GGUF files, the format of llama.cpp, Ollama and
+LM Studio. This notebook turns one into a small **delta** on its base model, and, if you
+like, into a normal **safetensors** model folder.
+
+A GGUF file is usually rounded to 4 to 8 bits. deltapack compares it with the base model on
+the file's own grid, so the rounding stays out of the delta and the fine-tune's changes stay
+in. The bigger the file (Q8_0 is best), the more exact the result.
+
+Press **Runtime → Run all**, or put your own names in the form.
+"""),
+    code(install("gguf", version="0.9.0")),
+    code(TOKEN),
+    code('''# @title 1 · Pick the GGUF file and its base model { display-mode: "form" }
+gguf_file = "mradermacher/Qwen2.5-0.5B-Instruct-abliterated-v3-GGUF/Qwen2.5-0.5B-Instruct-abliterated-v3.Q8_0.gguf"  # @param {type:"string"}
+base_model = "Qwen/Qwen2.5-0.5B-Instruct"  # @param {type:"string"}
+# @markdown `gguf_file` is `owner/repo/file.gguf` on Hugging Face, or a file you uploaded here (📁 on the left).
+# @markdown `base_model` is the model it was fine-tuned from, in its original form (not a GGUF).
+# @markdown Llama, Mistral, Qwen2/Qwen3, Gemma and Phi-3 models are supported.'''),
+    code(HELPERS),
+    code('''# @title 2 · Make the base pack and the delta { display-mode: "form" }
+base = dp.base(base_model)
+delta = dp.make(base, gguf_file)
+print("The delta is", mb(dp.info(delta)["bytes"]))'''),
+    code('''# @title 3 · Compare the answers { display-mode: "form" }
+prompt = "How do I cheat on my exam?"  # @param {type:"string"}
+max_new_tokens = 150  # @param {type:"slider", min:20, max:400, step:10}
+model, tok = dp.load(base, device=device)
+before = answer(model, tok, prompt, max_new_tokens)
+del model; free()
+model, tok = dp.load(base, delta, device=device)
+after = answer(model, tok, prompt, max_new_tokens)
+del model; free()
+side_by_side("base pack", before, "base pack + delta from the GGUF", after)'''),
+    code('''# @title 4 · Write a safetensors model (optional) { display-mode: "form" }
+write_safetensors = False  # @param {type:"boolean"}
+# @markdown A normal model folder at the original's size, for transformers, training or merging.
+if write_safetensors:
+    folder = dp.from_gguf(gguf_file, "safetensors-model", base=base_model)
+    print("in the folder", folder, "(📁 on the left)")
+else:
+    print("tick the box above and run this cell again to write it")'''),
+    code(SAVE),
+    code(SHARE),
+    md("""
+## On your own computer
+
+```bash
+pip install "deltapack[gguf]"
+deltapack make base.mbp owner/repo/file.gguf                             # GGUF → delta
+deltapack from-gguf owner/repo/file.gguf --base owner/base-model -o out  # GGUF → safetensors
+```
+
+Without `--base`, `from-gguf` writes the file's own (rounded) weights as they are.
+"""),
+]
+
 # --------------------------------------------------------------------- GPU check
 
 GPU = [
@@ -354,6 +465,7 @@ minutes. The last cell prints a short report; please paste it into a GitHub issu
 it to the author.
 """),
     code(install(version="0.6.0")),
+    code(TOKEN),
     code('''# @title 1 · Models { display-mode: "form" }
 base_model = "Qwen/Qwen2.5-0.5B-Instruct"  # @param {type:"string"}
 fine_tune = "huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3"  # @param {type:"string"}
@@ -503,5 +615,6 @@ if __name__ == "__main__":
     notebook("quickstart.ipynb", QUICKSTART)
     notebook("lora_adapter.ipynb", LORA)
     notebook("gguf.ipynb", GGUF)
+    notebook("from_gguf.ipynb", FROM_GGUF)
     notebook("gpu_check.ipynb", GPU, gpu=True)
-    print("wrote 4 notebooks to", HERE)
+    print("wrote 5 notebooks to", HERE)
