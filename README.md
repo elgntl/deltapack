@@ -559,8 +559,29 @@ details:
 - [0.5B results](https://github.com/elgntl/deltapack/blob/main/docs/eval-results.md)
 - [7B, image and chain results](https://github.com/elgntl/deltapack/blob/main/docs/eval3-results.md)
 
-Models are read from `.safetensors` files, one tensor at a time: a 7B base pack was
-built in 15 GB of RAM.
+### Memory
+
+Models are read one tensor at a time, and since 0.9.1 each tensor a few rows at a time. What
+`base` and `make` need depends on the model's largest table, not on its size. Peak memory on
+4 CPU cores, without the model files, which are mapped from the disk:
+
+| | 0.9.0 | 0.9.1 |
+|---|---|---|
+| Base pack of Qwen2.5-0.5B-Instruct | 1.7 GB | 0.2 GB |
+| Delta: abliterated | 2.4 GB | 0.5 GB |
+| Delta: retrained completely | 2.6 GB | 0.7 GB |
+| Delta: the same, from its `Q4_K_M` GGUF | 3.7 GB | 1.2 GB |
+| Delta: retrained, with the output layer stored apart | 3.9 GB | 0.7 GB |
+| Base pack with the largest tables of a 7B | 6.4 GB | 0.9 GB |
+| Delta with the largest tables of a 7B, retrained | about 16 GB* | 2.0 GB |
+| Delta: the same, from its `Q8_0` GGUF | about 15 GB* | 3.2 GB |
+
+\* Worked out from the 0.5B runs: more than the 15 GB of our test machine. The tables of the
+7B (152,064 × 3,584) were filled with random weights.
+
+The files are the same as before, byte for byte. About 0.4 GB of this goes to compressing on
+4 cores at once; on fewer cores it is less. `auto-v2`, which `--target-size` and `--max-kl`
+use, and packs made with `--calib` still hold whole tensors.
 
 ## Development
 
