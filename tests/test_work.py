@@ -1,11 +1,14 @@
 """Several cores: the same result in the same order, errors get through, nothing gets stuck."""
+import gc
+import os
 import threading
 import time
+import weakref
 
 import numpy as np
 import pytest
 
-from deltapack import hw, work
+from deltapack import hw, pack as P, work
 
 
 @pytest.fixture(params=[1, 2, 8])
@@ -151,3 +154,78 @@ def test_arrays_made_by_threads_are_right(threads):
     out = np.empty(300)
     work.each(lambda i: out.__setitem__(i, a[i].sum()), range(300))
     assert np.array_equal(out, a.sum(axis=1))
+
+
+class Big:
+    """Stands for a tensor or an open file."""
+
+
+@pytest.mark.parametrize("how", ["each", "in_order", "both"])
+def test_an_error_lets_go_of_what_was_worked_on(how, monkeypatch):
+    """Not only when the garbage collector comes by: Windows can't delete a pack that is still
+    open, and tensors are large."""
+    monkeypatch.setattr(hw, "threads", lambda: 4)
+    seen = []
+
+    def part(x):
+        big = Big()
+        seen.append(weakref.ref(big))
+        if x == 5:
+            raise ValueError("no")
+        return big
+
+    def item(x):
+        return work.each(part, range(8)) if how == "both" else part(x)
+
+    gc.collect()
+    gc.disable()
+    try:
+        for _ in range(200):
+            seen.clear()
+            with pytest.raises(ValueError):
+                if how == "each":
+                    work.each(part, range(8))
+                else:
+                    work.in_order(item, range(8), lambda r: None)
+            assert seen and not any(r() for r in seen)
+    finally:
+        gc.enable()
+
+
+@pytest.mark.parametrize("how", ["each", "in_order"])
+def test_nothing_is_kept_after_the_work(how, monkeypatch):
+    monkeypatch.setattr(hw, "threads", lambda: 4)
+    gc.disable()
+    try:
+        for _ in range(200):
+            big = Big()
+            seen = weakref.ref(big)
+            if how == "each":
+                work.each(lambda x, big=big: big, range(8))
+            else:
+                work.in_order(lambda x, big=big: big, range(8), lambda r: None)
+            del big
+            assert seen() is None
+    finally:
+        gc.enable()
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/maps"), reason="needs Linux")
+def test_a_refused_pack_is_closed(tmp_path, pair, monkeypatch):
+    monkeypatch.setattr(hw, "threads", lambda: 4)
+    good, bad = str(tmp_path / "good.mbp"), str(tmp_path / "bad.mbp")
+    P.pack_base(pair[0], good)
+    data = bytearray(open(good, "rb").read())
+    data[-200:] = bytes(200)
+    with open(bad, "wb") as f:
+        f.write(data)
+    gc.collect()
+    gc.disable()
+    try:
+        with pytest.raises(P.IntegrityError):
+            P.Pack(bad).verify()
+        assert bad not in open("/proc/self/maps").read()
+        P.Pack(good).verify()
+        assert good not in open("/proc/self/maps").read()
+    finally:
+        gc.enable()

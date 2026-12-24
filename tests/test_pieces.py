@@ -495,11 +495,22 @@ def test_each_waits_for_all_and_reports_what_went_wrong(monkeypatch):
 
 
 def test_threads_are_started_once(monkeypatch):
+    """Three in the pool, of which two help the thread that asks."""
     monkeypatch.setattr(hw, "threads", lambda: 3)
-    names = set()
+    names, now, most, lock = set(), [0], [0], threading.Lock()
+
+    def part(_):
+        with lock:
+            now[0] += 1
+            most[0] = max(most[0], now[0])
+        names.add(threading.current_thread().name)
+        time.sleep(0.0005)
+        with lock:
+            now[0] -= 1
     for _ in range(30):
-        names |= set(Q.each(lambda _: threading.current_thread().name, list(range(12))))
-    assert len(names) <= 3
+        Q.each(part, list(range(12)))
+    here = threading.current_thread().name
+    assert here in names and len(names - {here}) <= 3 and 1 < most[0] <= 3
 
 
 def test_an_empty_stream_is_not_compressed(monkeypatch):

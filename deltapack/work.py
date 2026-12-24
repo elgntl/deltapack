@@ -93,9 +93,14 @@ def each(fn, parts) -> list:
     todo.run()
     if not all([f.cancel() for f in others]):               # those not begun aren't needed
         wait([f for f in others if not f.cancelled()])
-    if todo.error:
-        raise todo.error[1]
-    return todo.out
+    out, error = todo.out, todo.error
+    todo.fn = todo.parts = todo.out = todo.error = None     # see _in_order
+    if error:
+        try:
+            raise error[1]
+        finally:
+            del error
+    return out
 
 
 @functools.lru_cache(maxsize=1)
@@ -133,11 +138,10 @@ def own_threads():
             blas[1](before)
 
 
-def _result(f: Future):
-    """f.result(); Ctrl+C gets through while waiting (on Windows it doesn't otherwise)."""
+def _wait(f: Future) -> None:
+    """Until f is done; Ctrl+C gets through while waiting (on Windows it doesn't otherwise)."""
     while not f.done():
         wait([f], timeout=0.5)
-    return f.result()
 
 
 def in_order(fn, items, put, cost=None, room: int | None = None) -> None:
@@ -155,35 +159,48 @@ def in_order(fn, items, put, cost=None, room: int | None = None) -> None:
 
 
 def _in_order(fn, items, put, cost, room, n):
+    """Nothing of the work is kept when this ends, also not after an error: Windows can't delete a
+    file that is still open, and tensors are large. So a result or an error goes into a box that
+    is emptied here: a thread of the pool still knows its last task for a moment. And an error
+    knows the variables of this function, so they must not know the error: in such a circle
+    everything would stay until the garbage collector comes."""
     cost = cost or (lambda x: 0)
     room = hw.room() if room is None else room
     pool, stop, going, used = _pool(n), threading.Event(), deque(), 0
 
-    def one(x):
+    def one(x, box):
         here.stop = stop
         try:
             if stop.is_set():
                 raise Stopped()
-            return fn(x)
+            box.append((fn(x), None))
+        except BaseException as e:
+            box.append((None, e))
         finally:
             here.stop = None
 
     try:
         while items or going:
             while items and len(going) < 2 * n and (not going or used + cost(items[0]) <= room):
-                x = items.popleft()
+                x, box = items.popleft(), []
                 used += cost(x)
-                going.append((pool.submit(one, x), cost(x)))
-            f, c = going.popleft()
-            try:
-                r = _result(f)
-            except BaseException:
-                going.append((f, c))
-                raise
+                going.append((pool.submit(one, x, box), box, cost(x)))
+            f, box, c = going[0]
+            _wait(f)
+            going.popleft()
+            r, error = box.pop()
+            if error is not None:
+                try:
+                    raise error
+                finally:
+                    del error
             put(r)
             used -= c
-            del r, f
+            del r
     finally:
         if going:
             stop.set()
-            wait([f for f, _ in going if not f.cancel()])
+            wait([f for f, _, _ in going if not f.cancel()])
+            for _, box, _ in going:
+                box.clear()
+        fn = None
