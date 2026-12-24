@@ -656,8 +656,8 @@ def quantize8(w32: np.ndarray):
 def digest_q8g(shape, q: np.ndarray, s: np.ndarray) -> str:
     h = hashlib.sha256(b"q8g\0")
     h.update(repr((tuple(shape), Q8_GROUP)).encode())
-    h.update(np.ascontiguousarray(q, np.int8).tobytes())
-    h.update(np.ascontiguousarray(s, dtype="<f2").tobytes())
+    h.update(bytes_of(np.asarray(q, np.int8)))
+    h.update(bytes_of(np.asarray(s, "<f2")))
     return h.hexdigest()
 
 

@@ -343,7 +343,7 @@ class Pack:
         return q, s
 
     def q8g(self, name):
-        return Q.unpack_q8(self.f.get_bytes(f"{name}::codes8"), self.f.get_bytes(f"{name}::scales"),
+        return Q.unpack_q8(self.f.get(f"{name}::codes8").array, self.f.get_bytes(f"{name}::scales"),
                            Q.mat(self.tensors[name]["shape"]))
 
     def raw(self, name) -> bytes:

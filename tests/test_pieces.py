@@ -1,5 +1,6 @@
 """Working through a matrix a few rows at a time: the results are those of doing it in one
 go (as deltapack did up to 0.9.0, kept here as the reference), with much less memory."""
+import hashlib
 import threading
 import time
 import tracemalloc
@@ -13,7 +14,7 @@ from deltapack import pack as P
 from deltapack import quant as Q
 from deltapack import st
 
-from conftest import bf16
+from conftest import bf16, save
 
 G = 32
 
@@ -458,3 +459,24 @@ def test_an_empty_stream_is_not_compressed(monkeypatch):
     want = Q.lzma.compress(b"", format=Q.lzma.FORMAT_XZ, check=Q.lzma.CHECK_NONE)
     monkeypatch.setattr(Q.lzma, "compress", None)
     assert Q.z(b"") == want and Q.unz(want, 0) == b""
+
+
+def test_hashing_makes_no_copy():
+    q, s = np.ones((2048, 512), np.int8), np.ones((2048, 16), np.float16)
+    want = hashlib.sha256(b"q8g\0" + repr(((2048, 512), 32)).encode() + q.tobytes()
+                          + s.tobytes()).hexdigest()
+    got, used = peak(lambda: Q.digest_q8g((2048, 512), q, s))
+    assert got == want and used < 0.1 * q.size
+    assert Q.digest_q8g((512, 2048), np.asfortranarray(q.T), np.ones((512, 64), np.float16)) == \
+        Q.digest_q8g((512, 2048), q.reshape(512, 2048), np.ones((512, 64), np.float16))
+
+
+def test_an_8_bit_tensor_of_a_pack_is_not_copied(tmp_path):
+    w = np.random.default_rng(0).normal(0, .01, (4096, 256)).astype(np.float32)
+    save(str(tmp_path / "m.safetensors"), {"lm_head.weight": w})
+    P.pack_base(str(tmp_path / "m.safetensors"), str(tmp_path / "b.mbp"), group=G)
+    pack = P.Pack(str(tmp_path / "b.mbp"))
+    assert pack.tensors["lm_head.weight"]["kind"] == "q8g"
+    (q, s), used = peak(lambda: pack.q8g("lm_head.weight"))
+    want = Q.quantize8(st.rows(st.SafeFile(str(tmp_path / "m.safetensors")).get("lm_head.weight")))
+    assert np.array_equal(q, want[0]) and np.array_equal(s, want[1]) and used < 0.1 * w.size
