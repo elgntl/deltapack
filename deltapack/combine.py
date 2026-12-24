@@ -183,6 +183,7 @@ def merge(parent, deltas, out_path: str, strengths=None, target_id: str = "",
                     one(name, entries)
             k = meta_t[name]["kind"]
             counts[k] = counts.get(k, 0) + 1
+        entries.saving(progress)
         files_meta, notes = _merge_files(parent, views, entries)
         out_digests = {n: m["sha256_out"] for n, m in meta_t.items() if m["kind"] != "deleted"}
         meta = {"format": P.MDP, "base_root_sha256": parent.root, "group_size": g,
@@ -404,7 +405,7 @@ def _merge_files(parent, views, entries):
         i, h = versions[-1]
         if h is not None:
             out[fname], new[fname] = h, views[i].file_bytes(fname)
-    files_meta, files = P.delta_files(parent, out, new)
+    files_meta, files = P.delta_files(parent, out, new, entries.move)
     for key, data in files.items():
         entries[key] = P._u8(data)
     return files_meta, notes

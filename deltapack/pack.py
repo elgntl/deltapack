@@ -195,19 +195,21 @@ def _sum_layers(layers, shape) -> np.ndarray:
     return tot
 
 
-def _put_files(files: dict, entries) -> dict:
+def _put_files(files: dict, entries, say=lambda name: None) -> dict:
     """{name: bytes} -> entries + metadata {files, files_root}."""
     shas = {}
     for name in sorted(files):
+        say(name)
         F.check_name(name)
         entries[F.PREFIX + name] = _u8(files[name])
         shas[name] = F.sha(files[name])
     return {"files": json.dumps(shas, sort_keys=True), "files_root": root_hash(shas)}
 
 
-def delta_files(parent, out: dict, new: dict) -> tuple[dict, dict]:
+def delta_files(parent, out: dict, new: dict, say=lambda name: None) -> tuple[dict, dict]:
     """Model files of a delta. out: {name: sha256} of the resulting model, new: the bytes
-    of (at least) the changed files -> metadata {files, files_root_out}, entries."""
+    of (at least) the changed files, say(name): called before each one that takes time
+    -> metadata {files, files_root_out}, entries."""
     old = getattr(parent, "files", {})
     meta, entries, patches = {}, {}, {}
     for name in sorted(set(old) | set(out)):
@@ -222,6 +224,7 @@ def delta_files(parent, out: dict, new: dict) -> tuple[dict, dict]:
     if sum(map(len, entries.values())) >= F.PATCH_SAVES:
         for key, data in entries.items():
             name = key[len(F.PREFIX):]
+            say(name)
             before = parent.file_bytes(name) if name in old else b""
             if max(len(before), len(data)) > F.MAX_FILE:
                 continue
@@ -346,13 +349,14 @@ def pack_base(model_path: str, out_path: str, group: int = 32, source: str = "",
     sizes = _sizes(model, model)
     gpu.start(sum(sizes.values()), progress)
     meta_t = for_each(sorted(model), one, out, progress, "Making the 4-bit base pack", sizes, cost=3)
+    out.saving(progress)
     meta = {"format": MBP, "quant": "q4g", "group_size": group, "source": source,
             "scale_rule": Q.SCALE_RULE,
             "source_weights_sha256": root_hash(source_digests),
             "tensors": json.dumps(meta_t, sort_keys=True),
             "root_sha256": root_hash({n: m["sha256"] for n, m in meta_t.items()}),
             "weights_name": F.weights_name(model_path), **_model_info(model),
-            **_put_files(files, out),
+            **_put_files(files, out, out.move),
             **_calib_info(hess, calib_path)}
     out.close(meta, progress)
     return meta
@@ -647,8 +651,10 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
         if m["kind"] == "copy":
             m["sha256_out"] = meta_t[m["of"]]["sha256_out"]
     out_digests = {n: m["sha256_out"] for n, m in meta_t.items() if m["kind"] != "deleted"}
+    out.saving(progress)
     ft_files = F.collect(finetune_path)
-    files_meta, files = delta_files(base, {n: F.sha(b) for n, b in ft_files.items()}, ft_files)
+    files_meta, files = delta_files(base, {n: F.sha(b) for n, b in ft_files.items()}, ft_files,
+                                    out.move)
     for key, data in files.items():
         out[key] = _u8(data)
     for name, m in meta_t.items():
@@ -703,8 +709,9 @@ def write_view(v, out_path: str, progress=None) -> dict:
         root = root_hash({n: e["sha256"] for n, e in out_t.items()})
         if root != v.root:
             raise IntegrityError("output root hash mismatch")
+        out.saving(progress)
         files = {n: v.file_bytes(n) for n in v.files}
-        fmeta = _put_files(files, out)
+        fmeta = _put_files(files, out, out.move)
         want = v.meta.get("files_root_out", v.meta.get("files_root"))
         if want is not None and fmeta["files_root"] != want:
             raise IntegrityError("files root hash mismatch")

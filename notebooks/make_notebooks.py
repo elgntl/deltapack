@@ -556,7 +556,7 @@ before, after = "Qwen/Qwen2.5-0.5B", "Qwen/Qwen2.5-0.5B-Instruct"
 def contents(path):
     """All that is in a pack, but the time when it was made."""
     meta = dict(st.SafeFile(path).metadata)
-    meta.pop("created_at")
+    meta.pop("created_at", None)
     with open(path, "rb") as f:
         f.seek(8 + int.from_bytes(f.read(8), "little"))
         return meta, f.read()

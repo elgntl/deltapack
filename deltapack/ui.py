@@ -105,6 +105,11 @@ class Steps:
                 self.thread = threading.Thread(target=self._run, daemon=True, name="progress")
                 self.thread.start()
 
+    def skip(self):
+        """A step that isn't needed this time."""
+        with self.lock:
+            self.n += 1
+
     def move(self, done: float, text: str = ""):
         self.at, self.text = done, text
 
@@ -173,8 +178,14 @@ class Steps:
 
     def _draw(self):
         room = max(_width() - 1, 10)
-        numbers = self._numbers()
-        line = f"{self._head()}  "
+        head, numbers = self._head(), self._numbers()
+        bar = 10 if self.total else 2
+
+        def left():                                 # for the title: what moves goes first
+            return room - 2 - bar - len(", ".join(numbers))
+        while len(numbers) > 2 and left() < min(len(head), room // 2):
+            numbers.pop()
+        line = f"{_shorten(head, max(left(), 10), self.marks)}  "
         if self.total:
             width = min(24, room - len(line) - len(", ".join(numbers)) - 2)
             if width >= 8:
@@ -183,11 +194,10 @@ class Steps:
         else:
             line += "|/-\\"[int(time.time() * 5) % 4] + " "
         line += ", ".join(numbers)
-        text = self.text
-        left = room - len(line) - 2
-        if text and left >= 12:
-            line += "  " + (text if len(text) <= left else "…" * (self.marks[0] != "#")
-                            + text[-(left - 1):])
+        text, over = self.text, room - len(line) - 2
+        if text and over >= 12:
+            line += "  " + (text if len(text) <= over else "…" * (self.marks[0] != "#")
+                            + text[-(over - 1):])
         line = line[:room]
         self._write("\r" + line + " " * (self.shown - len(line)))
         self.shown = len(line)
@@ -211,6 +221,15 @@ class Steps:
             self._clear()
             if _now is self:
                 _now = None
+
+
+def _shorten(text: str, room: int, marks: str) -> str:
+    """Without its middle, if it is too long."""
+    if len(text) <= room:
+        return text
+    dots = ".." if marks[0] == "#" else "…"
+    end = (room - len(dots)) // 2
+    return text[:room - len(dots) - end] + dots + text[len(text) - end:]
 
 
 def _time(seconds: float) -> str:

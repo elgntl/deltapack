@@ -15,9 +15,10 @@ without the model files, which are mapped from the disk.
 | `merge` of two low-rank deltas, 0.5B | 4.4 s | 4.2 s | 0.3 GB |
 | `merge` of two retrained deltas at strengths 0.5 and 0.3, 135M | 62 s | 14 s | 0.7 GB |
 | `get` of the retrained 135M | 4.6 s | 1.8 s | 0.2 GB |
-| `gguf` of the same (f16) | 10.4 s | 6.2 s | |
-| `gguf` of the abliterated 0.5B, `q6_k` | 29.0 s | 11.9 s | |
-| `from-gguf`, 0.5B | 12.5 s | 8.9 s | |
+| `gguf` of the same (f16) | 10.4 s | 6.4 s | 0.2 GB |
+| `gguf` of the abliterated 0.5B, `q6_k` | 16.0 s | 7.8 s | 0.7 GB |
+| `from-gguf` of the abliterated 0.5B, `Q4_K_M` | 37.7 s | 23.8 s | 1.1 GB |
+| `make` from the same file | 53.5 s | 27.1 s | 0.3 GB |
 
 What stays the same:
 

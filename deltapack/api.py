@@ -104,7 +104,13 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
     target_size is a hard byte cap (also accepts MB or MiB). max_error limits
     per-tensor relative RMS error. max_kl measures the assembled causal LM on
     eval_text or built-in prompts. Supplying controls enables auto-v2."""
-    with Steps(4, quiet) as go:
+    adaptive = method in M.ADVANCED or any(v is not None for v in (target_size, max_kl, optimize,
+                                                                    max_error))
+    steps = (5 if adaptive                                     # it checks every tensor at the end
+             else 3 if method == "grid4" and base_weights is None else 4)  # nothing to compare with
+    if max_kl is not None:                                     # PyTorch, and a folder to run
+        steps += 2 if GI.is_gguf(finetune) else 1
+    with Steps(steps, quiet) as go:
         go.step("Getting the models", still=True)
         return _make(go, base, finetune, out, on, method, base_weights, opt, quiet, calib,
                      dict(target_size=target_size, max_kl=max_kl, optimize=optimize,
@@ -133,7 +139,7 @@ def _make(go, base, finetune, out, on, method, base_weights, opt, quiet, calib, 
         want, have = cfg.get("base_model_name_or_path", ""), P._label(parent)
         if want and _name(want) != _name(have):
             say(f"warning: this adapter was trained on {want}, but the base is {have}", quiet)
-        go.steps = 3
+        go.steps = 4
         meta = lora.pack_lora(parent, ft, out, target_id=_ref(finetune), parent_id=have,
                               progress=go)
         counts = json.loads(meta.get("kinds", "{}"))
@@ -174,12 +180,11 @@ def _make(go, base, finetune, out, on, method, base_weights, opt, quiet, calib, 
         tmp = tmp or tempfile.mkdtemp(prefix=".deltapack-", dir=os.path.dirname(os.path.abspath(out)))
         path = os.path.join(tmp, "model")
         shutil.rmtree(path, ignore_errors=True)
-        go.steps += 1
         export_folder(m, path, progress=go)
         return path
 
-    if not (bw_path and parent.meta.get("source_weights_sha256")):
-        go.steps = 3                                 # no original weights to check
+    if go.steps > 3 and not (bw_path and parent.meta.get("source_weights_sha256")):
+        go.skip()                                    # no original weights to check
     try:
         return _encode(go, parent, model, out, finetune, method, bw_path, found, opt, quiet,
                        controls, chain[0])

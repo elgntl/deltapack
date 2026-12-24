@@ -3,13 +3,16 @@ a log and in a notebook. It always moves, never goes back, and quiet means quiet
 import io
 import os
 import re
+import subprocess
+import sys
 import threading
 import time
 
+import numpy as np
 import pytest
 
 import deltapack as dp
-from deltapack import cli, hw, st, status, ui, work
+from deltapack import cli, hw, pack as P, st, status, ui, work
 
 
 class Screen(io.StringIO):
@@ -187,6 +190,24 @@ def test_the_line_fits_the_window(width, monkeypatch):
             assert len(part.replace("\x1b[K", "")) < width
 
 
+@pytest.mark.parametrize("width", [60, 80, 120])
+@pytest.mark.parametrize("total", [None, 5e9])
+def test_a_long_title_leaves_room_for_what_moves(width, total, monkeypatch):
+    """The names of two models fill a line: then there was nothing left to see but them."""
+    monkeypatch.setattr(ui, "_width", lambda: width)
+    s = Screen(True)
+    go = ui.Steps(None, stream=s)
+    go.step("Qwen2.5-0.5B-Instruct-abliterated-v3 on Qwen2.5-0.5B-Instruct-retrained: trying the "
+            "ways to encode each tensor", total)
+    go.begun -= 100
+    go.move(2.5e9, "model.layers.3.mlp.up_proj.weight")
+    go._draw()
+    line = s.getvalue().split("\r")[-1].rstrip()
+    go.done()
+    assert len(line) < width and line.startswith("[1] Qwen2.5") and "each tensor  " in line, line
+    assert "1:40" in line and (not total or "50%" in line and "━━━━" in line), line
+
+
 def test_old_terminals_get_plain_letters(monkeypatch):
     monkeypatch.setattr(ui, "TICK", 0.005)
     s = Screen(True)
@@ -266,3 +287,64 @@ def test_a_collection_names_the_part_it_is_at(tmp_path, pair, capfd):
     heads = re.findall(r"^\[(\d+)\] (.+?)(?::? done in .*|: \d.*)?$", err, re.M)
     assert [int(n) for n, _ in heads] == sorted(int(n) for n, _ in heads)
     assert any(os.path.basename(f) + ": " in title for _, title in heads), err
+
+
+def _numbers(err: str) -> list[tuple[int, int]]:
+    return [(int(a), int(b)) for a, b in re.findall(r"^\[(\d+)/(\d+)\]", err, re.M)]
+
+
+@pytest.mark.parametrize("how", ["lora", "grid4", "no weights", "weights changed",
+                                 "auto-v2", "max_error", "max_kl", "full"])
+def test_the_steps_add_up_whatever_make_finds(tmp_path, pair, capfd, monkeypatch, how):
+    """The first line already says how many there will be."""
+    from test_lora import _adapter
+    base, ft = pair[:2]
+    pack = str(tmp_path / "b.mbp")
+    dp.base(base, pack, quiet=True)
+    kw = {}
+    if how == "lora":
+        ft = _adapter(tmp_path / "adapter", {"layers.0.mlp.up.weight": (
+            np.full((4, 128), 0.1), np.full((256, 4), 0.1))})
+    elif how == "grid4":
+        kw["method"] = "grid4"
+    elif how == "weights changed":
+        monkeypatch.setattr(dp.api, "_parent_weights", lambda parent: pair[1])
+    elif how in ("auto-v2", "full"):
+        kw.update(method=how, base_weights=base)
+    elif how == "max_error":
+        kw.update(max_error=0.5)
+    elif how == "max_kl":
+        from deltapack import adaptive
+        monkeypatch.setattr(adaptive, "_eval_inputs", lambda *a: None)
+        monkeypatch.setattr(adaptive, "_evaluate", lambda *a: (0.0, 10))
+        kw.update(max_kl=0.5, base_weights=base)
+    capfd.readouterr()
+    dp.make(pack, ft, str(tmp_path / "d.mdp"), **kw)
+    err = capfd.readouterr().err
+    seen = _numbers(err)
+    assert len({total for _, total in seen}) == 1 and seen[-1][0] == seen[-1][1], err
+    assert [n for n, _ in seen] == sorted({n for n, _ in seen}), err
+    assert ("Starting PyTorch" in err) == (how == "max_kl")
+
+
+def test_the_models_files_are_part_of_saving(tmp_path, pair):
+    """A tokenizer of 10 MB takes a second: not while the bar stands at 100%."""
+    folder = tmp_path / "m"
+    folder.mkdir()
+    st.write(str(folder / "model.safetensors"),
+             pair[2])
+    (folder / "tokenizer.json").write_text("{}")
+    seen = Seen()
+    P.pack_base(str(folder), str(tmp_path / "b.mbp"), progress=seen)
+    title, _, moves = seen.steps[-1]
+    assert title == "Saving" and any("tokenizer.json" in text for _, text in moves)
+
+
+def test_chat_says_something_before_pytorch_loads():
+    """`import torch` takes seconds, so it has to come after the first line."""
+    code = ("import sys, deltapack.cli, deltapack.chat as chat\n"
+            "def load(*a, **k):\n"
+            "    sys.exit(7 if not {'torch', 'transformers'} & set(sys.modules) else 'too late')\n"
+            "chat.load = load\n"
+            "chat.run('base.mbp', [])")
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 7

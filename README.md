@@ -333,7 +333,7 @@ deltapack from-gguf model.Q8_0.gguf -o model/                                   
 - Pick the largest file you can: `Q8_0` is best. For a small change even
   `Q2_K` works: an abliterated SmolLM2-135M-Instruct written from its `Q2_K` file with `--base`
   answers like the original (KL 0.0001), and without `--base` it doesn't (0.55).
-- Comparing with the base takes longer than a delta from an original: here about 45 seconds on
+- Comparing with the base takes longer than a delta from an original: here about 27 seconds on
   4 CPU cores, and up to a few minutes per billion parameters.
 - Works with every type of file from `Q2_K` to `Q8_0`, `IQ4_NL`, `IQ4_XS` and the unrounded
   ones, with or without an importance matrix, and with split files. Supported models: Llama,
@@ -594,8 +594,9 @@ On 4 CPU cores, without a GPU:
 | Delta: retrained completely (135M) | 70 s | 10 s |
 | Merge of two retrained deltas (135M) | 62 s | 14 s |
 | Rebuild a retrained model with `get` (135M) | 4.6 s | 1.8 s |
-| GGUF export, `q6_k` (0.5B) | 29 s | 12 s |
-| A GGUF file as safetensors (`from-gguf`) | 12.5 s | 8.9 s |
+| Delta: abliterated, from its `Q4_K_M` GGUF file (0.5B) | 54 s | 27 s |
+| GGUF export, `q6_k` (0.5B) | 16 s | 8 s |
+| A `Q4_K_M` GGUF file as safetensors with `from-gguf` (0.5B) | 38 s | 24 s |
 
 Deltas made by 0.10 hold the same weights as those made by 0.9.1, in slightly smaller files, and
 0.9.1 can read them. [How it was measured](https://github.com/elgntl/deltapack/blob/main/docs/speed-0.10.md).

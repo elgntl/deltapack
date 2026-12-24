@@ -179,7 +179,7 @@ class Writer:
         self.path = path
         self._tmp_data = path + ".data.tmp"
         self._f = open(self._tmp_data, "wb")
-        self._header, self._off = {}, 0
+        self._header, self._off, self._move = {}, 0, None
         _OPEN_WRITERS[os.path.abspath(path)] = self
 
     def __setitem__(self, name, value):
@@ -193,11 +193,20 @@ class Writer:
                               "data_offsets": [self._off, self._off + len(data)]}
         self._off += len(data)
 
+    def saving(self, progress):
+        """The step that ends with close() begins; what is small is still to be added."""
+        self._move = status.step(progress, "Saving", self._off)
+        return self._move
+
+    def move(self, text: str):
+        """What is being added now, while the data waits to be saved."""
+        self._move(0, text)
+
     def close(self, metadata: dict | None = None, progress=None):
         """Finish in place: shift the data up by the header size (back to front,
         so a pack needs its own size on disk, not twice it), write the header,
         then publish atomically."""
-        move = status.step(progress, "Saving", self._off)
+        move = self._move or self.saving(progress)
         self._f.close()
         header = dict(self._header)
         if metadata:

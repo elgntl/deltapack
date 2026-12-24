@@ -9,12 +9,11 @@ from .api import load, no_length_limit
 def run(base: str, deltas, prompt: str | None = None, system: str | None = None,
         max_new_tokens: int = 256, temperature: float = 0.7, device: str | None = None,
         strength: float | None = None):
-    import torch
-    from transformers import TextStreamer
-
     model, tok = load(base, *deltas, device=device, quiet=False, strength=strength)
     if tok is None:
         raise ValueError("this pack has no tokenizer files, so it can't chat")
+    import torch                                    # seconds: load() has said so by now
+    from transformers import TextStreamer
     no_length_limit(model.generation_config)
     streamer = TextStreamer(tok, skip_prompt=True, skip_special_tokens=True)
     history = [{"role": "system", "content": system}] if system else []

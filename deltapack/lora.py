@@ -25,6 +25,7 @@ from . import methods as M
 from . import pack as P
 from . import quant as Q
 from . import st
+from .status import step
 
 TOKENIZER_FILES = re.compile(
     r"^(tokenizer.*|vocab\.(json|txt)|merges\.txt|special_tokens_map\.json|added_tokens\.json|"
@@ -117,6 +118,7 @@ def pack_lora(base_pack, adapter_path: str, out_path: str, target_id: str = "",
     `base_pack`."""
     base = P.Pack(base_pack) if isinstance(base_pack, str) else base_pack
     g = base.group
+    step(progress, "Reading the adapter")
     ad = read_adapter(adapter_path)
     cfg, saved = ad.pop("__config__"), ad.pop("__save__")
     missing = sorted(n for n in list(ad) + list(saved) if n not in base.tensors)
@@ -185,9 +187,10 @@ def pack_lora(base_pack, adapter_path: str, out_path: str, target_id: str = "",
                             P._sizes(base.tensors, tensors=base.tensors), cost=12)
         for m in meta_t.values():
             counts[m["kind"]] = counts.get(m["kind"], 0) + 1
+        out.saving(progress)
         new_files = {f: b for f, b in F.collect(adapter_path).items() if TOKENIZER_FILES.match(f)}
         files_meta, files = P.delta_files(base, {**getattr(base, "files", {}), **{
-            f: F.sha(b) for f, b in new_files.items()}}, new_files)
+            f: F.sha(b) for f, b in new_files.items()}}, new_files, out.move)
         for key, data in files.items():
             out[key] = P._u8(data)
         out_digests = {n: mm["sha256_out"] for n, mm in meta_t.items()}

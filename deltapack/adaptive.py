@@ -570,6 +570,7 @@ def build(base_pack, ft_path, out, target_id, parent_id, method, base_weights,
             raise ValueError("quality limits must be finite and nonnegative")
     parent = P.Pack(base_pack) if isinstance(base_pack, str) else base_pack
     if max_kl is not None:
+        status.step(progress, "Starting PyTorch")
         _eval_inputs(ft_path, eval_text)
     # A KL limit alone must not end in a copy of the whole model: without a size limit,
     # the search stops at the size of the base pack.
