@@ -252,6 +252,58 @@ def moved_codes(b32: np.ndarray, f32: np.ndarray, qB: np.ndarray, sB: np.ndarray
     return out
 
 
+MERGE_FAIR = 0.05      # merged_codes: a delta's change may come out this much too small or big
+
+
+def shared_steps(y: np.ndarray, first: int = 0) -> tuple[np.ndarray, int]:
+    """Whole numbers for `y`, right on average: 2.25 becomes 3 in a quarter of the cases and
+    2 in the others, spread evenly. Whole values stay. Also returns how many values were not
+    whole; `first` is that count so far, for a tensor done in parts."""
+    out = np.rint(y)
+    part = np.abs(y - out) > 1e-3
+    v = y[part]
+    low = np.floor(v)
+    # Multiples of the golden ratio fill 0..1 evenly, whatever part of them is looked at.
+    at = np.arange(first, first + v.size, dtype=np.uint64).astype(np.uint32) * np.uint32(2654435769)
+    out[part] = low + (at.astype(np.float32) / np.float32(2**32) < v - low)
+    return out, v.size
+
+
+def merged_codes(w: np.ndarray, parts: list, sB: np.ndarray, plan, own: np.ndarray,
+                 group: int) -> np.ndarray:
+    """Codes for merged weights `w` = parent + Σ `parts`, one part per delta (SPEC §4.6,
+    v1.14). The parent sits on whole steps. So do most changes of a grid4 delta: at strength
+    0.75 they all are 3/4 of a step, which rounds to a whole one, and at 0.25 to none. A
+    low-rank change of a few hundredths of a step is rounded away everywhere.
+    So: round to the nearest code where that is fair to every part, else shared_steps.
+    Decided for two kinds of groups apart: those on the base's scale throughout, and those
+    that have a scale of their own in the merge or in a delta (`own`), whose values can be
+    anywhere between two codes."""
+    esc, smap = plan
+    own = (own | esc).astype(np.intp)
+    rows = max(1, _CHUNK // max(w.shape[1], 1))
+    pieces = [slice(i, i + rows) for i in range(0, len(w), rows)]
+    off, size = np.zeros((2, len(parts))), np.zeros((2, len(parts)))
+    for p in pieces:
+        s = smap[p].astype(np.float32)[..., None]
+        y = _groups(w[p], group) / s
+        e = (np.rint(y) - y) * s
+        for i, part in enumerate(parts):
+            t = _groups(part[p], group)
+            for total, x in ((off, e * t), (size, t * t)):
+                total[:, i] += np.bincount(own[p].ravel(), x.sum(axis=2, dtype=np.float64).ravel(), 2)
+    share = (np.abs(off) > MERGE_FAIR * size).any(axis=1)
+    out, done = np.empty(w.shape, np.int8), 0
+    for p in pieces:
+        y = _groups(w[p], group) / smap[p].astype(np.float32)[..., None]
+        c, here = np.rint(y), share[own[p]]
+        if here.any():
+            c[here], n = shared_steps(y[here], done)
+            done += n
+        out[p] = np.clip(c, QMIN, QMAX).reshape(out[p].shape)
+    return out
+
+
 def grid_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, group: int,
                 qF: np.ndarray | None = None, plan=None, codec: str = "lzma",
                 src: np.ndarray | None = None) -> dict:
@@ -447,11 +499,13 @@ GRID8_LIMIT = Q8MAX    # a group escapes when a code would land beyond this (cli
 
 
 def grid8_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, codec: str = "lzma",
-                 step: int | None = None, limit: int | None = None) -> dict:
+                 step: int | None = None, limit: int | None = None,
+                 share: bool = False) -> dict:
     """grid4's 8-bit twin: the fine-tune coded on the base's q8g scales, stored as
     code differences (int16, compressed). A group escapes, with its own scale and
     codes, when a code would land beyond ±127, or when it shrank below RESCALE × the
-    base group's range in a tensor that shrank as a whole (as grid4)."""
+    base group's range in a tensor that shrank as a whole (as grid4).
+    share: f32 is a merge, use shared_steps."""
     G = Q8_GROUP
     step = GRID8_STEP if step is None else int(step)
     limit = GRID8_LIMIT if limit is None else int(limit)
@@ -465,12 +519,17 @@ def grid8_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, codec: str = "
     ratio = np.divide(own, base, out=np.ones_like(own), where=base > 0)
     if np.median(ratio) < SHRUNK:
         esc |= ratio < np.float32(RESCALE)
-    q = np.clip(raw, -Q8MAX, Q8MAX).astype(np.int16)
     gB = _groups(qB, G).astype(np.int16)
-    dq = q - gB
-    if step > 1:                       # coarser: fewer distinct differences to store
-        dq = (step * np.rint(dq / step)).astype(np.int16)
+    if share:
+        dq = _groups(f32, G) / sB.astype(np.float32)[..., None] - gB
+        dq[esc] = 0
+        dq = (step * shared_steps(dq / step)[0]).astype(np.int16)
         dq = np.clip(gB + dq, -Q8MAX, Q8MAX) - gB
+    else:
+        dq = np.clip(raw, -Q8MAX, Q8MAX).astype(np.int16) - gB
+        if step > 1:                   # coarser: fewer distinct differences to store
+            dq = (step * np.rint(dq / step)).astype(np.int16)
+            dq = np.clip(gB + dq, -Q8MAX, Q8MAX) - gB
     dq[esc] = 0
     esc_idx = np.flatnonzero(esc.reshape(-1)).astype("<i4")
     if esc_idx.size:

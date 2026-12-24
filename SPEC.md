@@ -2,7 +2,7 @@
 
 The optional [adaptive encoding extension](#11-adaptive-encoding-extension-06) is specified in §11.
 
-Status: draft v1.13 (2026-12-23): `grid4` encoders with the original weights round so that small changes arrive in full (§3.2; no format change). v1.12: `copy` for a table that is stored twice, and xz streams with several blocks (§3.3). v1.11: changed model files as patches (§4.4). v1.10: adaptive encoding (§11); merging copies tensors one delta changes and adds sparse layers exactly (§4.6). v1.9: `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+Status: draft v1.14 (2026-12-24): merges round so that every delta's change arrives at its strength, and keep low-rank changes exact next to a few new codes (§4.6; no format change). v1.13: `grid4` encoders with the original weights round so that small changes arrive in full (§3.2; no format change). v1.12: `copy` for a table that is stored twice, and xz streams with several blocks (§3.3). v1.11: changed model files as patches (§4.4). v1.10: adaptive encoding (§11); merging copies tensors one delta changes and adds sparse layers exactly (§4.6). v1.9: `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -472,16 +472,35 @@ optional strength (default 1: their changes add up). Per tensor:
 - changed by one delta, at strength 1: that delta's entry and streams, copied;
 - only `lowrank`, `sparse` and `lowrank+sparse` layers (§11.2), on a `q4g` parent: one
   layer, `U = [a·U₁ | b·U₂ …]`, `V = [V₁; V₂ …]` (rank = the sum), sparse values summed
-  by position: exact to fp16. Indexed updates (§11.1) join as sparse values when at most
-  1/8 of the weights change apart from the low-rank part;
+  by position: exact to fp16;
+- such layers or indexed updates (§11.1) together with any other change, on a `q4g` parent:
+  the same, with the other changes as sparse values, when those change at most 1/8 of the
+  weights and the parent has room for a layer (v1.14; until v1.13 only with a kind of §11);
 - otherwise: `P + Σ αᵢ(Aᵢ − P)` in fp32, coded on the parent's grid (`grid4` /
-  `grid8`), or written `raw`;
+  `grid8`) with the rounding below, or written `raw`;
 - added or reshaped (new tokens): copied from the one delta that does it, at strength 1
   only; two deltas reshaping the same tensor is an error;
 - a `copy` that the parent doesn't have: a `copy` of the merged table, at any strength,
   since the parent uses that table for both. If the parent has the tensor, it stays a `copy`
   only while the merged table is the one it repeats.
-A merger should report `grid4` tensors that keep less than half of the added-up change.
+
+**Rounding a merge (v1.14, encoder only).** The parent's values sit on whole steps of the
+grid, and so do most changes of a `grid4` delta. Rounding their weighted sum to the nearest
+code then fails as a whole: at strength 0.75 a change of one step arrives as a full step, at
+0.25 not at all, and a low-rank change below half a step disappears. An encoder should
+instead round a value `y` (in steps) to `floor(y)` or `floor(y) + 1`, the latter in a share
+`y − floor(y)` of the cases, so that each change arrives at its strength on average. The
+reference encoder takes the parent and the deltas in fp32 without the fp16 rounding of a
+materialized tensor, and picks per tensor, separately for groups on the parent's scales
+throughout and for all others:
+- the nearest code, if with it `|Σ error·Tᵢ| ≤ 0.05·Σ Tᵢ²` for each delta's change
+  `Tᵢ = αᵢ(Aᵢ − P)`;
+- otherwise `floor(y) + 1` where `frac(k·φ) < y − floor(y)`, for the `k`-th value that isn't
+  whole (`φ = 2654435769 / 2³²`).
+
+`grid8` always uses the second rule. A merger should report `grid4` tensors in which less
+than half of one delta's change arrives.
+
 A model file changed by several deltas comes from the last one. The output carries
 `method: "merge"` and `merged_from` (each input's target, root and strength); it is
 verified like any delta. One delta with a strength writes that delta at that strength.

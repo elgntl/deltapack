@@ -271,8 +271,8 @@ def merge(base: str, *deltas: str, out: str, on: tuple = (), strength=None,
         say("note: more than one delta changes " + ", ".join(r["file_notes"]) +
             "; the last one's version is used", quiet)
     if r["lost"]:
-        say(f"note: in {len(r['lost'])} tensors (e.g. {r['lost'][0]}) the added-up change is too "
-            "small for 4-bit codes and most of it was lost. Low-rank and sparse deltas merge "
+        say(f"note: in {len(r['lost'])} tensors (e.g. {r['lost'][0]}) most of a delta's change "
+            "can't be stored in 4-bit codes and was lost. Low-rank and sparse deltas merge "
             "exactly; for others, merge the full models and make one delta from the result", quiet)
     return out
 

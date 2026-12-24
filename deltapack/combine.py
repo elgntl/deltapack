@@ -8,7 +8,8 @@ Merge:     several deltas made for the same parent -> one delta, each at an
            optional strength (default 1: their changes add up). A tensor that one
            delta changes, at strength 1, is copied as it is. Low-rank and sparse
            layers add exactly (the ranks add); other tensors are blended in fp32
-           and coded on the parent's grid (grid4 / grid8), or written raw.
+           and coded on the parent's grid (grid4 / grid8), rounded so that each
+           delta's change arrives at its strength (quant.merged_codes), or written raw.
 """
 from __future__ import annotations
 
@@ -237,7 +238,7 @@ def _add_layers(name, parent, views, strengths, changed, kinds, entries) -> dict
         else:
             rest = np.zeros(m * n, np.float32) if rest is None else rest
             rest += np.float32(strengths[i]) * (
-                views[i].tensor_f32(name) - parent.tensor_f32(name)).reshape(-1)
+                _exact(views[i], name) - _exact(parent, name)).reshape(-1)
             codes = True
     if codes and np.count_nonzero(rest) > rest.size / 8:
         return None
@@ -274,6 +275,18 @@ def _merge_copy(name, parent, views, strengths, done) -> dict | None:
             "shape": done[of].get("shape") or parent.tensors[of]["shape"]}
 
 
+def _exact(view, name) -> np.ndarray:
+    """The tensor in fp32, without the fp16 rounding of tensor_f32: a merge then starts on
+    whole steps of the grid. Matrix shape (SPEC §3.1) unless it is raw."""
+    e = view.tensors[name]
+    if e["kind"] == "raw":
+        return view.tensor_f32(name).astype(np.float32)
+    q, s = (view.q8g if e["kind"] == "q8g" else view.q4g)(name)
+    m = Q.mat(e["shape"])
+    w = (q.reshape(s.shape[0], s.shape[1], -1) * s.astype(np.float32)[..., None]).reshape(m)
+    return w + view.delta_f32(name).reshape(m) if e["kind"].startswith("q4g+") else w
+
+
 def _merge_tensor(name, parent, views, strengths, g, entries, codec, lost) -> dict:
     pe = parent.tensors.get(name)
     kinds = [v.dtensors.get(name, {"kind": "same"})["kind"] for v in views]
@@ -295,23 +308,25 @@ def _merge_tensor(name, parent, views, strengths, g, entries, codec, lost) -> di
         raise ValueError(f"{name}: a new or resized tensor can't take strength "
                          f"{strengths[changed[0]]:g}; give that delta strength 1")
     layers = all(kinds[i] in _LAYERS for i in changed)
-    # Merges of the older kinds alone stay readable by older versions.
-    if pe["kind"].startswith("q4g") and (
-            layers or any(kinds[i] in (*X.RESIDUAL, *X.INDEXED) for i in changed)):
-        if layers and len(P.layers_of(pe)) >= P.MAX_LAYERS:
+    # A low-rank change touches every weight by a little, which 4-bit codes can only hold on
+    # average. New codes alone stay codes, so that the result is a plain 4-bit model.
+    if pe["kind"].startswith("q4g") and any(kinds[i] in (*_LAYERS, *X.INDEXED) for i in changed):
+        full = len(P.layers_of(pe)) >= P.MAX_LAYERS
+        if layers and full:
             raise ValueError(f"{name}: parent already has {P.MAX_LAYERS} layers")
-        entry = _add_layers(name, parent, views, strengths, changed, kinds, entries)
+        entry = None if full else _add_layers(name, parent, views, strengths, changed, kinds, entries)
         if entry is not None:
             return entry
     # blend in fp32: W = P + Σ αᵢ (Aᵢ − P)
-    p = parent.tensor_f32(name).astype(np.float32).reshape(Q.mat(pe["shape"])
-                                                           if pe["kind"] != "raw" else pe["shape"])
-    w = p.copy()
-    for i in changed:
-        w += np.float32(strengths[i]) * (views[i].tensor_f32(name).reshape(p.shape) - p)
+    p = _exact(parent, name).reshape(Q.mat(pe["shape"]) if pe["kind"] != "raw" else pe["shape"])
+    parts = [np.float32(strengths[i]) * (_exact(views[i], name).reshape(p.shape) - p)
+             for i in changed]
+    w = p
+    for part in parts:
+        w += part
     if pe["kind"] == "q8g":
         qB, sB = parent.q8g(name)
-        streams = Q.grid8_encode(qB, sB, w, codec=codec)
+        streams = Q.grid8_encode(qB, sB, w, codec=codec, share=True)
         q, s = Q.grid8_apply(qB, sB, streams)
         for k, b in streams.items():
             entries[f"{name}::{k}"] = P._u8(b)
@@ -319,11 +334,16 @@ def _merge_tensor(name, parent, views, strengths, g, entries, codec, lost) -> di
                 "sha256_out": Q.digest_q8g(pe["shape"], q, s)}
     if pe["kind"].startswith("q4g"):
         qB, sB = parent.q4g(name)
-        streams = Q.grid_encode(qB, sB, w, g, codec=codec)
+        plan = Q.grid_plan(sB, w, g, qB=qB)
+        own = np.zeros(sB.shape, bool)
+        for i in changed:
+            own |= (views[i].q4g(name)[1] != sB if views[i].tensors[name]["kind"] != "raw" else True)
+        streams = Q.grid_encode(qB, sB, w, g, codec=codec, plan=plan,
+                                qF=Q.merged_codes(w, parts, sB, plan, own, g))
         q, s = Q.grid_apply(qB, sB, streams, g)
-        want = w - p
-        kept = float(np.vdot(Q.dequant(q, s, g).astype(np.float32) - p, want))
-        if kept < 0.5 * float(np.vdot(want, want)):
+        error = Q.dequant(q, s, g).astype(np.float32) - w
+        if any((error * t).sum(dtype=np.float64) < -0.5 * np.square(t).sum(dtype=np.float64)
+               for t in parts):
             lost.append(name)
         for k, b in streams.items():
             entries[f"{name}::{k}"] = P._u8(b)

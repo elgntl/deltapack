@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 import deltapack as dp
-from deltapack import adaptive as A, st
+from deltapack import adaptive as A, pack as P, st
 from test_adaptive import OPT, matrix
 from test_regressions import model
 
@@ -97,14 +97,20 @@ def test_merge_copies_what_only_one_delta_changes(tmp_path):
         np.testing.assert_array_equal(v.tensor_f32(n), one.tensor_f32(n))
 
 
-def test_merge_says_when_4_bit_codes_lose_the_change(tmp_path, pair, capfd):
+def test_merge_says_when_4_bit_codes_lose_a_change(tmp_path, pair, capfd):
     a, src, base = pair
+    q, s = P.Pack(base).q4g("w")
+    s = np.repeat(s.astype(np.float32), 32, axis=1)
     r = np.random.default_rng(6)
-    ds = [make(tmp_path, base, src, n, {"w": a + .002 * np.sign(r.normal(size=a.shape)).astype("f")},
-               "sign1") for n in ("one", "two")]
-    capfd.readouterr()
-    dp.merge(base, *ds, out=str(tmp_path / "m.mdp"))
-    assert "too small for 4-bit codes" in "".join(capfd.readouterr())
+    one = make(tmp_path, base, src, "one", {"w": a + .002 * np.sign(r.normal(size=a.shape)).astype("f")},
+               "sign1")
+    # A second change that pushes weights with the last codes further out: nothing can hold it.
+    out = np.where(q == 7, .3 * s, np.where(q == -8, -.3 * s, 0))
+    two = make(tmp_path, base, src, "two", {"w": (a + out).astype("f")}, "sparse")
+    for d, lost in ((one, False), (two, True)):
+        capfd.readouterr()
+        dp.merge(base, one, d, out=str(tmp_path / f"{lost}.mdp"))
+        assert ("can't be stored in 4-bit codes" in "".join(capfd.readouterr())) == lost
 
 
 # --------------------------------------------- base packs made before 0.5.1

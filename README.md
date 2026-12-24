@@ -222,11 +222,14 @@ deltapack merge Qwen2.5-0.5B-Instruct.mbp abliterated.mdp -o half.mdp --strength
 ```
 
 Low-rank and sparse updates merge exactly (their ranks add up), and a tensor that only one
-delta changes is copied as it is. Other changes are added up and stored on the base's
-grid; `merge` tells you if that loses a small change. On Qwen2.5-0.5B-Instruct, the abliterated delta (411 KB)
-merged with a Python LoRA delta (17.7 MB) gives one 18.1 MB delta that answers the
-exam question and writes the code. At strength 0.5 the abliterated delta no longer
-refuses but still warns.
+delta changes at strength 1 is copied as it is. A low-rank update also stays exact next to a
+delta that changes at most 1/8 of a tensor's weights; that takes more space than 4-bit codes,
+in the delta and in a GGUF made from it. Other changes are added up and rounded to the base's
+4-bit steps, so that on average each one arrives at the strength you gave.
+
+On Qwen2.5-0.5B-Instruct, the abliterated delta (411 KB) merged with a Python LoRA delta
+(17.7 MB) gives one 18.1 MB delta that answers the exam question and writes the code. At
+strength 0.5 the abliterated delta no longer refuses but still warns.
 
 ## Size and quality limits
 
