@@ -442,7 +442,13 @@ tuned = next(n for n in server.views if n != server.base_name)
 def live(name):
     """The server's weights now, against `name` built on the CPU."""
     want = TB.state_dict(server.views[name], "cpu", server.dtype)
-    return compare((want[n], server.params[n]) for n in want)
+    got = dict(server.params)
+    if hasattr(server, "_split"):        # from 0.8, a low-rank delta stays beside the weights
+        for n in server.linear:
+            for d, a in server._split(server.views[name], n)[1]:
+                u, v = server._factors(d, n)
+                got[n] = (got[n].float() + a * (u.float() @ v.float())).to(server.dtype)
+    return compare((want[n], got[n]) for n in want)
 swap = {}
 for name, label in ((tuned, "to the fine-tune"), (server.base_name, "back to the base")):
     t = time.time(); server.activate(name)

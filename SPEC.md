@@ -586,6 +586,12 @@ the `<!-- deltapack:packs` … `<!-- deltapack:end -->` block is kept.
   name. A request for another name copies in the tensors that differ (decoded and
   hash-checked from the packs) and restores the base's for tensors the previous
   model changed; the live weights are then bit-identical to `load()` of that chain.
+  Low-rank layers at the top of a tensor's chain are not written into the weights
+  (0.8): their factors are hash-checked once, kept in memory (least recently used
+  dropped above a quarter of the model's size) and added to the layer's output,
+  y = Wx + αU(Vx), in fp32 for an fp16 model. That equals `load()` up to rounding.
+  Only a plain `torch.nn.Linear` whose weight nothing else uses is served like this;
+  a tied table or another module type gets its weights rewritten.
   If a swap fails, the server marks its live model as unknown and reports
   HTTP 503 on `/health` until the next successful activation. That activation
   reloads any weights potentially affected by the interrupted swap.

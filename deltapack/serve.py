@@ -1,8 +1,10 @@
 """`deltapack serve`: an OpenAI-compatible server for one base pack and its deltas.
 
 One copy of the model is in memory. Each delta (or chain of deltas) is a model
-name; a request for another name swaps in only the tensors that differ, decoded
-from the packs (and hash-checked) on the way. Requests run one at a time.
+name. A low-rank delta (from a LoRA) stays beside the weights: its two small factors
+are added to a layer's output as the model runs, so switching to it rewrites nothing.
+For any other change, only the tensors that differ are rewritten, decoded from the
+packs on the way. Both are hash-checked. Requests run one at a time.
 
 Endpoints: GET /v1/models, POST /v1/chat/completions, POST /v1/completions
 (both with "stream": true), GET /health, and a chat page at GET /. A request may
@@ -23,6 +25,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import api
 from . import hub
+from . import methods as M
+from . import pack as P
+from . import quant as Q
 from . import torch_backend as TB
 from .ui import info as say
 
@@ -39,6 +44,18 @@ def changed_names(v) -> set:
     for lv in _levels(v):
         out |= {n for n, e in lv.dtensors.items() if e["kind"] != "same"}
     return out
+
+
+def _low_rank(applied, name) -> tuple:
+    """(streams, meta) of a delta's low-rank layer for one tensor, hash-checked."""
+    tm = applied.dtensors[name]
+    streams = {k: applied.d.get_bytes(f"{name}::d::{k}") for k in tm["streams"]}
+    meta, below = tm["delta_meta"], applied.parent.tensors[name]["sha256"]
+    if (M.stream_hash(streams) != tm["payload_sha256"] or
+            M.digest_unmerged("lowrank", below, streams, meta) != tm["sha256_out"]):
+        raise P.IntegrityError(f"tensor {name}: payload hash mismatch")
+    M.validate_lowrank(streams, Q.mat(tm["shape"]), meta)
+    return streams, meta
 
 
 def _before_stop(pieces, stop):
@@ -118,6 +135,15 @@ class Server:
         if tok is None:
             raise ValueError("the base pack has no tokenizer files, so it can't serve chat")
         self.params = dict(self.model.state_dict(keep_vars=True))
+        # Weights only a plain Linear layer uses: a low-rank change can be added to its output.
+        # A subclass may use its weight in other ways, and a tied one has a second user.
+        uses = {}
+        for n, t in self.params.items():
+            uses.setdefault(id(t), []).append(n)
+        self.linear = {f"{n}.weight": m for n, m in self.model.named_modules()
+                       if type(m) is torch.nn.Linear and uses.get(id(m.weight)) == [f"{n}.weight"]}
+        self.kept, self.hooks = {}, []               # delta root -> {name: factors}, least used first
+        self.keep_bytes = sum(t.numel() * t.element_size() for t in self.params.values()) // 4
         self.views = {base_name: self.base}
         self.toks = {base_name: (tok, self.model.generation_config)}
         for name, paths in entries:
@@ -126,7 +152,9 @@ class Server:
             if name in self.views:
                 raise ValueError(f"model name {name!r} is used twice")
             self.add(name, paths[1:], quiet)
-        self.current, self.live = (base_name, 1.0), set()   # live: names that differ from base
+        self.current = (base_name, 1.0)
+        self.live = {}                               # rewritten tensors: name -> hash, None if unsure
+        self.checked = set()                         # (view root, name) whose hashes were checked
         self.scaled = {}                                     # (name, strength) -> view
         self.lock = threading.Lock()
         self.created = int(time.time())
@@ -179,37 +207,102 @@ class Server:
             self.scaled[key] = Scaled(self.views[name], strength)
         return self.scaled[key]
 
+    def _split(self, v, name) -> tuple:
+        """(the view whose weights to run with, the low-rank layers of `v` above it as
+        [(delta view, strength)], bottom first) for one tensor."""
+        layers = []
+        while hasattr(v, "dtensors"):
+            kind = v.dtensors[name]["kind"] if name in v.dtensors else "same"
+            if kind == "lowrank" and name in self.linear:
+                layers.insert(0, (getattr(v, "applied", v), getattr(v, "alpha", 1.0)))
+            elif kind != "same":
+                break
+            v = v.parent
+        return v, layers
+
+    def _factors(self, delta, name) -> tuple:
+        """(U, V) of a delta's low-rank layer, kept on the device once read."""
+        kept = self.kept[delta.root] = self.kept.pop(delta.root, {})      # now the last used
+        if name not in kept:
+            streams, meta = _low_rank(delta, name)
+            m, n = Q.mat(delta.tensors[name]["shape"])
+            r = int(meta["rank"])
+            # fp16 can overflow between the two factors, so an fp16 model multiplies in fp32.
+            dtype = self.params[name].dtype
+            dtype = self.torch.float32 if dtype == self.torch.float16 else dtype
+            kept[name] = tuple(TB._upload(self.torch, streams[k], "<f2", self.device).reshape(shape)
+                               .to(dtype) for k, shape in (("U", (m, r)), ("V", (r, n))))
+        return kept[name]
+
+    def _forget(self, used: set):
+        """Drop the least used low-rank factors above the memory limit, never those in use."""
+        size = {root: sum(t.numel() * t.element_size() for uv in kept.values() for t in uv)
+                for root, kept in self.kept.items()}
+        for root in list(self.kept):
+            if sum(size.values()) <= self.keep_bytes:
+                break
+            if root not in used:
+                del self.kept[root], size[root]
+
+    def _beside(self, parts: list):
+        """A forward hook adding low-rank layers [(U, V, strength)] to a Linear's output."""
+        linear = self.torch.nn.functional.linear
+
+        def hook(module, args, out):
+            for u, v, a in parts:
+                out = out + (linear(linear(args[0].to(v.dtype), v), u) * a).to(out.dtype)
+            return out
+        return hook
+
     def activate(self, name: str, strength: float | None = None) -> float:
-        """Make the live weights `name`'s (at `strength`); returns seconds spent."""
+        """Make the live model `name` (at `strength`); returns seconds spent."""
         key = (name, 1.0 if strength is None else float(strength))
         if key == self.current:
             return 0.0
         t0 = time.time()
         v = self.view(name, strength)
-        want = changed_names(v)
-        shared = set()
-        if self.current[0] is not None and self.current[1] == key[1] == 1.0:
-            old = self.views[self.current[0]]
-            for n in self.live & want:
-                if old.tensors[n]["sha256"] == v.tensors[n]["sha256"]:
-                    # Validate the incoming chain even when the live parameter
-                    # can stay in place. A failed switch always bypasses reuse.
-                    v.digest(n)
-                    shared.add(n)
+        want, parts, used = {}, {}, set()
+        for n in sorted(changed_names(v)):
+            src, layers = self._split(v, n)
+            if hasattr(src, "dtensors"):
+                want[n] = src
+            if layers:
+                parts[n] = [(*self._factors(d, n), a) for d, a in layers]
+                used |= {d.root for d, _ in layers}
         try:
             with self.torch.no_grad():
-                for n in sorted(self.live - want):           # back to the base
-                    self.params[n].copy_(TB.tensor(self.base, n, self.device, self.params[n].dtype))
-                for n in sorted(want - shared):
-                    self.params[n].copy_(TB.tensor(v, n, self.device, self.params[n].dtype))
+                for n in sorted(set(self.live) - set(want)):           # back to the base
+                    self._write(self.base, n)
+                    del self.live[n]
+                for n, src in want.items():
+                    # A blend's hash names its delta and strength, not the weights it started from.
+                    blend = getattr(src, "mode", {}).get(n) == "blend"
+                    sha = None if blend else src.tensors[n]["sha256"]
+                    if sha is not None and self.live.get(n) == sha:
+                        # The weights can stay, but the incoming chain is still checked once.
+                        if (src.root, n) not in self.checked:
+                            src.digest(n)
+                    else:
+                        self.live[n] = None
+                        self._write(src, n)
+                        self.live[n] = sha
+                    self.checked.add((src.root, n))
         except BaseException:
-            # We may have overwritten any subset of these tensors. Force a full
-            # repair on the next activation, including a request for the old key.
-            self.live = self.live | want
+            # We may have overwritten any subset of these tensors, maybe one of them half.
+            # Force a full repair on the next activation, including a request for the old key.
+            self.live = dict.fromkeys({*self.live, *want})
             self.current = (None, 1.0)
             raise
-        self.live, self.current = want, key
+        for h in self.hooks:
+            h.remove()
+        self.hooks = [self.linear[n].register_forward_hook(self._beside(x)) for n, x in parts.items()]
+        self._forget(used)
+        self.current = key
         return time.time() - t0
+
+    def _write(self, view, name):
+        t = self.params[name]
+        t.copy_(TB.tensor(view, name, self.device, t.dtype))
 
     # ------------------------------------------------------------- generation
 

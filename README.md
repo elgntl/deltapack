@@ -340,9 +340,21 @@ looks for).
 ## Serving many fine-tunes from one model
 
 `serve` runs a chat page and an OpenAI-compatible server. The base stays in memory
-once and each delta is a model name; a request for another model swaps in only the
-tensors that delta changes, and the weights are then bit-identical to loading that model
-alone. Give it deltas (files or Hugging Face names) and it finds their base:
+once and each delta is a model name, so a request picks the model it wants. How long
+switching takes depends on the delta:
+
+| Delta | What `serve` does | Qwen2.5-1.5B on a 4-core CPU |
+|---|---|---|
+| made from a LoRA (`lowrank`) | keeps it beside the base and adds its effect as the model runs; no weight is rewritten | 0.1 s the first time, then about 1 ms |
+| anything else | rewrites the tensors that delta changes; the weights are then bit-identical to loading that model alone | 4 to 10 s |
+
+A delta beside the base answers like the same model loaded whole, up to rounding: a long
+answer can still take another word here and there. `serve` keeps recently used ones in
+memory, up to a quarter of the model's size. A LoRA on top of a full fine-tune
+(`chat=instruct.mdp,lora.mdp`) works the same way, so switching between two LoRAs on one
+fine-tune is just as quick.
+
+Give it deltas (files or Hugging Face names) and it finds their base:
 
 ```bash
 pip install "deltapack[torch]"
