@@ -160,7 +160,7 @@ def code(text):
 
 def notebook(name, cells, gpu=False):
     nb = nbf.v4.new_notebook()
-    nb.cells = cells
+    nb.cells = [nbf.from_dict(dict(c, id=f"cell-{i}")) for i, c in enumerate(cells)]  # not random
     nb.metadata = {"colab": {"provenance": [], "toc_visible": True},
                    "kernelspec": {"name": "python3", "display_name": "Python 3"},
                    "language_info": {"name": "python"}}
@@ -345,7 +345,7 @@ The install builds llama.cpp, which takes a few minutes.
     code('''# @title 1 · Pick the models { display-mode: "form" }
 base_model = "Qwen/Qwen2.5-0.5B-Instruct"  # @param {type:"string"}
 fine_tune = "huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3"  # @param {type:"string"}
-# @markdown Llama and Qwen2/Qwen3 models are supported.'''),
+# @markdown Llama, Mistral, Qwen2/Qwen3, Gemma and Phi-3 models are supported.'''),
     code('''# @title 2 · Base pack, delta, GGUF { display-mode: "form" }
 base = dp.base(base_model)
 delta = dp.make(base, fine_tune)
