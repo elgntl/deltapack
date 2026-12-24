@@ -392,6 +392,7 @@ def test_split_files(tmp_path, gguf, monkeypatch):
 @pytest.mark.parametrize("arch, outtype", [("qwen2", "q8_0"), ("gemma3", "f16"), ("llama", "bf16"),
                                            ("phi3", "f32")])
 def test_the_header_reads_as_with_the_gguf_package(tmp_path, gguf, arch, outtype, monkeypatch):
+    pytest.importorskip("torch")
     monkeypatch.chdir(tmp_path)
     _tiny_model("m", arch, np.random.default_rng(0))
     _convert("m", "m.gguf", outtype)
@@ -504,6 +505,7 @@ def _pad_shapes(gguf, path):
 @pytest.mark.parametrize("arch, outtype", [("llama", "q8_0"), ("gemma3", "q8_0"), ("qwen2", "f16")])
 def test_shapes_with_four_dimensions(tmp_path, gguf, arch, outtype, monkeypatch):
     """The same model either way: as a delta, as a folder with its base, and by itself."""
+    pytest.importorskip("torch")
     monkeypatch.chdir(tmp_path)
     base, ft, *_ = _pair(tmp_path, arch)
     _convert(ft, "a.gguf", outtype)
