@@ -2,7 +2,7 @@
 
 The optional [adaptive encoding extension](#11-adaptive-encoding-extension-06) is specified in §11.
 
-Status: draft v1.14 (2026-12-24): merges round so that every delta's change arrives at its strength, and keep low-rank changes exact next to a few new codes (§4.6; no format change). v1.13: `grid4` encoders with the original weights round so that small changes arrive in full (§3.2; no format change). v1.12: `copy` for a table that is stored twice, and xz streams with several blocks (§3.3). v1.11: changed model files as patches (§4.4). v1.10: adaptive encoding (§11); merging copies tensors one delta changes and adds sparse layers exactly (§4.6). v1.9: `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+Status: draft v1.15 (2026-12-24): GGUF files as fine-tunes (§4.5.1, informative; no format change). v1.14: merges round so that every delta's change arrives at its strength, and keep low-rank changes exact next to a few new codes (§4.6; no format change). v1.13: `grid4` encoders with the original weights round so that small changes arrive in full (§3.2; no format change). v1.12: `copy` for a table that is stored twice, and xz streams with several blocks (§3.3). v1.11: changed model files as patches (§4.4). v1.10: adaptive encoding (§11); merging copies tensors one delta changes and adds sparse layers exactly (§4.6). v1.9: `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -455,6 +455,43 @@ reordered), Qwen2/Qwen3, Gemma/Gemma 2/Gemma 3 (norm weights stored as `1 + w`;
 takes whole rows), Phi-3 (fused qkv and gate/up kept as they are; for long-context
 models the `rope_factors_long/short` tensors and the attention factor computed from
 config.json, as the converter does).
+
+### 4.5.1 GGUF import (informative, v1.15)
+
+A GGUF file can be the fine-tune of a delta, or be written as a safetensors folder. Names,
+row order and offsets are those of §4.5, the other way around. A pack made from a GGUF file
+is an ordinary pack: nothing in the format says where the values came from, except
+`target_id`.
+
+A rounded block stores its grid: a scale `s` and, for some types, an offset `z`; code `c`
+stands for `z + s·c`. Taken as they are, the values differ from the base nearly everywhere,
+by the rounding. With the base's original weights `B` at hand the encoder uses the grid
+instead. `moved(X) = V − round(X)`, where `V` are the file's values and `round` puts `X` on
+the file's own grid; it is 0 where `X` rounds to the file's code. Which quantizer chose the
+scales, and whether it used an importance matrix, doesn't matter. Borders of the rounding
+get some slack (2⁻¹¹ of the weight) for types whose quantizers choose codes before they
+round the scale to fp16.
+
+1. `D = moved(B)`. If it is 0 everywhere, the tensor is the base's, exactly. This holds for
+   every tensor the fine-tune left alone.
+2. The expected value of `D` is the change, but each weight that crossed a border moved by a
+   whole step. A low-rank part of the change is separated from that noise: singular values
+   of `V − B` (or of `D`, if that is the smaller) above 1.1 times the largest one of the
+   noise alone. For the noise, use `V − B − D`, or the remainder with random signs.
+3. Repeat with the low-rank part `L` added to `B`: the remainder `R = moved(B + L)` is
+   smaller, so its noise is too, and weaker directions show. Stop when `Σ|R|` falls by less
+   than a fifth, after at most 6 rounds.
+4. If `Σ|R|` is at most 15% of `Σ|D|`, the tensor is `B + L`. Otherwise it is `B + L + R`:
+   the remainder is noisy, but right on average, so changes that aren't low-rank arrive.
+
+For a model on its own (`from-gguf --base`), a tensor gets the file's values `V` instead if
+`Σ R²` (or `Σ D²`, without a low-rank part) is above `Σ (V − B − D)²`: next to a change larger
+than the rounding, `V` has less noise. A delta keeps `B + L + R`, whose unmoved weights cost
+nothing to store.
+
+Types: `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K` to `Q6_K`, `IQ4_NL`, `IQ4_XS`. Tensors of
+other types, and all tensors if `B` isn't at hand, are used with the file's values. `F16`,
+`BF16` and `F32` tensors are compared after rounding `B` to that type.
 
 ### 4.6 Strength and merging (v1.7)
 

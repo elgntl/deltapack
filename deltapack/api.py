@@ -21,6 +21,7 @@ import os
 import shutil
 import tempfile
 
+from . import gguf_import as GI
 from . import hub
 from . import methods as M
 from . import pack as P
@@ -30,12 +31,16 @@ from .ui import Progress, file_size, info as say, size
 
 
 def _name(ref: str) -> str:
+    if GI.is_gguf(ref):
+        return GI.model_name(ref)
     return os.path.basename(os.path.normpath(ref.split("@")[0])) or "model"
 
 
 def _ref(ref: str) -> str:
     """What a pack records about where a model came from: a Hub name as given,
     a local path only by its folder name (never the full path)."""
+    if GI.is_gguf(ref):
+        return ref if hub.GGUF_FILE.match(ref) and not os.path.exists(ref) else os.path.basename(ref)
     return ref if hub.is_repo_id(ref) else _name(ref)
 
 
@@ -73,7 +78,7 @@ def base(model: str, out: str | None = None, *, group: int = 32, output_bits: in
 def _parent_weights(parent) -> str | None:
     """The original weights of the model the delta goes on, if known and reachable."""
     ref = parent.meta.get("target_id") or parent.meta.get("source")
-    if ref and (os.path.exists(ref) or hub.is_repo_id(ref)):
+    if ref and not GI.is_gguf(ref) and (os.path.exists(ref) or hub.is_repo_id(ref)):
         return ref
     return None
 
@@ -84,7 +89,9 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
          target_size=None, max_kl=None, optimize=None, max_error=None, eval_text=None,
          calib=None) -> str:
     """Make a delta pack (.mdp) that turns `base` (plus the deltas in `on`, in
-    order) into `finetune`.
+    order) into `finetune`: a model folder, a Hugging Face name, a LoRA adapter, or a
+    GGUF file ("file.gguf" or "org/repo/file.gguf"). With the original weights at hand,
+    the rounding in a GGUF file is told apart from the fine-tune's changes.
 
     method "auto" picks per tensor: a small low-rank adapter where the change is
     low-rank, otherwise new 4-bit codes. It needs the original weights of the
@@ -99,7 +106,8 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
     log = None if quiet else say
     chain = hub.resolve([base, *on], log)
     parent = open(*chain, quiet=True)
-    ft = hub.model(finetune, log)
+    gg = hub.gguf(finetune, log) if GI.is_gguf(finetune) else None
+    ft = gg or hub.model(finetune, log)
     out = out or _name(finetune) + ".mdp"
     from . import lora
     controls = dict(target_size=target_size, max_kl=max_kl, optimize=optimize,
@@ -109,7 +117,7 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
     if calib is not None:
         from .tlm import load_hessians
         controls.update(hess=load_hessians(calib), calib_path=calib)
-    if lora.is_adapter(ft):
+    if not gg and lora.is_adapter(ft):
         if method in M.ADVANCED or any(v is not None for v in controls.values()):
             raise ValueError("adaptive encoding needs a full checkpoint. Merge the LoRA first")
         with builtins.open(os.path.join(ft, "adapter_config.json")) as f:
@@ -125,7 +133,8 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
         bar.done(f"{out}  {size(file_size(out))}  ({mix})")
         return out
     # Whole and indexed codes don't need the original weights: don't download them.
-    infer = method not in ("full", *X.INDEXED) or parent.meta.get("source_weights_sha256")
+    infer = (gg or method not in ("full", *X.INDEXED)
+             or parent.meta.get("source_weights_sha256"))
     found = _parent_weights(parent) if infer and not base_weights else None
     bw = base_weights or found
     if method in ("auto", "lowrank", "sign1", "sparse", "lowrank+sparse") and not bw:
@@ -138,7 +147,38 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
     elif method == "auto-v2" and not bw:
         say("note: original base weights not found, so small changes may be rounded away "
             "(pass --base-weights for smaller, closer deltas)", quiet)
-    bw_path = hub.model(bw, log) if bw and method != "grid4" else None
+    if gg and not bw:
+        say("note: without the original base weights the rounding in a GGUF file can't be told "
+            "from the fine-tune's changes, so this delta is much larger (pass --base-weights)",
+            quiet)
+    bw_path = hub.model(bw, log) if bw and (gg or method != "grid4") else None
+    tmp = None
+
+    def model(weights):
+        """The fine-tune as pack_delta takes it."""
+        nonlocal tmp
+        if not gg:
+            return ft
+        m = GI.on_pack(gg, parent, weights, opt, log)
+        if max_kl is None:
+            return m
+        from .hfout import export_folder             # it is run, so it has to be a folder
+        tmp = tmp or tempfile.mkdtemp(prefix=".deltapack-", dir=os.path.dirname(os.path.abspath(out)))
+        path = os.path.join(tmp, "model")
+        shutil.rmtree(path, ignore_errors=True)
+        export_folder(m, path)
+        return path
+
+    try:
+        return _make(parent, model, out, finetune, method, bw_path, found, opt, quiet, controls,
+                     chain[0])
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _make(parent, model, out, finetune, method, bw_path, found, opt, quiet, controls, base):
+    ft = model(bw_path)
     bar = Progress("delta pack", quiet)
     try:
         meta = P.pack_delta(parent, ft, out, target_id=_ref(finetune), parent_id=P._label(parent),
@@ -153,17 +193,42 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
             f"using {fallback} without source weights (pass the original weights with "
             "--base-weights for smaller deltas)",
             quiet)
+        ft = model(None)
         bar = Progress("delta pack", quiet)
         meta = P.pack_delta(parent, ft, out, target_id=_ref(finetune),
                             parent_id=P._label(parent), method=fallback, opt=opt, progress=bar, **controls)
     counts = json.loads(meta.get("kinds", "{}"))
     mix = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
     bar.done(f"{out}  {size(file_size(out))}" + (f"  ({mix})" if mix else ""))
-    base_bytes = file_size(chain[0])
+    base_bytes = file_size(base)
     if file_size(out) > 0.75 * base_bytes:
         say(f"note: this delta is {file_size(out) / base_bytes:.0%} of the base pack's size. "
             "The model changed almost everywhere (a retrain?); a new base pack "
             "(`deltapack base`) is about as big and a little more accurate.", quiet)
+    return out
+
+
+def from_gguf(gguf: str, out: str | None = None, *, base: str | None = None,
+              quiet: bool = False) -> str:
+    """Turn a GGUF file ("file.gguf" or "org/repo/file.gguf") into a normal safetensors
+    model folder.
+
+    base: the model it was fine-tuned from (folder or Hugging Face name). Its settings
+    and tokenizer are used, and its weights tell the rounding in the file apart from the
+    fine-tune's changes. Without it, everything comes from the file, as it is there."""
+    log = None if quiet else say
+    path = hub.gguf(gguf, log)
+    out = out or _name(gguf)
+    if os.path.exists(out) and (not os.path.isdir(out) or os.listdir(out)):
+        raise ValueError(f"{out} already exists and is not empty; choose a new folder")
+    m = GI.on_model(path, hub.model(base, log), log) if base else GI.alone(path, log)
+    from .hfout import export_folder
+    bar = Progress("writing", quiet)
+    export_folder(m, out, progress=bar)
+    bar.done(f"{out}  {size(file_size(out))}")
+    if not base:
+        for n in GI.notes(m.r):
+            say(n, quiet)
     return out
 
 

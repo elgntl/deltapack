@@ -36,6 +36,10 @@ class TensorRef:
     array: np.ndarray  # raw storage view (bf16 -> uint16)
 
 
+def from_bytes(name: str, dtype: str, shape: tuple, data: bytes) -> TensorRef:
+    return TensorRef(name, dtype, shape, np.frombuffer(data, _NP[dtype]).reshape(shape))
+
+
 def to_f32(t: TensorRef) -> np.ndarray:
     if t.dtype == "BF16":
         return (t.array.astype(np.uint32) << 16).view(np.float32)
@@ -232,8 +236,10 @@ def write(path: str, tensors: dict, metadata: dict | None = None):
 
 
 def open_model(path: str) -> dict:
-    """A model = one .safetensors file or a directory of shards.
-    Returns name -> (SafeFile, name)."""
+    """A model = one .safetensors file or a directory of shards (or a GGUF file opened
+    with gguf_import). Returns name -> the file it is in."""
+    if hasattr(path, "open_model"):
+        return path.open_model()
     files = ([os.path.join(path, f) for f in sorted(os.listdir(path))
               if f.endswith(".safetensors")] if os.path.isdir(path) else [path])
     if not files:

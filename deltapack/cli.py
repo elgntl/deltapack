@@ -108,7 +108,8 @@ def _simple_commands(sub):
                        description="Make a delta pack that turns BASE (plus any --on deltas) "
                                    "into FINETUNE.")
     m.add_argument("base", help="base pack: a .mbp file or one on Hugging Face (org/repo)")
-    m.add_argument("finetune", help="fine-tuned model: folder or Hugging Face name")
+    m.add_argument("finetune", help="fine-tuned model: folder, Hugging Face name, or a GGUF "
+                                    "file (FILE.gguf or org/repo/FILE.gguf)")
     m.add_argument("-o", "--out", help="output file (default: <fine-tune name>.mdp)")
     m.add_argument("--on", action="append", default=[], metavar="DELTA",
                    help="build on top of these deltas, in order (a chain: e.g. base -> "
@@ -191,6 +192,21 @@ def _simple_commands(sub):
                     help="a llama.cpp checkout to take the converter from (default: a "
                          "pinned copy, downloaded once)")
     gg.add_argument("-q", "--quiet", action="store_true")
+
+    fg = sub.add_parser("from-gguf", help="turn a GGUF file into a normal safetensors model",
+                        description="Write a GGUF model (llama.cpp, Ollama, LM Studio) as a "
+                                    "normal Hugging Face model folder with safetensors "
+                                    "weights. With --base, the rounding in the file is told "
+                                    "apart from the fine-tune's changes. To make a delta, "
+                                    "`deltapack make BASE FILE.gguf` does this by itself.")
+    fg.add_argument("gguf", metavar="FILE.gguf",
+                    help="GGUF file, or one on Hugging Face (org/repo/FILE.gguf)")
+    fg.add_argument("-o", "--out", help="output folder (default: the file's name)")
+    fg.add_argument("--base", metavar="MODEL",
+                    help="the model it was fine-tuned from, folder or Hugging Face name: its "
+                         "settings and tokenizer are used, and its weights where the "
+                         "fine-tune didn't change them")
+    fg.add_argument("-q", "--quiet", action="store_true")
 
     ol = sub.add_parser("ollama", help="put base + deltas into Ollama in one step",
                         description="Export to GGUF (as `deltapack gguf` does) and add the result "
@@ -461,6 +477,8 @@ def _run(args):
                  adapter_only=args.adapter_only,
                  llama_cpp=args.llama_cpp, quiet=args.quiet, strength=args.strength,
                  merge_type=args.merge_type)
+    elif args.cmd == "from-gguf":
+        api.from_gguf(args.gguf, args.out, base=args.base, quiet=args.quiet)
     elif args.cmd == "ollama":
         api.ollama(*args.packs, name=args.name, strength=args.strength,
                    merge_type=args.merge_type, keep=args.keep, llama_cpp=args.llama_cpp,

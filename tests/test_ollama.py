@@ -3,6 +3,7 @@ itself is tested in test_gguf.py)."""
 import json
 import os
 import sys
+import types
 
 import numpy as np
 import pytest
@@ -92,3 +93,10 @@ def test_ollama_explains_what_is_missing(tmp_path, fake, monkeypatch):
     monkeypatch.delenv("DELTAPACK_OLLAMA", raising=False)
     with pytest.raises(ValueError, match="Ollama isn't installed.*ollama.com/download"):
         to_ollama.binary()
+
+
+def test_name_of_a_model_made_from_a_gguf_file():
+    view = lambda ref: types.SimpleNamespace(meta={"target_id": ref})
+    assert to_ollama.default_name(view("q/M-GGUF/M-7B.Q8_0.gguf")) == "m-7b.q8_0"
+    assert to_ollama.default_name(view("M-Q4_K_M-00001-of-00002.gguf"), 0.5) == \
+        "m-q4_k_m:strength-0.5"

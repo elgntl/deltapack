@@ -20,16 +20,35 @@ from .files import SUFFIXES
 
 REPO = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+$")
 HUB_FILE = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+/(.+\.(mbp|mdp))$")
+GGUF_FILE = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+/(.+\.gguf)$", re.I)
 PACK_EXT = (".mbp", ".mdp")
 
 
 def _hub():
     try:
         import huggingface_hub
+        import huggingface_hub.errors  # not loaded by the line above
     except ImportError:
         raise ValueError("this needs the Hugging Face Hub client: pip install huggingface_hub") \
             from None
     return huggingface_hub
+
+
+def _no_access(repo: str, e: Exception) -> ValueError:
+    """The error for a repo that Hugging Face doesn't give out."""
+    sign_in = "set HF_TOKEN or run `hf auth login`"
+    if type(e).__name__ == "GatedRepoError":
+        return ValueError(f"{repo} is gated: open https://huggingface.co/{repo} and accept its "
+                          f"terms, then sign in with a token of the same account ({sign_in})")
+    return ValueError(f"{repo}: not found on Hugging Face (for a private one, sign in first: "
+                      f"{sign_in})")
+
+
+def _repo_of(model: str | None) -> str | None:
+    """The Hub repo of a model or GGUF file named the Hub's way; None for a local one."""
+    if model and GGUF_FILE.match(model):
+        return "/".join(model.split("/")[:2])
+    return model if model and REPO.match(model) else None
 
 
 def is_repo_id(s: str) -> bool:
@@ -38,6 +57,9 @@ def is_repo_id(s: str) -> bool:
 
 def model(path_or_id: str, log=None) -> str:
     """Local path, or download a Hub model and return its snapshot directory."""
+    if path_or_id.lower().endswith(".gguf"):
+        raise ValueError(f"{path_or_id} is a GGUF file, and this needs a normal model: write one "
+                         f"with `deltapack from-gguf {path_or_id} -o FOLDER` and use that folder")
     if os.path.exists(path_or_id):
         return path_or_id
     repo, _, rev = path_or_id.partition("@")
@@ -50,13 +72,55 @@ def model(path_or_id: str, log=None) -> str:
     patterns = ["*.safetensors", "*.safetensors.index.json"] + [f"*{s}" for s in SUFFIXES]
     try:
         path = hub.snapshot_download(repo, revision=rev or None, allow_patterns=patterns)
-    except hub.errors.RepositoryNotFoundError:
-        raise ValueError(f"{repo}: not found on Hugging Face (private models need "
-                         "`hf auth login` first)") from None
+    except hub.errors.RepositoryNotFoundError as e:         # also the gated ones
+        raise _no_access(repo, e) from None
     if not any(f.endswith(".safetensors") for f in os.listdir(path)):
+        found = _gguf_files(hub, repo, rev or None)
+        if found:
+            raise ValueError(f"{repo} holds GGUF files: name one of them, e.g. {repo}/{found[0]} "
+                             f"({len(found)} there; the larger the file, the closer the result)")
         raise ValueError(f"{path_or_id}: no .safetensors weights in this repo "
                          "(older .bin checkpoints are not supported)")
     return path
+
+
+def _gguf_files(hub, repo: str, rev=None) -> list[str]:
+    """The GGUF models in a repo, the best to start from first."""
+    return sorted((f for f in hub.list_repo_files(repo, revision=rev)
+                   if f.lower().endswith(".gguf") and "mmproj" not in f.lower()), key=_closeness)
+
+
+def _closeness(name: str) -> tuple:
+    """Sort GGUF files by how close they are to the original: 8 bits first (16 bits are
+    twice the download for little more), then the rest."""
+    order = ("q8_0", "q6_k", "bf16", "f16", "fp16", "q5_k_m", "q5", "q4_k_m", "q4")
+    return next((i for i, k in enumerate(order) if k in name.lower()), len(order)), name
+
+
+def gguf(path_or_id: str, log=None) -> str:
+    """Local .gguf file, or "org/repo/file.gguf" downloaded from the Hub (all its parts,
+    if it is split)."""
+    from .gguf_import import parts
+    if os.path.exists(path_or_id):
+        return path_or_id
+    m = GGUF_FILE.match(path_or_id)
+    if not m:
+        raise ValueError(f"{path_or_id}: no such file (a GGUF file on Hugging Face is written "
+                         "'org/repo/file.gguf')")
+    hub = _hub()
+    repo = path_or_id[: -len(m.group(1)) - 1]
+    if log:
+        log(f"downloading {path_or_id} from Hugging Face (cached after the first time)")
+    try:
+        got = {f: hub.hf_hub_download(repo, f) for f in parts(m.group(1))}
+    except hub.errors.RepositoryNotFoundError as e:
+        raise _no_access(repo, e) from None
+    except hub.errors.EntryNotFoundError:
+        there = _gguf_files(hub, repo)
+        raise ValueError(f"{repo} on Hugging Face has no file {m.group(1)}" + (
+            "; it has " + ", ".join(there[:8]) + (", …" if len(there) > 8 else "")
+            if there else "")) from None
+    return got[m.group(1)]
 
 
 def pack(path_or_id: str, log=None) -> str:
@@ -110,8 +174,7 @@ def _repo_packs(repo: str) -> list[str]:
         files = _api().list_repo_files(repo)
     except Exception as e:
         if type(e).__name__ in ("RepositoryNotFoundError", "GatedRepoError"):
-            raise ValueError(f"{repo}: not found on Hugging Face (private repos need "
-                             "`hf auth login` first)") from None
+            raise _no_access(repo, e) from None
         files = [r[len(repo) + 1:] for r, _ in cached_packs() if r.startswith(repo + "/")]
         if not files:
             raise ValueError(f"{repo}: can't reach Hugging Face ({type(e).__name__}) and "
@@ -182,11 +245,11 @@ def find_local(root: str, dirs=(), *, exclude=()) -> str | None:
     return None
 
 
-def resolve(refs, log=None) -> list[str]:
+def resolve(refs, log=None, known=()) -> list[str]:
     """Packs named any way -> local paths, base first. When the first is a delta,
     the packs under it (its base, and any deltas it goes on) are added, found by
-    fingerprint: next to it, in the current folder, among downloaded packs, then
-    on the Hub."""
+    fingerprint: among `known` files, next to it, in the current folder, among
+    downloaded packs, then on the Hub."""
     from . import pack as P
     from . import st
     refs = list(refs)
@@ -206,8 +269,9 @@ def resolve(refs, log=None) -> list[str]:
         if meta.get("format") != P.MDP:
             return below[::-1] + [p for p, _ in got]
         root = meta["base_root_sha256"]
-        local = find_local(root, [os.path.dirname(os.path.abspath(path)), os.getcwd()],
-                           exclude=visited)
+        local = next((p for p in known if out_root(p) == root
+                      and os.path.realpath(p) not in visited), None) or find_local(
+            root, [os.path.dirname(os.path.abspath(path)), os.getcwd()], exclude=visited)
         if local:
             path = local
         else:
@@ -281,8 +345,8 @@ def _card(repo: str, packs: dict, old: str | None) -> str:
         tags.add(root_tag(p["root"]))
         if p.get("needs_root"):
             tags.add(on_tag(p["needs_root"]))
-        if p.get("model") and REPO.match(p["model"]):
-            sources.add(p["model"])
+        if _repo_of(p.get("model")):
+            sources.add(_repo_of(p["model"]))
         if p.get("license"):
             licenses.add(p["license"])
     names = sorted(packs)
@@ -375,7 +439,8 @@ def _yaml_dump(d: dict) -> str:
 
 def _license(model: str) -> str | None:
     """The license on a Hub model's card ('apache-2.0', ...), if it has one."""
-    if not model or not REPO.match(model):
+    model = _repo_of(model)
+    if not model:
         return None
     try:
         cd = getattr(_api().model_info(model), "card_data", None)

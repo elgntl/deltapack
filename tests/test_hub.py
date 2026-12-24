@@ -251,3 +251,16 @@ def test_card_says_how_to_use_and_whose_weights(tmp_path, fake, monkeypatch):
     dp.push(b, "dana/base", quiet=True)
     card = fake.files["dana/base"]["README.md"].decode()
     assert "4-bit [deltapack](https://github.com/elgntl/deltapack) base pack of `acme/Base-7B`" in card
+
+
+def test_card_of_a_delta_made_from_a_gguf_file(tmp_path, fake, monkeypatch):
+    """The model to credit is the repo the file is in."""
+    _, _, a = _three(tmp_path, monkeypatch, seed=9)
+    real = dp.api.info
+    monkeypatch.setattr(dp.api, "info", lambda p: dict(real(p), model="q/M-GGUF/M.Q8_0.gguf"))
+    fake.licenses = {"q/M-GGUF": "mit"}
+    dp.push(a, quiet=True)
+    card = fake.files["me/Abl-deltapack"]["README.md"].decode()
+    assert "- q/M-GGUF\n" in card and "license: mit" in card
+    assert "The weights are those of `q/M-GGUF`, under its license (mit)" in card
+    assert "`q/M-GGUF/M.Q8_0.gguf`" in card      # and which file it was
