@@ -180,7 +180,7 @@ def _read(gguf, path):
 
 
 @pytest.mark.parametrize("arch", sorted(ARCHS))
-def test_model_matches_llama_cpp_converter(tmp_path, gguf, arch):
+def test_model_matches_llama_cpp_converter(tmp_path, gguf, arch, monkeypatch):
     pytest.importorskip("torch")
     rng = np.random.default_rng(1)
     base_w = _tiny_model(str(tmp_path / "base"), arch, rng)
@@ -198,7 +198,7 @@ def test_model_matches_llama_cpp_converter(tmp_path, gguf, arch):
         if n != "model.safetensors":
             (tmp_path / "ft" / n).write_bytes((tmp_path / "base" / n).read_bytes())
 
-    os.chdir(tmp_path)
+    monkeypatch.chdir(tmp_path)
     b = dp.base(str(tmp_path / "base"), "base.mbp", quiet=True)
     d = dp.make(b, str(tmp_path / "ft"), "ft.mdp", method="lowrank",
                 base_weights=str(tmp_path / "base"), quiet=True)
