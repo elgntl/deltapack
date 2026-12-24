@@ -27,7 +27,7 @@ from . import methods as M
 from . import pack as P
 from . import patches as X
 from . import st
-from .ui import Progress, file_size, info as say, size
+from .ui import Steps, file_size, info as say, size
 
 
 def _name(ref: str) -> str:
@@ -67,11 +67,12 @@ def base(model: str, out: str | None = None, *, group: int = 32, output_bits: in
          quiet: bool = False) -> str:
     """Make a 4-bit base pack (.mbp) from a model folder or Hugging Face name.
     output_bits=8 keeps the output layer at 8 bits (more accurate, a little bigger)."""
-    path = hub.model(model, None if quiet else say)
-    out = out or _name(model) + ".mbp"
-    bar = Progress("base pack", quiet)
-    P.pack_base(path, out, group, source=_ref(model), progress=bar, output_bits=output_bits)
-    bar.done(f"{out}  {size(file_size(out))}")
+    with Steps(3, quiet) as go:
+        go.step("Getting the model", still=True)
+        path = hub.model(model, None if quiet else say)
+        out = out or _name(model) + ".mbp"
+        P.pack_base(path, out, group, source=_ref(model), progress=go, output_bits=output_bits)
+        go.done(f"{out}  {size(file_size(out))}")
     return out
 
 
@@ -103,6 +104,14 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
     target_size is a hard byte cap (also accepts MB or MiB). max_error limits
     per-tensor relative RMS error. max_kl measures the assembled causal LM on
     eval_text or built-in prompts. Supplying controls enables auto-v2."""
+    with Steps(4, quiet) as go:
+        go.step("Getting the models", still=True)
+        return _make(go, base, finetune, out, on, method, base_weights, opt, quiet, calib,
+                     dict(target_size=target_size, max_kl=max_kl, optimize=optimize,
+                          max_error=max_error, eval_text=eval_text))
+
+
+def _make(go, base, finetune, out, on, method, base_weights, opt, quiet, calib, controls) -> str:
     log = None if quiet else say
     chain = hub.resolve([base, *on], log)
     parent = open(*chain, quiet=True)
@@ -110,8 +119,7 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
     ft = gg or hub.model(finetune, log)
     out = out or _name(finetune) + ".mdp"
     from . import lora
-    controls = dict(target_size=target_size, max_kl=max_kl, optimize=optimize,
-                    max_error=max_error, eval_text=eval_text)
+    max_kl = controls["max_kl"]
     if method == "auto" and any(v is not None for v in controls.values()):
         method = "auto-v2"
     if calib is not None:
@@ -125,12 +133,12 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
         want, have = cfg.get("base_model_name_or_path", ""), P._label(parent)
         if want and _name(want) != _name(have):
             say(f"warning: this adapter was trained on {want}, but the base is {have}", quiet)
-        bar = Progress("delta pack (LoRA adapter)", quiet)
+        go.steps = 3
         meta = lora.pack_lora(parent, ft, out, target_id=_ref(finetune), parent_id=have,
-                              progress=bar)
+                              progress=go)
         counts = json.loads(meta.get("kinds", "{}"))
         mix = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
-        bar.done(f"{out}  {size(file_size(out))}  ({mix})")
+        go.done(f"{out}  {size(file_size(out))}, {mix}")
         return out
     # Whole and indexed codes don't need the original weights: don't download them.
     infer = (gg or method not in ("full", *X.INDEXED)
@@ -166,23 +174,25 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
         tmp = tmp or tempfile.mkdtemp(prefix=".deltapack-", dir=os.path.dirname(os.path.abspath(out)))
         path = os.path.join(tmp, "model")
         shutil.rmtree(path, ignore_errors=True)
-        export_folder(m, path)
+        go.steps += 1
+        export_folder(m, path, progress=go)
         return path
 
+    if not (bw_path and parent.meta.get("source_weights_sha256")):
+        go.steps = 3                                 # no original weights to check
     try:
-        return _make(parent, model, out, finetune, method, bw_path, found, opt, quiet, controls,
-                     chain[0])
+        return _encode(go, parent, model, out, finetune, method, bw_path, found, opt, quiet,
+                       controls, chain[0])
     finally:
         if tmp:
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _make(parent, model, out, finetune, method, bw_path, found, opt, quiet, controls, base):
+def _encode(go, parent, model, out, finetune, method, bw_path, found, opt, quiet, controls, base):
     ft = model(bw_path)
-    bar = Progress("delta pack", quiet)
     try:
         meta = P.pack_delta(parent, ft, out, target_id=_ref(finetune), parent_id=P._label(parent),
-                            method=method, base_weights=bw_path, opt=opt, progress=bar, **controls)
+                            method=method, base_weights=bw_path, opt=opt, progress=go, **controls)
     except P.SourceMismatch:
         if not (found and method in ("auto", "auto-v2")):
             raise
@@ -194,12 +204,11 @@ def _make(parent, model, out, finetune, method, bw_path, found, opt, quiet, cont
             "--base-weights for smaller deltas)",
             quiet)
         ft = model(None)
-        bar = Progress("delta pack", quiet)
         meta = P.pack_delta(parent, ft, out, target_id=_ref(finetune),
-                            parent_id=P._label(parent), method=fallback, opt=opt, progress=bar, **controls)
+                            parent_id=P._label(parent), method=fallback, opt=opt, progress=go, **controls)
     counts = json.loads(meta.get("kinds", "{}"))
     mix = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
-    bar.done(f"{out}  {size(file_size(out))}" + (f"  ({mix})" if mix else ""))
+    go.done(f"{out}  {size(file_size(out))}" + (f", {mix}" if mix else ""))
     base_bytes = file_size(base)
     if file_size(out) > 0.75 * base_bytes:
         say(f"note: this delta is {file_size(out) / base_bytes:.0%} of the base pack's size. "
@@ -216,16 +225,19 @@ def from_gguf(gguf: str, out: str | None = None, *, base: str | None = None,
     base: the model it was fine-tuned from (folder or Hugging Face name). Its settings
     and tokenizer are used, and its weights tell the rounding in the file apart from the
     fine-tune's changes. Without it, everything comes from the file, as it is there."""
+    from .hfout import export_folder
     log = None if quiet else say
-    path = hub.gguf(gguf, log)
     out = out or _name(gguf)
     if os.path.exists(out) and (not os.path.isdir(out) or os.listdir(out)):
         raise ValueError(f"{out} already exists and is not empty; choose a new folder")
-    m = GI.on_model(path, hub.model(base, log), log) if base else GI.alone(path, log)
-    from .hfout import export_folder
-    bar = Progress("writing", quiet)
-    export_folder(m, out, progress=bar)
-    bar.done(f"{out}  {size(file_size(out))}")
+    with Steps(3, quiet) as go:
+        go.step("Getting the model", still=True)
+        path = hub.gguf(gguf, log)
+        weights = hub.model(base, log) if base else None
+        go.step("Reading the settings and tokenizer")
+        m = GI.on_model(path, weights, log) if base else GI.alone(path, log)
+        export_folder(m, out, progress=go)
+        go.done(f"{out}  {size(file_size(out))}")
     if not base:
         for n in GI.notes(m.r):
             say(n, quiet)
@@ -239,14 +251,15 @@ def get(base: str, *deltas: str, out: str, dtype: str = "auto", quiet: bool = Fa
     if out.endswith(".mbp") and strength is not None and float(strength) != 1.0:
         raise ValueError("a .mbp can't hold a strength; make a delta at that strength with "
                          "`deltapack merge ... --strength`, or write a folder")
-    v = open(base, *deltas, quiet=quiet, strength=strength)
-    bar = Progress("writing", quiet)
-    if out.endswith(".mbp"):
-        P.write_view(v, out, progress=bar)
-    else:
-        from .hfout import export_folder
-        export_folder(v, out, dtype=dtype, progress=bar)
-    bar.done(f"{out}  {size(file_size(out))}")
+    with Steps(3 if out.endswith(".mbp") else 2, quiet) as go:
+        go.step("Getting the packs", still=True)
+        v = open(base, *deltas, quiet=quiet, strength=strength)
+        if out.endswith(".mbp"):
+            P.write_view(v, out, progress=go)
+        else:
+            from .hfout import export_folder
+            export_folder(v, out, dtype=dtype, progress=go)
+        go.done(f"{out}  {size(file_size(out))}")
     return out
 
 
@@ -259,17 +272,17 @@ def gguf(base: str, *deltas: str, out: str, lora: bool = False, adapter_only: bo
     lora=True keeps low-rank layers exact in `<out>.lora.gguf` for llama.cpp's
     --lora instead; adapter_only writes just that adapter."""
     from . import gguf_export as G
-    v = open(base, *deltas, quiet=quiet, strength=strength)
     if not out.endswith(".gguf"):
         out += ".gguf"
-    if adapter_only and G.changed_files(v):
-        say("note: the delta also changes " + ", ".join(G.changed_files(v)) + "; an adapter "
-            "can't carry files, so the base's are used", quiet)
-    bar = Progress("gguf", quiet)
-    r = G.export(v, out, lora=lora, adapter_only=adapter_only, llama_cpp=llama_cpp,
-                 progress=bar, log=None if quiet else say, merge_type=merge_type)
-    parts = [f"{p}  {size(file_size(p))}" for p in (r["main"], r["adapter"]) if p]
-    bar.done(", ".join(parts))
+    with Steps(4, quiet) as go:
+        go.step("Getting the packs", still=True)
+        v = open(base, *deltas, quiet=quiet, strength=strength)
+        if adapter_only and G.changed_files(v):
+            say("note: the delta also changes " + ", ".join(G.changed_files(v)) + "; an adapter "
+                "can't carry files, so the base's are used", quiet)
+        r = G.export(v, out, lora=lora, adapter_only=adapter_only, llama_cpp=llama_cpp,
+                     progress=go, log=None if quiet else say, merge_type=merge_type)
+        go.done(", ".join(f"{p}  {size(file_size(p))}" for p in (r["main"], r["adapter"]) if p))
     if r["merged"]:
         bits = "6- or 8-bit" if merge_type == "q6_k" else "8-bit"
         say(f"{len(r['merged'])} tensors changed by the deltas were merged and stored as {bits} "
@@ -308,7 +321,7 @@ def ollama(base: str, *deltas: str, name: str | None = None, strength: float | N
         out = os.path.join(folder, name.replace(":", "-").replace("/", "-") + ".gguf")
         r = gguf(base, *deltas, out=out, strength=strength, merge_type=merge_type,
                  llama_cpp=llama_cpp, quiet=quiet, hints=False)
-        say(f"adding {name} to Ollama", quiet)
+        say(f"adding {name} to Ollama (this takes a moment)", quiet)
         O.create(exe, name, folder, r["modelfile"], quiet)
     finally:
         if not keep:
@@ -322,16 +335,17 @@ def merge(base: str, *deltas: str, out: str, on: tuple = (), strength=None,
     """Merge deltas made for the same parent (base + `on`) into one delta.
     strength: None (every delta at 1), or one number per delta."""
     from . import combine as MG
-    parent = open(base, *on, quiet=quiet)
-    paths = [hub.fetch(d, None if quiet else say)[0] for d in deltas]
-    if strength is not None and not isinstance(strength, (list, tuple)):
-        strength = [strength] * len(paths)
-    bar = Progress("merge", quiet)
-    r = MG.merge(parent, paths, out, strengths=strength, parent_id=P._label(parent),
-                 progress=bar)
-    counts = json.loads(r["meta"]["kinds"])
-    mix = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
-    bar.done(f"{out}  {size(file_size(out))}  ({mix})")
+    with Steps(4, quiet) as go:
+        go.step("Getting the packs", still=True)
+        parent = open(base, *on, quiet=quiet)
+        paths = [hub.fetch(d, None if quiet else say)[0] for d in deltas]
+        if strength is not None and not isinstance(strength, (list, tuple)):
+            strength = [strength] * len(paths)
+        r = MG.merge(parent, paths, out, strengths=strength, parent_id=P._label(parent),
+                     progress=go)
+        counts = json.loads(r["meta"]["kinds"])
+        mix = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
+        go.done(f"{out}  {size(file_size(out))}, {mix}")
     if r["file_notes"]:
         say("note: more than one delta changes " + ", ".join(r["file_notes"]) +
             "; the last one's version is used", quiet)
@@ -348,9 +362,10 @@ def push(pack_path: str, repo: str | None = None, *, private: bool = False,
     and list it on the repo's card, tagged so its deltas and bases can be found.
     Returns 'repo/file'."""
     from . import hub
-    ref = hub.push(pack_path, repo, private=private, log=None if quiet else say)
-    repo = ref.rsplit("/", 1)[0]
-    say(f"pushed: https://huggingface.co/{repo}   (try it: deltapack chat {repo})", quiet)
+    with Steps(3, quiet) as go:
+        ref = hub.push(pack_path, repo, private=private, log=None if quiet else say, go=go)
+        repo = ref.rsplit("/", 1)[0]
+        go.done(f"pushed: https://huggingface.co/{repo}   (try it: deltapack chat {repo})")
     return ref
 
 
@@ -366,8 +381,12 @@ def pull(ref: str, *, quiet: bool = False) -> list[str]:
     it goes on, found by their fingerprints. Returns local paths, base first. (open,
     get, load and chat do this by themselves.)"""
     from . import hub
-    paths = hub.pull(ref, log=None if quiet else say)
-    open(*paths, quiet=True)          # checks the chain fits together
+    with Steps(2, quiet) as go:
+        go.step("Downloading", still=True)
+        paths = hub.pull(ref, log=None if quiet else say)
+        go.step("Checking that they fit together")
+        open(*paths, quiet=True)
+        go.done()
     return paths
 
 
@@ -433,17 +452,22 @@ def load(base: str, *deltas: str, dtype=None, device: str | None = None, quiet: 
     device defaults to "cuda" when PyTorch sees a GPU, else "cpu"; dtype defaults to
     float16 on GPU and float32 on CPU. Weights are built in memory on the device:
     nothing is written to disk."""
-    try:
-        import torch
-        importlib.import_module("transformers")
-    except ImportError:
-        raise ValueError("load, chat and serve need PyTorch and transformers: "
-                         "pip install 'deltapack[torch]'  (`deltapack doctor` checks your "
-                         "setup)") from None
-    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    dtype = dtype or (torch.float16 if device != "cpu" else torch.float32)
-    v = open(base, *deltas, quiet=quiet, strength=strength)
-    return load_view(v, dtype, device, quiet)
+    with Steps(4, quiet) as go:
+        go.step("Getting the packs", still=True)
+        v = open(base, *deltas, quiet=quiet, strength=strength)
+        go.step("Starting PyTorch")
+        try:
+            import torch
+            importlib.import_module("transformers")
+        except ImportError:
+            raise ValueError("load, chat and serve need PyTorch and transformers: "
+                             "pip install 'deltapack[torch]'  (`deltapack doctor` checks your "
+                             "setup)") from None
+        device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        dtype = dtype or (torch.float16 if device != "cpu" else torch.float32)
+        model = load_view(v, dtype, device, quiet, go)
+        go.done("model loaded")
+    return model
 
 
 def own_settings(folder: str, default):
@@ -463,8 +487,14 @@ def no_length_limit(gen):
     return gen
 
 
-def load_view(v, dtype, device: str, quiet: bool = True):
-    """load() for a pack view; dtype is a torch dtype."""
+def load_view(v, dtype, device: str, quiet: bool = True, go=None):
+    """load() for a pack view; dtype is a torch dtype. go: the ui.Steps to go on with."""
+    if go is None:
+        with Steps(3, quiet) as go:
+            go.step("Starting PyTorch")
+            model = load_view(v, dtype, device, quiet, go)
+            go.done()
+            return model
     import transformers
     if "config.json" not in getattr(v, "files", {}):
         raise ValueError("this pack has no config.json (packs made before deltapack 0.2 "
@@ -477,9 +507,8 @@ def load_view(v, dtype, device: str, quiet: bool = True):
                 f.write(v.file_bytes(n))
         transformers.utils.logging.disable_progress_bar()
         cfg = transformers.AutoConfig.from_pretrained(tmp)
-        bar = Progress("loading", quiet)
-        sd = TB.state_dict(v, device, dtype, progress=bar)
-        bar.done()
+        sd = TB.state_dict(v, device, dtype, progress=go)
+        go.step("Starting the model")
         arch = (cfg.architectures or [""])[0]
         cls = getattr(transformers, arch, None)
         if cls is None:

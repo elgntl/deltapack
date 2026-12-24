@@ -14,7 +14,7 @@ from decimal import Decimal
 
 import numpy as np
 
-from . import files as F, methods as M, pack as P, patches as X, quant as Q, st
+from . import files as F, gpu, methods as M, pack as P, patches as X, quant as Q, st, status
 
 
 class ConstraintError(ValueError):
@@ -581,7 +581,7 @@ def build(base_pack, ft_path, out, target_id, parent_id, method, base_weights,
         ceiling = os.path.getsize(root.f.path)
     ft = st.open_model(ft_path)
     src = st.open_model(base_weights) if base_weights else {}
-    original = {n: P._source_digest(sf.get(n)) for n, sf in src.items()}
+    original = P._digests(src, progress, "Checking the original weights") if src else {}
     expected = parent.meta.get("source_weights_sha256")
     if base_weights and expected and P.root_hash(original) != expected:
         raise P.SourceMismatch("wrong source checkpoint for parent, check --base-weights")
@@ -608,9 +608,9 @@ def build(base_pack, ft_path, out, target_id, parent_id, method, base_weights,
     with tempfile.TemporaryDirectory(dir=root, prefix=".deltapack-") as tmp, \
             tempfile.TemporaryFile(dir=tmp) as spool:
         bank, source_hashes = {}, {}
-        for i, name in enumerate(names):
-            if progress:
-                progress(i, len(names), name)
+
+        def one(name, new):
+            """The ways to encode one tensor."""
             t = ft[name].get(name) if name in ft else None
             if t is not None:
                 source_hashes[name] = P._source_digest(t)
@@ -633,13 +633,24 @@ def build(base_pack, ft_path, out, target_id, parent_id, method, base_weights,
             elif ceiling is not None:
                 # Avoid spooling a multi-GB raw tensor into a small-budget run.
                 row = [c for i, c in enumerate(row) if i == 0 or sum(map(len, c.blobs.values())) <= ceiling]
-            for c in row:
-                spans = {}
-                for key, data in c.blobs.items():
-                    spans[key] = (spool.tell(), len(data))
-                    spool.write(data)
-                c.blobs = spans
-            bank[name] = row
+            new[name] = row
+
+        class Bank:
+            def __setitem__(self, name, row):
+                for c in row:
+                    spans = {}
+                    for key, data in c.blobs.items():
+                        spans[key] = (spool.tell(), len(data))
+                        spool.write(data)
+                    c.blobs = spans
+                bank[name] = row
+
+        sizes = P._sizes(names, ft, parent.tensors)
+        gpu.start(sum(sizes.values()), progress)
+        P.for_each(names, one, Bank(), progress, "Trying the ways to encode each tensor", sizes,
+                   cost=48)
+        status.step(progress, "Choosing and checking" if max_kl is None else
+                    "Choosing, checking and running the model")
         fixed["source_weights_sha256"] = P.root_hash(source_hashes)
 
         def size_of(plan):
@@ -684,7 +695,7 @@ def build(base_pack, ft_path, out, target_id, parent_id, method, base_weights,
                 log(f"{n} {c.entry['kind']}{detail}")
         trial = P.Applied(parent, dest)
         try:
-            trial.verify()
+            trial.verify(progress)
         finally:
             trial.d.close()
         os.replace(dest, out)

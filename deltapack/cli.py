@@ -11,6 +11,7 @@ import os
 import sys
 
 from . import __version__
+from . import hw
 from . import methods as M
 from . import pack as P
 from . import st
@@ -93,6 +94,15 @@ EXAMPLES = """examples:
 Run `deltapack COMMAND -h` for a command's options."""
 
 
+def _machine(p, device: bool = True):
+    g = p.add_argument_group("this computer")
+    g.add_argument("--threads", type=int, metavar="N",
+                   help="CPU threads (default: one for each core, fewer if memory is short)")
+    if device:
+        g.add_argument("--device", help="where the math is done: auto (default: a CUDA graphics "
+                                        "card if there is one), cpu, cuda")
+
+
 def _simple_commands(sub):
     b = sub.add_parser("base", help="make a 4-bit base pack (.mbp) from a model",
                        description="Make a 4-bit base pack from a model folder or a Hugging "
@@ -103,6 +113,7 @@ def _simple_commands(sub):
     b.add_argument("--output-bits", type=int, choices=(4, 8), default=8,
                    help="bits for the output layer (default 8: more accurate, a little bigger)")
     b.add_argument("-q", "--quiet", action="store_true")
+    _machine(b)
 
     m = sub.add_parser("make", help="make a delta pack (.mdp) for a fine-tune",
                        description="Make a delta pack that turns BASE (plus any --on deltas) "
@@ -124,6 +135,7 @@ def _simple_commands(sub):
                    help="original weights of the model the delta goes on. Found "
                         "automatically when the base was made from a Hugging Face name.")
     m.add_argument("-q", "--quiet", action="store_true")
+    _machine(m)
     _method_opts(m)
     _advanced(m)
     m.add_argument("--calib", help="fine-tune calibration file from deltapack calibrate")
@@ -139,6 +151,7 @@ def _simple_commands(sub):
     c.add_argument("--max-kl", type=float, help="KL limit for each delivered causal LM")
     c.add_argument("--eval-text", help="UTF-8 prompts for --max-kl")
     c.add_argument("-q", "--quiet", action="store_true")
+    _machine(c)
     _method_opts(c)
 
     g = sub.add_parser("get", help="rebuild a model from a base pack and deltas",
@@ -155,6 +168,7 @@ def _simple_commands(sub):
                    help="apply the last delta at strength X (1 = as made, 0.5 = halfway, "
                         "0 = off, above 1 = stronger)")
     g.add_argument("-q", "--quiet", action="store_true")
+    _machine(g, device=False)
 
     mg = sub.add_parser("merge", help="merge deltas into one delta",
                         description="Merge deltas made for the same base (and --on chain) into "
@@ -169,6 +183,7 @@ def _simple_commands(sub):
     mg.add_argument("--strength", metavar="A,B,...",
                     help="optional: one strength per delta, e.g. 1,0.5 (default: all 1)")
     mg.add_argument("-q", "--quiet", action="store_true")
+    _machine(mg)
 
     gg = sub.add_parser("gguf", help="export to GGUF for llama.cpp and Ollama (no requantizing)",
                         description="Write base + deltas as one GGUF file (Q4_0) and an Ollama "
@@ -192,6 +207,7 @@ def _simple_commands(sub):
                     help="a llama.cpp checkout to take the converter from (default: a "
                          "pinned copy, downloaded once)")
     gg.add_argument("-q", "--quiet", action="store_true")
+    _machine(gg, device=False)
 
     fg = sub.add_parser("from-gguf", help="turn a GGUF file into a normal safetensors model",
                         description="Write a GGUF model (llama.cpp, Ollama, LM Studio) as a "
@@ -207,6 +223,7 @@ def _simple_commands(sub):
                          "settings and tokenizer are used, and its weights where the "
                          "fine-tune didn't change them")
     fg.add_argument("-q", "--quiet", action="store_true")
+    _machine(fg, device=False)
 
     ol = sub.add_parser("ollama", help="put base + deltas into Ollama in one step",
                         description="Export to GGUF (as `deltapack gguf` does) and add the result "
@@ -223,6 +240,7 @@ def _simple_commands(sub):
     ol.add_argument("--keep", metavar="DIR", help="also keep the GGUF file and Modelfile in DIR")
     ol.add_argument("--llama-cpp", metavar="DIR", help="see gguf -h")
     ol.add_argument("-q", "--quiet", action="store_true")
+    _machine(ol, device=False)
 
     sv = sub.add_parser("serve", help="chat page and OpenAI-compatible server: deltas as models",
                         description="Serve a base pack and its deltas: a chat page in the "
@@ -243,6 +261,7 @@ def _simple_commands(sub):
     sv.add_argument("--max-tokens", type=int, metavar="N",
                     help="cap every reply at N tokens (for a server others use)")
     sv.add_argument("-q", "--quiet", action="store_true")
+    _machine(sv, device=False)
 
     pu = sub.add_parser("push", help="upload a pack to Hugging Face",
                         description="Upload a pack to a Hugging Face model repo (made if "
@@ -292,6 +311,7 @@ def _simple_commands(sub):
     c.add_argument("--max-new-tokens", type=int, default=256)
     c.add_argument("--temperature", type=float, default=0.7, help="0 = greedy")
     c.add_argument("--device", help="cpu, cuda, mps (default: cuda if available)")
+    _machine(c, device=False)
     c.add_argument("--strength", type=float, metavar="X",
                    help="apply the last delta at strength X (1 = as made, 0.5 = halfway, "
                         "0 = off, above 1 = stronger)")
@@ -416,6 +436,10 @@ def main(argv=None):
 
     e = sub.add_parser("export", help=".mbp -> fp16 safetensors (deltas materialized)")
     e.add_argument("pack"); e.add_argument("out")
+    for p in (b, d):
+        _machine(p)
+    for p in (m, pk, c, a, v, e):
+        _machine(p, device=False)
 
     args = ap.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):     # e.g. a Windows pipe in cp1252: no crash on "—"
@@ -423,6 +447,10 @@ def main(argv=None):
         if enc and enc != "utf8" and hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
     try:
+        if getattr(args, "threads", None) is not None:
+            hw.set_threads(args.threads)
+        if args.cmd not in ("chat", "serve") and getattr(args, "device", None):
+            hw.set_device(args.device)
         return _run(args) or 0
     except KeyboardInterrupt:
         print("\ninterrupted", file=sys.stderr)
@@ -545,14 +573,18 @@ def _run(args):
         bad = set(meths) - set(M.METHODS)
         if bad:
             raise ValueError(f"unknown method(s) {sorted(bad)}")
-        rep = measure(args.base, args.finetune, args.group, args.svd_rank,
-                      methods=meths, opt=_opt(args), log=lambda *a: None)
+        with ui.Steps(1) as go:
+            rep = measure(args.base, args.finetune, args.group, args.svd_rank,
+                          methods=meths, opt=_opt(args), log=lambda *a: None, progress=go)
+            go.done()
         if args.json:
             with open(args.json, "w") as f:
                 json.dump(rep, f, indent=1)
         print(json.dumps(rep["summary"], indent=1))
     elif args.cmd == "pick-base":
-        rep = pick_base(args.models, _opt(args), args.sample, log=lambda *a: None)
+        with ui.Steps(1) as go:
+            rep = pick_base(args.models, _opt(args), args.sample, log=lambda *a: None, progress=go)
+            go.done()
         if args.json:
             with open(args.json, "w") as f:
                 json.dump(rep, f, indent=1)
@@ -563,17 +595,24 @@ def _run(args):
         print(f"recommended base: {rep['recommended_base']}")
     elif args.cmd == "calibrate":
         from . import tlm
-        model = tlm.load(args.model, args.model)
-        toks = tlm.chat_tokens(args.tokenizer or args.model, args.text, seqs=args.seqs,
-                               length=args.len)
-        hs = tlm.collect_hessians(model, toks)
-        tlm.save_hessians(args.out, hs, {"model": args.model, "tokens": int(toks.numel()),
-                                         "text": os.path.basename(args.text)})
+        with ui.Steps(4) as go:
+            go.step("Loading the model")
+            model = tlm.load(args.model, args.model)
+            go.step("Reading the text")
+            toks = tlm.chat_tokens(args.tokenizer or args.model, args.text, seqs=args.seqs,
+                                   length=args.len)
+            hs = tlm.collect_hessians(model, toks, progress=go)
+            go.step("Saving")
+            tlm.save_hessians(args.out, hs, {"model": args.model, "tokens": int(toks.numel()),
+                                             "text": os.path.basename(args.text)})
+            go.done()
         print(f"wrote {args.out}: {len(hs)} layers, {toks.numel()} tokens")
     elif args.cmd == "pack-base":
-        meta = P.pack_base(args.model, args.out, args.group, args.source,
-                           hess=_hess(args.calib), calib_path=args.calib,
-                           output_bits=args.output_bits)
+        with ui.Steps(2) as go:
+            meta = P.pack_base(args.model, args.out, args.group, args.source,
+                               hess=_hess(args.calib), calib_path=args.calib,
+                               output_bits=args.output_bits, progress=go)
+            go.done()
         print(f"wrote {args.out} ({_size(args.out):,} B) root={meta['root_sha256'][:16]}")
     elif args.cmd == "pack":
         parent = P.open_chain(args.base_pack, *args.on) if args.on else args.base_pack
@@ -582,31 +621,40 @@ def _run(args):
         if args.method == "auto" and not args.base_weights and not _controls(args):
             print("note: no --base-weights, so using grid4", file=sys.stderr)
             args.method = "grid4"
-        meta = P.pack_delta(parent, args.finetune, args.out, args.id,
-                            method=args.method, base_weights=args.base_weights,
-                            opt=_opt(args), log=print if args.verbose else None,
-                            hess=_hess(args.calib), calib_path=args.calib, **_controls(args))
+        with ui.Steps(None) as go:
+            meta = P.pack_delta(parent, args.finetune, args.out, args.id,
+                                method=args.method, base_weights=args.base_weights,
+                                opt=_opt(args), log=print if args.verbose else None, progress=go,
+                                hess=_hess(args.calib), calib_path=args.calib, **_controls(args))
+            if args.stamp or args.gate_kl is not None:
+                from .quality import gate_and_stamp
+                ev = gate_and_stamp(parent, args.out, args.finetune, args.tokenizer or
+                                    args.finetune, args.text, args.gate_kl, progress=go)
+            go.done()
         print(f"kinds: {meta['kinds']}")
         if args.stamp or args.gate_kl is not None:
-            from .quality import gate_and_stamp
-            ev = gate_and_stamp(parent, args.out, args.finetune,
-                                args.tokenizer or args.finetune, args.text, args.gate_kl)
             print(f"quality: KL={ev['kl']:.4f} top1={ev['top1_agree']:.3f}"
                   + (f" (gate {args.gate_kl}: pass)" if args.gate_kl is not None else ""))
         r = _size(args.base_pack) / max(_size(args.out), 1)
         print(f"wrote {args.out} ({_size(args.out):,} B, {r:.1f}x smaller than base pack)")
     elif args.cmd == "apply":
-        parent = P.open_chain(args.base_pack, *args.deltas[:-1])
-        meta = P.apply_delta(parent, args.deltas[-1], args.out)
+        with ui.Steps(2) as go:
+            parent = P.open_chain(args.base_pack, *args.deltas[:-1])
+            meta = P.apply_delta(parent, args.deltas[-1], args.out, progress=go)
+            go.done()
         print(f"wrote {args.out}, all tensor hashes verified, root={meta['root_sha256'][:16]}")
     elif args.cmd == "verify":
         fmt = st.SafeFile(args.pack).metadata.get("format")
         if fmt == P.MDP:
-            info = P.verify_delta(args.pack)
+            with ui.Steps(1) as go:
+                info = P.verify_delta(args.pack, progress=go)
+                go.done()
             print(f"OK delta, {info['tensors']} tensors, base={info['base_root_sha256'][:16]}")
         else:
             p = P.Pack(args.pack)
-            p.verify()
+            with ui.Steps(1) as go:
+                p.verify(go)
+                go.done()
             print(f"OK {len(p.tensors)} tensors, root={p.root[:16]}")
         if args.pubkey:
             from .sign import verify_signature
@@ -615,7 +663,10 @@ def _run(args):
             print("OK signature")
     elif args.cmd == "check":
         from .quality import check
-        r = check(args.pack, args.delta, args.config, args.tokenizer)
+        with ui.Steps(1) as go:
+            go.step("Running the model on the fingerprint's prompts")
+            r = check(args.pack, args.delta, args.config, args.tokenizer)
+            go.done()
         print(f"fingerprint top1={r['top1']:.3f} overlap={r['overlap']:.3f} "
               f"{'OK' if r['ok'] else 'MISMATCH'}")
         if not r["ok"]:
@@ -632,12 +683,9 @@ def _run(args):
         from .sign import sign_pack
         print(f"signed by {sign_pack(args.pack, args.private)}")
     elif args.cmd == "export":
-        p = P.Pack(args.pack)
-        out = {}
-        for n, tm in p.tensors.items():
-            out[n] = (p.tensor_f16(n) if tm["kind"].startswith("q4g") or tm["kind"] == "q8g"
-                      else (tm["dtype"], tuple(tm["shape"]), p.raw(n)))
-        st.write(args.out, out)
+        with ui.Steps(2) as go:
+            P.export(P.Pack(args.pack), args.out, progress=go)
+            go.done()
         print(f"wrote {args.out}")
     return 0
 

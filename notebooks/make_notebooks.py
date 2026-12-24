@@ -451,20 +451,21 @@ GPU = [
 
 {colab_badge("gpu_check.ipynb")}
 
-`dp.load` and `deltapack chat` build the weights straight on the GPU. This notebook
-checks that on a real GPU (Colab's free T4 is enough):
+deltapack uses a GPU to make packs (`base`, `make`, `merge`) and to run models (`load`, `chat`,
+`serve`). This notebook checks both on a real GPU (Colab's free T4 is enough):
 
 1. a real model has the same numbers on the GPU as on the CPU,
 2. so does every kind of update a delta can hold, including the new ones in 0.6,
-3. `deltapack serve` switches between two models on the GPU and back without a trace,
-4. how long loading takes, against writing the model to disk first (the old way),
-5. how fast it generates.
+3. packs made on the GPU are the same files, byte for byte, and how much faster it is,
+4. `deltapack serve` switches between two models on the GPU and back without a trace,
+5. how long loading takes, against writing the model to disk first (the old way),
+6. how fast it generates.
 
-Use **Runtime → Change runtime type → T4 GPU**, then **Runtime → Run all**. It takes a few
-minutes. The last cell prints a short report; please paste it into a GitHub issue or send
+Use **Runtime → Change runtime type → T4 GPU**, then **Runtime → Run all**. It takes about
+ten minutes. The last cell prints a short report; please paste it into a GitHub issue or send
 it to the author.
 """),
-    code(install(version="0.6.0")),
+    code(install(version="0.10.0")),
     code(TOKEN),
     code('''# @title 1 · Models { display-mode: "form" }
 base_model = "Qwen/Qwen2.5-0.5B-Instruct"  # @param {type:"string"}
@@ -546,7 +547,50 @@ with tempfile.TemporaryDirectory() as tmp:
     kinds["two deltas"] = compare(tensors(dp.open(small, f"{tmp}/sign1.mdp", top, quiet=True)))
 for k, v in kinds.items():
     print(f"{k:15s} {v}")'''),
-    code('''# @title 4 · Switching models in `deltapack serve` { display-mode: "form" }
+    code('''# @title 4 · The same files, made on the GPU { display-mode: "form" }
+# A model that was retrained as a whole: the largest kind of delta. First on the CPU, then on the GPU.
+import os, tempfile
+from deltapack import gpu as card, hub, hw, st
+before, after = "Qwen/Qwen2.5-0.5B", "Qwen/Qwen2.5-0.5B-Instruct"
+
+def contents(path):
+    """All that is in a pack, but the time when it was made."""
+    meta = dict(st.SafeFile(path).metadata)
+    meta.pop("created_at")
+    with open(path, "rb") as f:
+        f.seek(8 + int.from_bytes(f.read(8), "little"))
+        return meta, f.read()
+
+def make_all(folder):
+    """Makes a base pack, a delta and a merge. Returns the seconds for each and the files."""
+    b, d, m = (os.path.join(folder, n) for n in ("base.mbp", "delta.mdp", "merged.mdp"))
+    took = {}
+    for what, job in (("base", lambda: dp.base(before, b)),
+                      ("make", lambda: dp.make(b, after, d, base_weights=before)),
+                      ("merge", lambda: dp.merge(b, d, d, out=m, strength=[0.5, 0.25]))):
+        t = time.time(); job(); took[what] = time.time() - t
+    return took, [b, d, m]
+
+packs = {}
+hub.model(before); hub.model(after)          # downloads don't count
+with tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:
+    os.environ["DELTAPACK_DEVICE"] = "cpu"
+    slow, want = make_all(one)
+    if gpu:
+        os.environ["DELTAPACK_DEVICE"] = "cuda"
+        fast, got = make_all(two)
+        c = card.card()
+        used = "used all the time" if c and not c.full else "NOT USED ALL THE TIME"
+        for (k, t), a, b in zip(slow.items(), want, got):
+            same = "same file" if contents(a) == contents(b) else "DIFFERENT FILE"
+            packs[k] = f"{same}, CPU {t:.1f} s, GPU {fast[k]:.1f} s"
+        packs["card"] = f"{used}; {hw.cores()} CPU cores"
+    else:
+        packs = {k: f"CPU {t:.1f} s" for k, t in slow.items()}
+os.environ.pop("DELTAPACK_DEVICE")
+for k, v in packs.items():
+    print(f"{k:6s} {v}")'''),
+    code('''# @title 5 · Switching models in `deltapack serve` { display-mode: "form" }
 import gc
 from deltapack.serve import Server
 server = Server(base, [delta], device=dev, dtype=torch.float16 if gpu else torch.float32, quiet=True)
@@ -570,7 +614,7 @@ for name, label in ((tuned, "to the fine-tune"), (server.base_name, "back to the
 del server
 gc.collect()
 torch.cuda.empty_cache() if gpu else None'''),
-    code('''# @title 5 · Loading time { display-mode: "form" }
+    code('''# @title 6 · Loading time { display-mode: "form" }
 import shutil, tempfile, transformers
 from deltapack import hfout
 dtype = torch.float16 if gpu else torch.float32
@@ -587,7 +631,7 @@ for _ in range(2):                   # the first run also warms up caches
     torch.cuda.empty_cache() if gpu else None
 for k, v in times.items():
     print(f"{k:22s} {min(v):6.1f} s")'''),
-    code('''# @title 6 · Generation speed { display-mode: "form" }
+    code('''# @title 7 · Generation speed { display-mode: "form" }
 model, tok = dp.load(base, delta, device=dev)
 x = tok.apply_chat_template([{"role": "user", "content": "Tell me a long story about a robot."}],
                             add_generation_prompt=True, return_tensors="pt", return_dict=True).to(dev)
@@ -598,12 +642,13 @@ out = model.generate(**x, max_new_tokens=200, min_new_tokens=200, do_sample=Fals
 if gpu: torch.cuda.synchronize()
 tps = (out.shape[1] - x["input_ids"].shape[1]) / (time.time() - t)
 print(f"{tps:.1f} tokens/s")'''),
-    code('''# @title 7 · Report (copy this) { display-mode: "form" }
+    code('''# @title 8 · Report (copy this) { display-mode: "form" }
 report = [f"deltapack {dp.__version__}, torch {torch.__version__}, transformers {transformers.__version__}",
           f"device: {gpu or 'CPU'} ({platform.processor() or platform.machine()})",
           f"models: {base_model} + {fine_tune}",
           *[f"model {k}: {v}" for k, v in results.items()],
           *[f"kind {k}: {v}" for k, v in kinds.items()],
+          *[f"packs {k}: {v}" for k, v in packs.items()],
           *[f"switch {k}: {v}" for k, v in swap.items()],
           *[f"load {k}: {min(v):.1f} s" for k, v in times.items()],
           f"generate: {tps:.1f} tokens/s"]

@@ -123,79 +123,73 @@ def pack_lora(base_pack, adapter_path: str, out_path: str, target_id: str = "",
     if missing:
         raise ValueError(f"the adapter changes {len(missing)} tensors the base pack doesn't "
                          f"have (e.g. {missing[0]}); was it trained on a different model?")
-    entries, meta_t, counts = st.Writer(out_path), {}, {}
-    names = sorted(base.tensors)
-    try:
-        for i, name in enumerate(names):
-            if progress:
-                progress(i, len(names), name)
-            bm = base.tensors[name]
-            shape = tuple(bm["shape"])
-            if name in saved:
-                t = saved[name]
-                if tuple(t.shape) != shape:
-                    raise ValueError(f"{name}: saved module has shape {t.shape}, base {shape}")
-                f32 = st.to_f32(t).reshape(Q.mat(shape))
-                if bm["kind"] == "q8g":
-                    meta_t[name] = _grid8(base, name, shape, f32, entries)
-                elif bm["kind"].startswith("q4g"):
-                    qB, sB = base.q4g(name)
-                    streams = Q.grid_encode(qB, sB, f32, g)
-                    q, s = Q.grid_apply(qB, sB, streams, g)
-                    for k, v in streams.items():
-                        entries[f"{name}::{k}"] = P._u8(v)
-                    meta_t[name] = {"kind": "grid4", "shape": list(shape),
-                                    "payload_sha256": P._stream_hash(streams),
-                                    "sha256_out": Q.digest_q4g(shape, q, s, g)}
-                else:
-                    e = P._raw_entry(name, t.dtype, shape, t.array.tobytes(), entries)
-                    e["sha256_out"] = e.pop("sha256")
-                    meta_t[name] = e
-            elif name in ad:
-                lo = ad[name]
-                m, n = Q.mat(shape)
-                if lo["B"].shape[0] != m or lo["A"].shape[1] != n:
-                    raise ValueError(f"{name}: adapter is {lo['B'].shape[0]}×{lo['A'].shape[1]},"
-                                     f" base is {m}×{n}")
-                U = (lo["B"] * lo["scale"]).astype(np.float16)
-                V = lo["A"].astype(np.float16)
-                if not (np.isfinite(U).all() and np.isfinite(V).all()):
-                    raise ValueError(f"{name}: adapter values overflow fp16")
-                if bm["kind"] == "q8g":   # 8-bit output layer: merge, then code on its grid
-                    w = base.tensor_f32(name).reshape(m, n) + \
-                        U.astype(np.float32) @ V.astype(np.float32)
-                    meta_t[name] = _grid8(base, name, shape, w, entries)
-                elif bm["kind"].startswith("q4g"):
-                    if len(P.layers_of(bm)) >= P.MAX_LAYERS:
-                        raise ValueError(f"{name}: parent already has {P.MAX_LAYERS} layers")
-                    streams = {"U": U.astype("<f2").tobytes(), "V": V.astype("<f2").tobytes()}
-                    dmeta = {"rank": int(U.shape[1])}
-                    for k, v in streams.items():
-                        entries[f"{name}::d::{k}"] = P._u8(v)
-                    meta_t[name] = {"kind": "lowrank", "shape": list(shape), "delta_meta": dmeta,
-                                    "streams": sorted(streams),
-                                    "payload_sha256": P._stream_hash(streams),
-                                    "sha256_out": M.digest_unmerged("lowrank", bm["sha256"],
-                                                                    streams, dmeta)}
-                else:  # raw base tensor: write base + ΔW in its own dtype
-                    w = base.tensor_f32(name).reshape(m, n) + \
-                        U.astype(np.float32) @ V.astype(np.float32)
-                    dt = bm["dtype"]
-                    data = (_to_bf16(w) if dt == "BF16" else
-                            np.ascontiguousarray(w, st._NP[dt]).tobytes())
-                    e = P._raw_entry(name, dt, shape, data, entries)
-                    e["sha256_out"] = e.pop("sha256")
-                    meta_t[name] = e
-            else:
-                meta_t[name] = {"kind": "same", "sha256_out": bm["sha256"]}
-            k = meta_t[name]["kind"]
-            counts[k] = counts.get(k, 0) + 1
+    out, counts = st.Writer(out_path), {}
 
+    def one(name, entries):
+        bm = base.tensors[name]
+        shape = tuple(bm["shape"])
+        if name in saved:
+            t = saved[name]
+            if tuple(t.shape) != shape:
+                raise ValueError(f"{name}: saved module has shape {t.shape}, base {shape}")
+            f32 = st.to_f32(t).reshape(Q.mat(shape))
+            if bm["kind"] == "q8g":
+                return _grid8(base, name, shape, f32, entries)
+            if bm["kind"].startswith("q4g"):
+                qB, sB = base.q4g(name)
+                streams = Q.grid_encode(qB, sB, f32, g)
+                q, s = Q.grid_apply(qB, sB, streams, g)
+                for k, v in streams.items():
+                    entries[f"{name}::{k}"] = P._u8(v)
+                return {"kind": "grid4", "shape": list(shape),
+                        "payload_sha256": P._stream_hash(streams),
+                        "sha256_out": Q.digest_q4g(shape, q, s, g)}
+            e = P._raw_entry(name, t.dtype, shape, t.array.tobytes(), entries)
+            e["sha256_out"] = e.pop("sha256")
+            return e
+        if name in ad:
+            lo = ad[name]
+            m, n = Q.mat(shape)
+            if lo["B"].shape[0] != m or lo["A"].shape[1] != n:
+                raise ValueError(f"{name}: adapter is {lo['B'].shape[0]}×{lo['A'].shape[1]},"
+                                 f" base is {m}×{n}")
+            U = (lo["B"] * lo["scale"]).astype(np.float16)
+            V = lo["A"].astype(np.float16)
+            if not (np.isfinite(U).all() and np.isfinite(V).all()):
+                raise ValueError(f"{name}: adapter values overflow fp16")
+            if bm["kind"] == "q8g":   # 8-bit output layer: merge, then code on its grid
+                w = base.tensor_f32(name).reshape(m, n) + \
+                    U.astype(np.float32) @ V.astype(np.float32)
+                return _grid8(base, name, shape, w, entries)
+            if bm["kind"].startswith("q4g"):
+                if len(P.layers_of(bm)) >= P.MAX_LAYERS:
+                    raise ValueError(f"{name}: parent already has {P.MAX_LAYERS} layers")
+                streams = {"U": U.astype("<f2").tobytes(), "V": V.astype("<f2").tobytes()}
+                dmeta = {"rank": int(U.shape[1])}
+                for k, v in streams.items():
+                    entries[f"{name}::d::{k}"] = P._u8(v)
+                return {"kind": "lowrank", "shape": list(shape), "delta_meta": dmeta,
+                        "streams": sorted(streams), "payload_sha256": P._stream_hash(streams),
+                        "sha256_out": M.digest_unmerged("lowrank", bm["sha256"], streams, dmeta)}
+            # raw base tensor: write base + ΔW in its own dtype
+            w = base.tensor_f32(name).reshape(m, n) + U.astype(np.float32) @ V.astype(np.float32)
+            dt = bm["dtype"]
+            data = _to_bf16(w) if dt == "BF16" else np.ascontiguousarray(w, st._NP[dt]).tobytes()
+            e = P._raw_entry(name, dt, shape, data, entries)
+            e["sha256_out"] = e.pop("sha256")
+            return e
+        return {"kind": "same", "sha256_out": bm["sha256"]}
+
+    try:
+        meta_t = P.for_each(sorted(base.tensors), one, out, progress, "Taking over the adapter",
+                            P._sizes(base.tensors, tensors=base.tensors), cost=12)
+        for m in meta_t.values():
+            counts[m["kind"]] = counts.get(m["kind"], 0) + 1
         new_files = {f: b for f, b in F.collect(adapter_path).items() if TOKENIZER_FILES.match(f)}
         files_meta, files = P.delta_files(base, {**getattr(base, "files", {}), **{
             f: F.sha(b) for f, b in new_files.items()}}, new_files)
         for key, data in files.items():
-            entries[key] = P._u8(data)
+            out[key] = P._u8(data)
         out_digests = {n: mm["sha256_out"] for n, mm in meta_t.items()}
         meta = {"format": P.MDP, "base_root_sha256": base.root, "group_size": g,
                 "target_id": target_id, "parent_id": parent_id, "method": "lora",
@@ -207,9 +201,9 @@ def pack_lora(base_pack, adapter_path: str, out_path: str, target_id: str = "",
                 "root_sha256_out": P.root_hash(out_digests),
                 **files_meta,
                 **{k: base.meta[k] for k in ("weights_name", "source_dtype") if k in base.meta}}
-        entries.close(meta)
+        out.close(meta, progress)
     except BaseException:
-        entries.abort()
+        out.abort()
         raise
     return meta
 

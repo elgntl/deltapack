@@ -9,10 +9,12 @@ import numpy as np
 import pytest
 
 import deltapack as dp
+from deltapack import hw
 from deltapack import methods as M
 from deltapack import pack as P
 from deltapack import quant as Q
 from deltapack import st
+from deltapack import streams as Z
 
 from conftest import bf16, save
 
@@ -25,12 +27,31 @@ def _raw(w, s, group):
     return np.rint(Q._groups(w, group) / s.astype(np.float32)[..., None])
 
 
+def ref_search(w32: np.ndarray, group: int) -> np.ndarray:
+    g = Q._groups(np.asarray(w32, np.float32), group)
+    idx = np.abs(g).argmax(axis=2)
+    ext = np.take_along_axis(g, idx[..., None], 2)[..., 0]        # signed extreme
+    best_s = best_e = None
+    for d in Q.SEARCH_DIVS:
+        s = (ext / np.float32(-d)).astype(np.float16)
+        s[s == 0] = np.float16(1)
+        sf = s.astype(np.float32)[..., None]
+        e = np.square(np.clip(np.rint(g / sf), -8, 7) * sf - g).sum(axis=2)
+        if best_e is None:
+            best_s, best_e = s, e
+        else:
+            better = e < best_e                                       # ties: earlier d
+            best_s = np.where(better, s, best_s)
+            best_e = np.where(better, e, best_e)
+    return best_s
+
+
 def ref_quantize(w, group, rule=None):
     if (rule or Q.SCALE_RULE) == "amax7":
         s = (np.abs(Q._groups(w, group)).max(axis=2) / np.float32(7)).astype(np.float16)
         s[s == 0] = np.float16(1)
     else:
-        s = Q._search(w, group)
+        s = ref_search(w, group)
     return np.clip(_raw(w, s, group), -8, 7).astype(np.int8).reshape(w.shape), s
 
 
@@ -204,10 +225,10 @@ def test_long_eight_bit_changes_are_the_same_file(monkeypatch):
     """Compressed in blocks, which are computed as they are needed."""
     b, f = _pair("retrain", (700, 96))
     qB, sB = ref_quantize8(b.astype(np.float32))
-    monkeypatch.setattr(Q, "XZ_BLOCK", 10_240)        # blocks end inside a row
+    monkeypatch.setattr(Z, "BLOCK", 10_240)        # blocks end inside a row
     streams = Q.grid8_encode(qB, sB, _views(f)[1])
     ref = ref_grid8(qB, sB, f.astype(np.float32))
-    assert streams["diff"] == Q.z(ref["diff"])
+    assert streams["diff"] == Q.z(ref["diff"], kind="diff")
     assert plain(streams) == ref
 
 
@@ -269,6 +290,32 @@ def test_large_low_rank_changes_are_found_in_pieces(monkeypatch):
     assert M.auto_choice(full, M.Options(max_rank=8))[0] == "grid4"
 
 
+def test_no_low_rank_change_is_seen_early(monkeypatch):
+    """A retrain has none: three looks at it are enough to know (there were seven)."""
+    monkeypatch.setattr(M, "WHOLE", 1000)
+    d = np.random.default_rng(0).standard_normal((800, 400)).astype(np.float32)
+    read = []
+
+    def look(p):
+        read.append(p.stop - p.start)
+        return d[p]
+    assert M.auto_choice(st.Rows(d.shape, look), M.Options(max_rank=16)) == ("grid4", (None, None))
+    assert sum(read) == 3 * len(d)
+
+
+@pytest.mark.parametrize("rank", [1, 8, 16])
+@pytest.mark.parametrize("over", [1, 100, 384])
+def test_a_change_that_is_just_low_rank_enough(rank, over):
+    """99.1% in `rank` directions, the rest in one or in all others: still found."""
+    rng = np.random.default_rng(rank)
+    u, _ = np.linalg.qr(rng.standard_normal((800, 400)))
+    v, _ = np.linalg.qr(rng.standard_normal((400, 400)))
+    s = np.concatenate([np.full(rank, 0.991 / rank), np.full(over, 0.009 / over)]) ** 0.5
+    d = ((u[:, :len(s)] * s) @ v[:len(s)]).astype(np.float32)
+    kind, plan = M.auto_choice(d, M.Options(max_rank=16))
+    assert kind == "lowrank" and plan[0] == rank
+
+
 @pytest.mark.parametrize("method", ["lowrank", "sign1"])
 def test_every_method_takes_rows(method):
     b, f = _pair("retrain")
@@ -296,9 +343,9 @@ N = BIG[0] * BIG[1]
 @pytest.fixture
 def one_core(monkeypatch):
     """What each core needs at a time is not what is measured here."""
-    monkeypatch.setattr(Q, "cores", lambda: 1)
+    monkeypatch.setattr(hw, "threads", lambda: 1)
     monkeypatch.setattr(Q, "PIECE", 1 << 14)
-    monkeypatch.setattr(Q, "XZ_BLOCK", 1 << 18)
+    monkeypatch.setattr(Z, "BLOCK", 1 << 18)
     monkeypatch.setattr(M, "WHOLE", 1 << 14)
     monkeypatch.setattr(st.Writer, "CHUNK", 1 << 18)
 
@@ -425,7 +472,7 @@ def test_the_whole_pack_is_as_before(tmp_path, monkeypatch):
 # ---------------------------------------------------------------- several cores
 
 def test_each_waits_for_all_and_reports_what_went_wrong(monkeypatch):
-    monkeypatch.setattr(Q, "cores", lambda: 4)
+    monkeypatch.setattr(hw, "threads", lambda: 4)
     assert Q.each(lambda x: x * x, list(range(50))) == [x * x for x in range(50)]
     # inside a part, everything is done by the core that has it: no waiting for each other
     assert Q.each(lambda x: sum(Q.each(lambda y: x * y, [1, 2, 3])), list(range(20))) == [
@@ -448,7 +495,7 @@ def test_each_waits_for_all_and_reports_what_went_wrong(monkeypatch):
 
 
 def test_threads_are_started_once(monkeypatch):
-    monkeypatch.setattr(Q, "cores", lambda: 3)
+    monkeypatch.setattr(hw, "threads", lambda: 3)
     names = set()
     for _ in range(30):
         names |= set(Q.each(lambda _: threading.current_thread().name, list(range(12))))
@@ -456,8 +503,8 @@ def test_threads_are_started_once(monkeypatch):
 
 
 def test_an_empty_stream_is_not_compressed(monkeypatch):
-    want = Q.lzma.compress(b"", format=Q.lzma.FORMAT_XZ, check=Q.lzma.CHECK_NONE)
-    monkeypatch.setattr(Q.lzma, "compress", None)
+    want = Z.lzma.compress(b"", format=Z.lzma.FORMAT_XZ, check=Z.lzma.CHECK_NONE)
+    monkeypatch.setattr(Z.lzma, "compress", None)
     assert Q.z(b"") == want and Q.unz(want, 0) == b""
 
 

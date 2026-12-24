@@ -68,7 +68,7 @@ def model(path_or_id: str, log=None) -> str:
                          "model name like 'Qwen/Qwen2.5-0.5B-Instruct'")
     hub = _hub()
     if log:
-        log(f"downloading {path_or_id} from Hugging Face (cached after the first time)")
+        log(f"{path_or_id}: from Hugging Face (downloaded only the first time)")
     patterns = ["*.safetensors", "*.safetensors.index.json"] + [f"*{s}" for s in SUFFIXES]
     try:
         path = hub.snapshot_download(repo, revision=rev or None, allow_patterns=patterns)
@@ -110,7 +110,7 @@ def gguf(path_or_id: str, log=None) -> str:
     hub = _hub()
     repo = path_or_id[: -len(m.group(1)) - 1]
     if log:
-        log(f"downloading {path_or_id} from Hugging Face (cached after the first time)")
+        log(f"{path_or_id}: from Hugging Face (downloaded only the first time)")
     try:
         got = {f: hub.hf_hub_download(repo, f) for f in parts(m.group(1))}
     except hub.errors.RepositoryNotFoundError as e:
@@ -461,11 +461,13 @@ def default_repo(path: str) -> str:
     return f"{user}/{os.path.splitext(os.path.basename(path))[0]}-deltapack"
 
 
-def push(path: str, repo: str | None = None, private: bool = False, log=None) -> str:
+def push(path: str, repo: str | None = None, private: bool = False, log=None, go=None) -> str:
     """Upload a pack to a Hugging Face model repo (made if needed; default
     '<you>/<pack name>-deltapack') and update its card. Needs a token with write
-    access (HF_TOKEN or `hf auth login`)."""
+    access (HF_TOKEN or `hf auth login`). go: a ui.Steps to show the steps with."""
     from . import api as A
+    step = go.step if go else lambda *a, **kw: None
+    step("Looking up the repo")
     repo = repo or default_repo(path)
     if not REPO.match(repo):
         raise ValueError(f"{repo}: not a Hugging Face repo name like 'you/my-deltas'")
@@ -484,10 +486,12 @@ def push(path: str, repo: str | None = None, private: bool = False, log=None) ->
             raise ValueError("Hugging Face refused: log in with a write token first "
                              "(`hf auth login`, or set HF_TOKEN)") from None
         raise
+    step(f"Uploading {name}", still=True)
     if log:
         log(f"uploading {name} to {repo}")
     hf.upload_file(path_or_fileobj=path, path_in_repo=name, repo_id=repo,
                    commit_message=f"Add {name}")
+    step("Updating the repo's page")
     old = _read_card(repo)
     packs = _card_packs(old or "")
     packs[name] = meta

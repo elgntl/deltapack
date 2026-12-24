@@ -59,13 +59,24 @@ def _whole(d):
     return np.asarray(d) if isinstance(d, np.ndarray) or d.size <= WHOLE else d
 
 
+def _few(fn, shape):
+    """fn(p) for large pieces of a matrix, at most 8 at a time: each takes about 100 MB."""
+    parts = Q.pieces(shape, WHOLE // 16)
+    for i in range(0, len(parts), 8):
+        yield from Q.each(fn, parts[i:i + 8])
+
+
 def _times(d, x: np.ndarray) -> np.ndarray:
     """d @ x"""
     if isinstance(d, np.ndarray):
         return d @ x
     out = np.empty((d.shape[0], x.shape[1]), np.float32)
-    for p in Q.pieces(d.shape, WHOLE // 16):
+
+    def one(p):
         out[p] = d[p] @ x
+
+    for _ in _few(one, d.shape):
+        pass
     return out
 
 
@@ -73,22 +84,28 @@ def _t_times(d, x: np.ndarray) -> np.ndarray:
     """d.T @ x"""
     if isinstance(d, np.ndarray):
         return d.T @ x
-    return sum(d[p].T @ x[p] for p in Q.pieces(d.shape, WHOLE // 16))
+    return sum(_few(lambda p: d[p].T @ x[p], d.shape))
 
 
 def _energy(d) -> float:
-    return sum(float(np.sum(d[p].astype(np.float64) ** 2)) for p in Q.pieces(d.shape))
+    return sum(Q.each(lambda p: float(np.sum(d[p].astype(np.float64) ** 2)), Q.pieces(d.shape)))
 
 
-def top_singular(d: np.ndarray, k: int, seed: int = 0, power: int = 2):
-    """Randomized SVD: top-k (U, s, Vt) of d. Encoder-side only."""
+def top_singular(d: np.ndarray, k: int, seed: int = 0, power: int = 2, least: float = 0):
+    """Randomized SVD: top-k (U, s, Vt) of d. Encoder-side only.
+    least: returns None if the top k clearly hold less of d's energy than this. If they held 99% of it,
+    the first sketch would catch over 90%, whatever the rest looks like (Halko et al. 2011,
+    theorem 10.5); so if it catches less than half of `least`, there is no need to go on."""
     m, n = d.shape
     k = min(k, m, n)
     rng = np.random.default_rng(seed)
     y = _times(d, rng.standard_normal((n, min(k + 10, n))).astype(np.float32))
     for _ in range(power):
         y, _ = np.linalg.qr(y)
-        y = _times(d, _t_times(d, y))
+        y = _t_times(d, y)
+        if least and np.sum(y.astype(np.float64) ** 2) < least / 2:
+            return None
+        y = _times(d, y)
     qm, _ = np.linalg.qr(y)
     b = qm.T @ d if isinstance(d, np.ndarray) else _t_times(d, qm).T
     u, s, vt = np.linalg.svd(b, full_matrices=False)
@@ -101,19 +118,25 @@ def output_energy(d: np.ndarray, H: np.ndarray) -> float:
                         * d.astype(np.float64)))
 
 
-def lowrank_plan(d: np.ndarray, opt: Options, H=None):
+def lowrank_plan(d: np.ndarray, opt: Options, H=None, reach: bool = False):
     """Smallest rank reaching opt.energy (or None), and the SVD pieces.
-    With H, energy and factors are measured in output space (‖ΔX‖)."""
+    With H, energy and factors are measured in output space (‖ΔX‖).
+    reach: (None, None) as soon as it is clear that no allowed rank reaches it."""
     d = _whole(d) if H is None else np.asarray(d)
     if H is None:
-        u, s, vt = top_singular(d, opt.max_rank, opt.seed)
-        L = None
+        total = _energy(d)
+        if total <= 0:
+            return 0, None
+        found = top_singular(d, opt.max_rank, opt.seed, least=opt.energy * total if reach else 0)
+        if found is None:
+            return None, None
+        (u, s, vt), L = found, None
     else:
         from .calib import whitened_svd
         u, s, vt, L = whitened_svd(d, H, opt.max_rank)
-    total = _energy(d) if H is None else output_energy(d, H)
-    if total <= 0:
-        return 0, None
+        total = output_energy(d, H)
+        if total <= 0:
+            return 0, None
     cum = np.cumsum(s.astype(np.float64) ** 2) / total
     hit = np.flatnonzero(cum >= opt.energy)
     r = int(hit[0]) + 1 if hit.size else None
@@ -239,7 +262,7 @@ def encode(method: str, d: np.ndarray, opt: Options, H=None, d_fit=None):
 
 def auto_choice(d: np.ndarray, opt: Options, H=None):
     """(kind, plan): 'grid4' when the energy target is unreachable within max_rank."""
-    plan = lowrank_plan(d, opt, H)
+    plan = lowrank_plan(d, opt, H, reach=True)
     if plan[0] is None:
         return "grid4", plan
     return ("lowrank" if auto_prefers_lowrank(d.shape, plan[0], opt) else "sign1"), plan

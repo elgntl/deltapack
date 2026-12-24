@@ -7,7 +7,9 @@ import html
 import json
 import math
 import os
+import re
 import subprocess
+import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -212,9 +214,9 @@ def fig_term(txt):
         e = html.escape(l)
         if l.startswith("$ "):
             e = f'<span class=ps>$</span> <span class=cmd>{html.escape(l[2:])}</span>'
-        elif l.startswith(("downloading", "loading:")):
+        elif l.startswith(("deltapack ", "[")) or "from Hugging Face (" in l:
             e = f"<span class=dim>{e}</span>"
-        elif ": done in" in l:
+        elif re.search(r"\(\d+(\.\d)? s\)$", l):
             e = f"<span class=ok>{e}</span>"
         elif l.startswith("> "):
             e = f"<span class=you>{e}</span>"
@@ -246,6 +248,8 @@ if __name__ == "__main__":
     tmp = tempfile.mkdtemp()
     jobs = []
     for name, doc in figs.items():
+        if sys.argv[1:] and name not in sys.argv[1:]:
+            continue
         src = os.path.join(tmp, name + ".html")
         open(src, "w").write(doc)
         jobs.append([src, os.path.join(HERE, name + ".png")])

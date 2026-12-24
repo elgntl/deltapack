@@ -167,14 +167,13 @@ def tensor(view, name, device="cpu", dtype=None):
 
 def state_dict(view, device="cpu", dtype=None, progress=None) -> dict:
     """All tensors of `view` as {name: torch.Tensor} on `device`."""
-    names = sorted(view.tensors)
-    out = {}
-    for i, n in enumerate(names):
-        if progress:
-            progress(i, len(names), n)
-        on_device = (view.tensors[n]["kind"].startswith("q4g")
-                     and str(device).split(":")[0] != "cpu")
+    cpu = str(device).split(":")[0] == "cpu"
+
+    def one(n, _):
+        on_device = not cpu and view.tensors[n]["kind"].startswith("q4g")
         if isinstance(view, P.Pack) and not on_device and view.digest(n) != view.tensors[n]["sha256"]:
             raise P.IntegrityError(f"tensor {n}: hash mismatch")
-        out[n] = tensor(view, n, device, dtype)
-    return out
+        return tensor(view, n, device, dtype)
+
+    return P.for_each(sorted(view.tensors), one, {}, progress, "Loading the weights",
+                      P._sizes(view.tensors, tensors=view.tensors), cost=16, alone=not cpu)

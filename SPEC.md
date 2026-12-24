@@ -2,7 +2,7 @@
 
 The optional [adaptive encoding extension](#11-adaptive-encoding-extension-06) is specified in §11.
 
-Status: draft v1.15 (2026-12-24): GGUF files as fine-tunes (§4.5.1, informative; no format change). v1.14: merges round so that every delta's change arrives at its strength, and keep low-rank changes exact next to a few new codes (§4.6; no format change). v1.13: `grid4` encoders with the original weights round so that small changes arrive in full (§3.2; no format change). v1.12: `copy` for a table that is stored twice, and xz streams with several blocks (§3.3). v1.11: changed model files as patches (§4.4). v1.10: adaptive encoding (§11); merging copies tensors one delta changes and adds sparse layers exactly (§4.6). v1.9: `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+Status: draft v1.16 (2026-12-24): xz and zlib settings by kind of stream (§3.3; no format change). v1.15: GGUF files as fine-tunes (§4.5.1, informative; no format change). v1.14: merges round so that every delta's change arrives at its strength, and keep low-rank changes exact next to a few new codes (§4.6; no format change). v1.13: `grid4` encoders with the original weights round so that small changes arrive in full (§3.2; no format change). v1.12: `copy` for a table that is stored twice, and xz streams with several blocks (§3.3). v1.11: changed model files as patches (§4.4). v1.10: adaptive encoding (§11); merging copies tensors one delta changes and adds sparse layers exactly (§4.6). v1.9: `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -199,11 +199,24 @@ Each stream is compressed with **lzma (xz)** by default, or zlib (`--codec`).
 Streams identify themselves by magic bytes, so decoders need no flag; every
 decompression is capped at the stream's maximum legal size.
 
-Since v1.12 the encoder writes data longer than 8 MiB as **one** xz stream with one block
-per 8 MiB, each with a dictionary of that size, so that blocks can be compressed at the same
-time. This is ordinary xz: decoders of every version read it.
-Shorter streams name a dictionary of 64 MiB in their header, which is an upper bound: since
-0.9.1 the encoder's own is only as large as the data, which gives the same bytes sooner.
+Since v1.12 the encoder writes long data as **one** xz stream with several blocks, so that
+they can be compressed (and since 0.10 also read) at the same time: one block per 8 MiB, since
+0.10 one per 2 MiB. This is ordinary xz: decoders of every version read it.
+
+Since v1.16 (deltapack 0.10) the encoder also chooses the settings by the kind of stream.
+This is up to the encoder and not part of the format; decoders of every version read the result.
+
+| Stream | Encoder's choice |
+|---|---|
+| `mask`, `codes` (bits and codes that are nearly random) | zlib with Huffman coding only or run lengths, where that is as small as xz on a sample; else xz |
+| `vals` | xz, `lc=4, lp=0, pb=0` |
+| `diff` (int16) | xz, `lc=3, lp=1, pb=1`, a short search or a longer one, as a sample decides |
+| `scales` (fp16) | xz, `lc=0, lp=1, pb=1` |
+| `places` (growing int32) | xz, a short search with `lc=0, lp=2, pb=2` or a thorough one, as a sample decides |
+
+So a delta made by 0.10 holds the same weights as one made by 0.9 (`root_sha256_out` is equal),
+but its file differs. Base packs hold no compressed weights and stay the same byte for byte.
+Measurements: [docs/speed-0.10.md](docs/speed-0.10.md).
 
 Measured on a real merged-LoRA delta: lzma is 8.4% smaller than zlib, and the
 order-0 entropy bound is only 12% below zlib; conditioning on the base code

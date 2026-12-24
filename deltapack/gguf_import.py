@@ -100,7 +100,17 @@ class Grid:
         self.cache = {}
 
     def _deq(self, raw):
-        return self.gguf.quants.dequantize(raw, self.qtype).astype(np.float32, copy=False)
+        """gguf's own reading takes 16 rows at a time, which is mostly Python, and threads wait
+        for each other there. All of a piece as one long row gives the same."""
+        raw = np.asarray(raw)
+        read = lambda x: self.gguf.quants.dequantize(x.reshape(-1), self.qtype)
+        rows = max(1, CHUNK // self.shape[1])
+        if len(raw) <= rows:
+            return read(raw).astype(np.float32, copy=False)
+        out = np.empty((len(raw), self.shape[1]), np.float32)
+        for i in range(0, len(raw), rows):
+            out[i:i + rows] = read(raw[i:i + rows]).reshape(-1, self.shape[1])
+        return out
 
     def rows(self, p: slice) -> np.ndarray:
         """The file's values of some rows."""
@@ -322,8 +332,9 @@ class Stored:
     data: np.ndarray
 
 
-def _header(path: str, gguf) -> tuple[dict, list[Stored]]:
-    """A GGUF file's settings and tensors (their data stays on the disk)."""
+def _header(path: str, gguf, types: dict | None = None) -> tuple[dict, list[Stored]]:
+    """A GGUF file's settings and tensors (their data stays on the disk).
+    types: gets the type of each setting, and that of an array's values; nothing is left out."""
     size = os.path.getsize(path)
     with open(path, "rb") as f:
         def take(n):
@@ -362,9 +373,14 @@ def _header(path: str, gguf) -> tuple[dict, list[Stored]]:
             raise ValueError(f"version {version}" if version < 1 << 16 else "big-endian")
         count, settings, infos = scalar("<Q"), {}, []
         for _ in range(scalar("<Q")):
-            k = text()
-            v = value(scalar("<I"), k not in UNUSED)
-            if k not in UNUSED:
+            k, kind = text(), scalar("<I")
+            keep = types is not None or k not in UNUSED
+            if types is not None:
+                here = f.tell()
+                types[k] = kind, scalar("<I") if kind == ARRAY else None
+                f.seek(here)
+            v = value(kind, keep)
+            if keep:
                 settings[k] = v
         for _ in range(count):
             name, dims = text(), scalar("<I")
@@ -449,7 +465,7 @@ class GgufModel:
                  opt: M.Options | None = None, whole: bool = False):
         self.r, self.opt, self.whole = reader, opt, whole
         self.source = source or (lambda n: None)
-        self.kept = {}                               # the last tensors computed
+        self._here = threading.local()
         self.meta = {"weights_name": "model"}
         self.names_, self.shapes = self._match(shapes)
         rows = next((s[0] for n, s in self.shapes.items() if n.endswith("embed_tokens.weight")),
@@ -461,6 +477,13 @@ class GgufModel:
             self.entries[n] = (dt, shape, 0, int(np.prod(shape, dtype=np.int64)) * st_bytes(dt))
         self.tensors = {n: {"kind": "raw", "dtype": e[0], "shape": list(e[1])}
                         for n, e in self.entries.items()}
+
+    @property
+    def kept(self) -> dict:
+        """The last tensors this thread computed."""
+        if not hasattr(self._here, "kept"):
+            self._here.kept = {}
+        return self._here.kept
 
     # -- which tensor is which
 

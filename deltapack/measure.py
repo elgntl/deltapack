@@ -7,6 +7,7 @@ from __future__ import annotations
 import numpy as np
 
 from . import methods as M
+from . import pack as P
 from . import quant as Q
 from . import st
 
@@ -71,24 +72,33 @@ def tensor_stats(b32: np.ndarray, f32: np.ndarray, group: int, svd_rank: int = 0
 
 def measure(base_path: str, ft_path: str, group: int = 64, svd_rank: int = 0,
             svd_max_elems: int = 4_000_000, log=print, methods=(),
-            opt: M.Options | None = None) -> dict:
+            opt: M.Options | None = None, progress=None) -> dict:
     """methods: extra delta methods to compare (lowrank, sign1, auto); grid4 always runs."""
     B, F = st.open_model(base_path), st.open_model(ft_path)
     rows, tot = [], {"n": 0, "q4_bytes": 0, "delta_bytes": 0, "moved": 0.0,
                      "codes_changed": 0.0, "raw_bytes": 0, "q4_n": 0,
                      "cos": 0.0, "cos_n": 0}
     only_b, only_f = sorted(set(B) - set(F)), sorted(set(F) - set(B))
-    for name in sorted(set(B) & set(F)):
+    both = sorted(set(B) & set(F))
+
+    def one(name, _):
+        """The numbers of one tensor, None if the two can't be compared."""
         tb, tf = B[name].get(name), F[name].get(name)
         if tb.shape != tf.shape or tb.dtype not in st.FLOAT_DTYPES or tf.dtype not in st.FLOAT_DTYPES:
-            tot["raw_bytes"] += F[name].entries[name][3] - F[name].entries[name][2]
-            rows.append({"name": name, "note": "raw (shape/dtype mismatch)"})
-            continue
+            return None
         b32, f32 = st.to_f32(tb), st.to_f32(tf)
         if b32.ndim > 2:  # conv kernels: matrix view (SPEC §3.1)
             b32, f32 = b32.reshape(Q.mat(b32.shape)), f32.reshape(Q.mat(f32.shape))
         rank = svd_rank if b32.size <= svd_max_elems else 0
-        r = tensor_stats(b32, f32, group, rank, methods, opt)
+        return tensor_stats(b32, f32, group, rank, methods, opt)
+
+    stats = P.for_each(both, one, {}, progress, "Comparing the models", P._sizes(both, B), cost=48)
+    for name in both:
+        r = stats[name]
+        if r is None:
+            tot["raw_bytes"] += F[name].entries[name][3] - F[name].entries[name][2]
+            rows.append({"name": name, "note": "raw (shape/dtype mismatch)"})
+            continue
         r["name"] = name
         rows.append(r)
         tot["n"] += r["n"]
@@ -102,7 +112,7 @@ def measure(base_path: str, ft_path: str, group: int = 64, svd_rank: int = 0,
                 tot["cos"] += r["update_cosine"] * r["n"]
                 tot["cos_n"] += r["n"]
         elif r["changed_exact"] > 0:
-            tot["raw_bytes"] += tf.array.nbytes
+            tot["raw_bytes"] += F[name].entries[name][3] - F[name].entries[name][2]
         cosine = r.get("update_cosine")
         cosine_text = f"{cosine:.3f}" if cosine is not None else "n/a"
         log(f"{name:60s} rel_rms={r['rel_rms']:.4f} moved={r['moved_1pct']:.3f}"

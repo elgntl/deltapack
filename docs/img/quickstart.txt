@@ -1,15 +1,24 @@
 $ deltapack base Qwen/Qwen2.5-0.5B-Instruct
-downloading Qwen/Qwen2.5-0.5B-Instruct from Hugging Face (cached after the first time)
-base pack: done in 34 s — Qwen2.5-0.5B-Instruct.mbp  357.7 MB
+deltapack 0.10.0 · 4 CPU cores · 16 GB memory (15 GB free) · no CUDA graphics card
+[1/3] Getting the model
+Qwen/Qwen2.5-0.5B-Instruct: from Hugging Face (downloaded only the first time)
+[2/3] Making the 4-bit base pack: 6.9 s
+[3/3] Saving: 0.3 s
+Qwen2.5-0.5B-Instruct.mbp  357.7 MB  (7.4 s)
 
 $ deltapack make Qwen2.5-0.5B-Instruct.mbp huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3
-downloading huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3 from Hugging Face (cached after the first time)
-downloading Qwen/Qwen2.5-0.5B-Instruct from Hugging Face (cached after the first time)
-delta pack: done in 6 s — Qwen2.5-0.5B-Instruct-abliterated-v3.mdp  411.4 KB  (same 244, lowrank 46)
+deltapack 0.10.0 · 4 CPU cores · 16 GB memory (15 GB free) · no CUDA graphics card
+[1/4] Getting the models
+huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3: from Hugging Face (downloaded only the first time)
+Qwen/Qwen2.5-0.5B-Instruct: from Hugging Face (downloaded only the first time)
+[2/4] Checking the original weights: 0.5 s
+[3/4] Comparing and compressing: 3.5 s
+[4/4] Saving: 0.0 s
+Qwen2.5-0.5B-Instruct-abliterated-v3.mdp  411.5 KB, same 244, lowrank 46  (4.2 s)
 
 $ deltapack info Qwen2.5-0.5B-Instruct-abliterated-v3.mdp
 Qwen2.5-0.5B-Instruct-abliterated-v3.mdp
-  delta pack, 411.4 KB, 290 tensors
+  delta pack, 411.5 KB, 290 tensors
   model:   huihui-ai/Qwen2.5-0.5B-Instruct-abliterated-v3
   goes on: Qwen/Qwen2.5-0.5B-Instruct  (base root 367bb8e76949…)
   files:   config.json (new), generation_config.json (deleted)
@@ -17,4 +26,7 @@ Qwen2.5-0.5B-Instruct-abliterated-v3.mdp
   root:    4ff8fa354f37f710…
 
 $ deltapack get Qwen2.5-0.5B-Instruct.mbp Qwen2.5-0.5B-Instruct-abliterated-v3.mdp -o abliterated/
-writing: done in 8 s — abliterated/  999.6 MB
+deltapack 0.10.0 · 4 CPU cores · 16 GB memory (15 GB free) · no CUDA graphics card
+[1/2] Getting the packs
+[2/2] Writing the model: 3.7 s
+abliterated/  999.6 MB  (3.7 s)

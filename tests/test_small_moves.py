@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import deltapack as dp
+from deltapack import hw
 from deltapack import pack as P
 from deltapack import quant as Q
 from deltapack import st
@@ -120,7 +121,7 @@ def test_the_result_does_not_depend_on_the_machine(layer, monkeypatch):
     f = move(rng, w, 0.05)
     whole = Q.grid_encode(q, s, f, 32, src=w)
     for cores, piece in ((1, 5000), (3, 100_000), (16, 1 << 30)):
-        monkeypatch.setattr(Q, "cores", lambda: cores)
+        monkeypatch.setattr(hw, "threads", lambda: cores)
         monkeypatch.setattr(Q, "MOVE_PIECE", piece)
         assert Q.grid_encode(q, s, f, 32, src=w) == whole
 
@@ -213,3 +214,22 @@ def test_make_uses_it(packs):
     d = dp.make(base, str(folder / "f.safetensors"), str(folder / "m.mdp"),
                 base_weights=str(folder / "b.safetensors"), quiet=True)
     assert 0.88 < arrives(P.Applied(base, d).tensor_f32(UP), P.Pack(base).tensor_f32(UP), f - w) < 1.12
+
+
+@pytest.mark.parametrize("kind", ["even", "uneven", "gaps", "one place", "steep"])
+def test_the_curve_is_np_interp(kind):
+    """A table instead of a search, the same bits."""
+    rng = np.random.default_rng(4)
+    n = 4096
+    seen = {"even": rng.integers(900, 1100, n), "uneven": (1e5 * rng.random(n) ** 9).astype(int),
+            "gaps": rng.integers(0, 50, n) * (rng.random(n) < 0.05),
+            "one place": np.eye(1, n, 77, dtype=int)[0] * 1000,
+            "steep": np.r_[10**9, rng.integers(0, 3, n - 1)]}[kind]
+    share = np.concatenate([[0], np.cumsum(seen)]) / seen.sum()
+    dist = np.linspace(0, 1, n + 1)
+    x = np.concatenate([rng.random(100_000).astype(np.float32), share[:-1].astype(np.float32),
+                        [0, np.nextafter(np.float32(1), np.float32(0)), np.nan]]).astype(np.float32)
+    x = x[~(x >= 1)]
+    got = Q._Curve(share, dist)(x)
+    assert got.dtype == np.float32
+    assert got.tobytes() == np.interp(x, share, dist).astype(np.float32).tobytes()

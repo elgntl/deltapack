@@ -29,7 +29,7 @@ from . import methods as M
 from . import pack as P
 from . import quant as Q
 from . import torch_backend as TB
-from .ui import info as say
+from .ui import Steps, info as say
 
 
 def _levels(v):
@@ -100,6 +100,12 @@ class Server:
                  dtype=None, base_name: str = "base", quiet: bool = False):
         """base: a base pack, or None (or a delta) to take the base the models share.
         models: [NAME=]PACK[,PACK...] specs; a pack can be a file or a Hub name."""
+        with Steps(5, quiet) as go:
+            self._start(go, base, models, device, dtype, base_name, quiet)
+            go.done()
+
+    def _start(self, go, base, models, device, dtype, base_name, quiet):
+        go.step("Starting PyTorch")
         try:
             import torch
             importlib.import_module("transformers")
@@ -109,6 +115,7 @@ class Server:
         self.torch = torch
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.dtype = dtype or (torch.float16 if self.device != "cpu" else torch.float32)
+        go.step("Getting the packs", still=True)
         entries = []                              # (name or "", local paths base first)
         specs = ([base] if base else []) + list(models)
         # a delta's base may be one of the other files given, in any folder
@@ -132,9 +139,12 @@ class Server:
         if len(bases) > 1:
             raise ValueError("these go on different base packs, and one server holds one base: "
                              + "; ".join(", ".join(v) for v in bases.values()))
+        deltas = [(name, paths[1:]) for name, paths in entries if len(paths) > 1]
+        if not deltas:
+            go.steps = 4
         self.base_ref, self.base_name = entries[0][1][0], base_name
         self.base = api.open(self.base_ref, quiet=True)
-        self.model, tok = api.load_view(self.base, self.dtype, self.device, quiet)
+        self.model, tok = api.load_view(self.base, self.dtype, self.device, quiet, go)
         if tok is None:
             raise ValueError("the base pack has no tokenizer files, so it can't serve chat")
         self.params = dict(self.model.state_dict(keep_vars=True))
@@ -149,12 +159,12 @@ class Server:
         self.keep_bytes = sum(t.numel() * t.element_size() for t in self.params.values()) // 4
         self.views = {base_name: self.base}
         self.toks = {base_name: (tok, api.no_length_limit(self.model.generation_config))}
-        for name, paths in entries:
-            if len(paths) == 1:
-                continue
+        if deltas:
+            go.step("Checking the deltas")
+        for name, paths in deltas:
             if name in self.views:
                 raise ValueError(f"model name {name!r} is used twice")
-            self.add(name, paths[1:], quiet)
+            self.add(name, paths, quiet)
         self.current = (base_name, 1.0)
         self.live = {}                               # rewritten tensors: name -> hash, None if unsure
         self.checked = set()                         # (view root, name) whose hashes were checked

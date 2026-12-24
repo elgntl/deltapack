@@ -17,6 +17,7 @@ import deltapack as dp
 from deltapack import cli, st
 from deltapack import gguf_export as G
 from deltapack import gguf_import as I
+from deltapack import hw
 from deltapack import methods as M
 from deltapack import quant as Q
 
@@ -230,7 +231,7 @@ def test_working_in_pieces_changes_nothing(gguf, kind, name, whole, monkeypatch)
 def test_memory_of_reading_a_tensor(gguf, name, limit, monkeypatch):
     """One working copy in fp32 (4 bytes a weight); it was up to 35 bytes a weight."""
     from test_pieces import peak
-    monkeypatch.setattr(Q, "cores", lambda: 1)
+    monkeypatch.setattr(hw, "threads", lambda: 1)
     monkeypatch.setattr(I, "CHUNK", 1 << 14)
     monkeypatch.setattr(I, "KEEP", 1 << 16)
     rng = np.random.default_rng(8)

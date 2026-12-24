@@ -171,8 +171,11 @@ def _tiny_model(path, arch, rng):
 
 
 def _read(gguf, path):
+    from unittest import mock
     from gguf.quants import dequantize
-    r = gguf.GGUFReader(path)
+    # a tokenizer is hundreds of thousands of small slices, which are slow on a memmap
+    with mock.patch("numpy.memmap", lambda p, mode: np.fromfile(p, np.uint8)):
+        r = gguf.GGUFReader(path)
     ts = {x.name: dequantize(x.data, x.tensor_type).reshape(tuple(reversed(
         [int(d) for d in x.shape]))).astype(np.float32) for x in r.tensors}
     kv = {k: f.contents() for k, f in r.fields.items() if not k.startswith("GGUF.")}
@@ -280,3 +283,12 @@ def test_adapter_only_refuses_code_changes(tmp_path, monkeypatch):
         dp.gguf(b, d, out="x.gguf", adapter_only=True, quiet=True)
     with pytest.raises(ValueError, match="needs at least one delta"):
         dp.gguf(b, out="x.gguf", adapter_only=True, quiet=True)
+
+
+def test_q8_0_in_long_rows_is_what_gguf_writes():
+    gguf = pytest.importorskip("gguf")
+    from deltapack import gguf_export as G
+    w = (0.03 * np.random.default_rng(3).standard_normal((70, 320))).astype(np.float32)
+    w[5], w[6, :32] = 0, 1e-30
+    want = gguf.quants.quantize(w, gguf.GGMLQuantizationType.Q8_0)
+    assert np.array_equal(G.q8_0_quantize(gguf, w), want)

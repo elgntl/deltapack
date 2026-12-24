@@ -44,8 +44,8 @@ an NVIDIA GPU, install the CPU build of PyTorch first; it is a much smaller down
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 ```
 
-`deltapack doctor` checks your setup (packages, GPU, Ollama, disk space) and prints the
-command that fixes anything missing.
+`deltapack doctor` checks your setup (processor, memory, packages, GPU, Ollama, disk space) and
+prints the command that fixes anything missing.
 
 ## Quick start
 
@@ -559,6 +559,47 @@ details:
 - [0.5B results](https://github.com/elgntl/deltapack/blob/main/docs/eval-results.md)
 - [7B, image and chain results](https://github.com/elgntl/deltapack/blob/main/docs/eval3-results.md)
 
+### Speed
+
+deltapack looks at the computer first and uses what is there. Every command starts with a line
+that says what it found, numbers its steps, and shows a bar that keeps moving:
+
+```
+deltapack 0.10.0 · 4 CPU cores · 16 GB memory (15 GB free) · no CUDA graphics card
+[1/4] Getting the models
+[2/4] Checking the original weights: 0.5 s
+[3/4] Comparing and compressing  ━━━━━━━━━━━━━━━━━───────  75%, 0:02, 0:01 left, 158 million weights/s
+```
+
+In a log file or CI it writes a line per step and one every 15 seconds instead. `-q` shows
+nothing.
+
+- **All CPU cores:** several tensors at once, and the parts of a large one too. If there is
+  little free memory it uses fewer. `--threads N` or `DELTAPACK_THREADS=N` sets the number.
+- **NVIDIA GPU:** `base`, `make` and `merge` do their math on it when the model is large enough
+  for that to pay off (from about 0.5 billion weights on 4 CPU cores). This needs a PyTorch with
+  CUDA. `--device cuda` always uses the GPU, `--device cpu` never does; `DELTAPACK_DEVICE` does
+  the same from Python. Compressing, reading and writing stay on the CPU.
+- **The files don't depend on it:** any number of cores and any device give the same files, byte
+  for byte. Before the GPU is used, it has to round exactly like the CPU in a short test. If it
+  doesn't, or runs out of memory, the CPU does the work.
+
+On 4 CPU cores, without a GPU:
+
+| | 0.9.1 | 0.10.0 |
+|---|---|---|
+| Base pack of Qwen2.5-0.5B-Instruct | 9.7 s | 7.0 s |
+| Delta: abliterated | 5.2 s | 3.6 s |
+| Delta: retrained completely (0.5B) | 4 min 24 s | 40 s |
+| Delta: retrained completely (135M) | 70 s | 10 s |
+| Merge of two retrained deltas (135M) | 62 s | 14 s |
+| Rebuild a retrained model with `get` (135M) | 4.6 s | 1.8 s |
+| GGUF export, `q6_k` (0.5B) | 29 s | 12 s |
+| A GGUF file as safetensors (`from-gguf`) | 12.5 s | 8.9 s |
+
+Deltas made by 0.10 hold the same weights as those made by 0.9.1, in slightly smaller files, and
+0.9.1 can read them. [How it was measured](https://github.com/elgntl/deltapack/blob/main/docs/speed-0.10.md).
+
 ### Memory
 
 Models are read one tensor at a time, and since 0.9.1 each tensor a few rows at a time. What
@@ -582,6 +623,10 @@ Models are read one tensor at a time, and since 0.9.1 each tensor a few rows at 
 The files are the same as before, byte for byte. About 0.4 GB of this goes to compressing on
 4 cores at once; on fewer cores it is less. `auto-v2`, which `--target-size` and `--max-kl`
 use, and packs made with `--calib` still hold whole tensors.
+
+0.10 works on several tensors at once and needs about as much: 0.6 GB for the delta that was
+retrained completely, and 2.1 GB for the one with the largest tables of a 7B. With more cores it
+can be more, but the tensors side by side take at most a quarter of the free memory.
 
 ## Development
 

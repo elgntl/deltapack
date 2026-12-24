@@ -12,6 +12,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import status
+
 MAX_HEADER = 100 * 1024 * 1024  # refuse absurd headers (hostile files)
 
 _NP = {
@@ -52,8 +54,9 @@ class Rows:
     """A float matrix whose rows are computed as fp32 when they are asked for:
     r[start:stop]. np.asarray(r) is the whole of it."""
 
-    def __init__(self, shape, read):
-        self.shape, self.read = tuple(int(x) for x in shape), read
+    def __init__(self, shape, read, raw=None):
+        """raw: (dtype, matrix as stored), if the rows are nothing but that."""
+        self.shape, self.read, self.raw = tuple(int(x) for x in shape), read, raw
         self.size = self.shape[0] * self.shape[1]
 
     def __len__(self):
@@ -77,7 +80,7 @@ def rows(t: TensorRef) -> Rows:
         part = a[p]
         return to_f32(TensorRef(t.name, t.dtype, part.shape, part))
 
-    return Rows(a.shape, read)
+    return Rows(a.shape, read, (t.dtype, a))
 
 
 def same_bytes(t: TensorRef, u: TensorRef) -> bool:
@@ -190,10 +193,11 @@ class Writer:
                               "data_offsets": [self._off, self._off + len(data)]}
         self._off += len(data)
 
-    def close(self, metadata: dict | None = None):
+    def close(self, metadata: dict | None = None, progress=None):
         """Finish in place: shift the data up by the header size (back to front,
         so a pack needs its own size on disk, not twice it), write the header,
         then publish atomically."""
+        move = status.step(progress, "Saving", self._off)
         self._f.close()
         header = dict(self._header)
         if metadata:
@@ -209,6 +213,7 @@ class Writer:
                 f.seek(start + shift)
                 f.write(buf)
                 end = start
+                move(self._off - end)
             f.seek(0)
             f.write(prefix)
             f.flush()
