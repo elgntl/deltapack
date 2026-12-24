@@ -110,9 +110,12 @@ class Server:
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.dtype = dtype or (torch.float16 if self.device != "cpu" else torch.float32)
         entries = []                              # (name or "", local paths base first)
-        for spec in ([base] if base else []) + list(models):
+        specs = ([base] if base else []) + list(models)
+        # a delta's base may be one of the other files given, in any folder
+        known = [r for spec in specs for r in parse_model(spec)[1] if os.path.isfile(r)]
+        for spec in specs:
             name, refs = parse_model(spec)
-            paths = hub.resolve(refs, None if quiet else say)
+            paths = hub.resolve(refs, None if quiet else say, known)
             explicit = "=" in spec
             if len(paths) == 1:                   # the base itself
                 if explicit:

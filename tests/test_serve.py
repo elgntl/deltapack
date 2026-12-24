@@ -204,6 +204,20 @@ def test_stopping_frees_the_server_and_cap(packs):
         httpd.shutdown()
 
 
+def test_the_given_base_is_used_wherever_the_delta_is(packs, tmp_path, monkeypatch):
+    """`serve base.mbp other-folder/x.mdp`, from a third folder."""
+    base, delta = packs
+    apart = tmp_path / "apart"
+    apart.mkdir()
+    (apart / "x.mdp").write_bytes(open(delta, "rb").read())
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(S.hub, "cached_packs", lambda: [])
+    srv = S.Server(base, [str(apart / "x.mdp")], device="cpu", quiet=True)
+    assert set(srv.views) == {"base", "x"}
+    srv = S.Server(None, [f"mine={base}", f"y={apart / 'x.mdp'}"], device="cpu", quiet=True)
+    assert set(srv.views) == {"mine", "y"}
+
+
 def test_one_server_one_base(packs, tmp_path):
     base, delta = packs
     other = dp.base(_model(tmp_path / "O", 5), str(tmp_path / "o.mbp"), quiet=True)
