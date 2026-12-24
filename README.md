@@ -22,7 +22,12 @@ model names in its form fields first.
 | Quick start | base pack + delta for a real model, sizes, answers side by side, a web chat, save to Drive or share on Hugging Face | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/quickstart.ipynb) |
 | LoRA adapters | turns a LoRA adapter into a delta and compares the answers | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/lora_adapter.ipynb) |
 | llama.cpp / Ollama | writes a GGUF file and chats with it in llama.cpp | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/gguf.ipynb) |
+| GGUF model → delta | turns a GGUF fine-tune into a delta and compares the answers; can also write it as a safetensors model | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/from_gguf.ipynb) |
 | GPU check | checks the GPU builds the same numbers as the CPU, and times loading and generation | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/gpu_check.ipynb) |
+
+For private or gated models (Llama, Gemma), add your Hugging Face token to Colab's 🔑 Secrets
+as `HF_TOKEN`, or paste it into the hidden box of the token cell. It is used for that session
+only and never saved in the notebook.
 
 ## Install
 
@@ -31,8 +36,8 @@ pip install "deltapack[torch]"
 ```
 
 `[torch]` adds PyTorch and transformers, which `chat`, `serve` and `load` need.
-Without it, packing and rebuilding need only NumPy. `[gguf]` adds what the `gguf` and
-`ollama` exports need, and `[all]` adds everything, signing included. On Linux without
+Without it, packing and rebuilding need only NumPy. `[gguf]` adds what reading and writing
+GGUF files (and `ollama`) needs, and `[all]` adds everything, signing included. On Linux without
 an NVIDIA GPU, install the CPU build of PyTorch first; it is a much smaller download:
 
 ```bash
@@ -280,6 +285,60 @@ rounding. Base pack + delta is as close to the adapter on the original model as 
 on other deltas with `--on`. DoRA and bias-training adapters are refused, because
 they can't be stored exactly.
 
+## GGUF models
+
+*New in 0.9.*
+
+Many fine-tunes are easiest to find as GGUF files, the format of llama.cpp, Ollama and LM
+Studio. `make` takes one like any other fine-tune, from Hugging Face or from your disk:
+
+```bash
+pip install "deltapack[gguf]"
+deltapack base Qwen/Qwen2.5-0.5B-Instruct
+deltapack make Qwen2.5-0.5B-Instruct.mbp mradermacher/Qwen2.5-0.5B-Instruct-abliterated-v3-GGUF/Qwen2.5-0.5B-Instruct-abliterated-v3.Q8_0.gguf
+```
+
+A GGUF file is usually rounded, so its weights differ from the base model's almost
+everywhere, and a delta of those differences would mostly hold rounding noise. deltapack
+rounds the base model the same way as the file instead: a weight that lands on the same
+value did not change. What remains are the fine-tune's changes.
+
+| Fine-tune | Made from | Delta | KL to the real fine-tune |
+|---|---|---|---|
+| Qwen2.5-0.5B-Instruct → abliterated | original | 0.41 MB | 0.632 |
+| | GGUF, `Q4_K_M` | 0.41 MB | 0.632 |
+| Qwen2.5-0.5B-Instruct + Python LoRA, merged | original | 5.4 MB | 0.364 |
+| | GGUF, `Q5_0` | 5.4 MB | 0.325 |
+| | the same file without this step | 73.5 MB | 0.697 |
+| SmolLM2-135M → Instruct (retrained completely) | original | 47.5 MB | 0.357 |
+| | GGUF, `Q8_0` | 46.0 MB | 0.387 |
+| | GGUF, `Q4_K_M` | 45.0 MB | 0.514 |
+
+KL is the distance from the real fine-tune's answers, with the delta on its 4-bit base pack:
+lower is better. Most of it comes from the 4-bit base itself. A small change comes out of a
+GGUF file as well as out of the original. A complete retrain keeps most of its quality from
+`Q8_0` and loses more from 4 bits. The first and last files are other people's from Hugging
+Face; we rounded the LoRA one ourselves.
+
+`from-gguf` writes a GGUF file as a normal safetensors model folder, for transformers,
+training or merging:
+
+```bash
+deltapack from-gguf model.Q8_0.gguf --base Qwen/Qwen2.5-0.5B-Instruct -o model/   # rounding taken out
+deltapack from-gguf model.Q8_0.gguf -o model/                                     # as it is in the file
+```
+
+- Name the base model in its original form, not as a GGUF. `make` finds it by itself if the
+  base pack was made from a Hugging Face name; otherwise add `--base-weights FOLDER`.
+- Pick the largest file you can: `Q8_0` is best. For a small change even
+  `Q2_K` works: an abliterated SmolLM2-135M-Instruct written from its `Q2_K` file with `--base`
+  answers like the original (KL 0.0001), and without `--base` it doesn't (0.55).
+- Comparing with the base takes longer than a delta from an original: here about 45 seconds on
+  4 CPU cores, and up to a few minutes per billion parameters.
+- Works with every type of file from `Q2_K` to `Q8_0`, `IQ4_NL`, `IQ4_XS` and the unrounded
+  ones, with or without an importance matrix, and with split files. Supported models: Llama,
+  Mistral, Qwen2/Qwen3, Gemma (1, 2 and 3) and Phi-3.
+
 ## Model updates
 
 A new version of a model you already shipped can go out as a delta on the old pack:
@@ -445,7 +504,8 @@ once (pinned version; `--llama-cpp DIR` uses a checkout).
 | `deltapack get PACK ... -o OUT` | rebuild as a model folder, or a 4-bit `.mbp` if `OUT` ends in `.mbp` |
 | `deltapack gguf PACK ... -o OUT.gguf` | one GGUF file for llama.cpp / Ollama |
 | `deltapack base MODEL` | 4-bit base pack (`.mbp`) from a folder or Hugging Face name |
-| `deltapack make BASE FINETUNE [--on DELTA ...]` | delta pack (`.mdp`) |
+| `deltapack make BASE FINETUNE [--on DELTA ...]` | delta pack (`.mdp`) from a model, a LoRA adapter or a GGUF file |
+| `deltapack from-gguf FILE.gguf [--base MODEL] [-o OUT]` | a GGUF file as a safetensors model folder |
 | `deltapack collection MODEL MODEL ... -o FOLDER` | one base pack and a delta for each other model |
 | `deltapack merge BASE DELTA DELTA ... -o OUT.mdp` | one delta from several (optional `--strength a,b`) |
 | `deltapack info PACK` | what a pack holds and what it goes on |
