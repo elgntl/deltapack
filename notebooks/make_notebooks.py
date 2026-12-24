@@ -397,7 +397,7 @@ in. The bigger the file (Q8_0 is best), the more exact the result.
 
 Press **Runtime → Run all**, or put your own names in the form.
 """),
-    code(install("gguf", version="0.9.0")),
+    code(install("gguf", version="0.9.1")),
     code(TOKEN),
     code('''# @title 1 · Pick the GGUF file and its base model { display-mode: "form" }
 gguf_file = "mradermacher/Qwen2.5-0.5B-Instruct-abliterated-v3-GGUF/Qwen2.5-0.5B-Instruct-abliterated-v3.Q8_0.gguf"  # @param {type:"string"}

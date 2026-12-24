@@ -4,10 +4,13 @@ from __future__ import annotations
 import hashlib
 import lzma
 import os
+import threading
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import numpy as np
+
+from .st import bytes_of
 
 QMIN, QMAX = -8, 7
 
@@ -30,9 +33,53 @@ def _groups(w: np.ndarray, group: int) -> np.ndarray:
     return w.reshape(out, inn // group, group)
 
 
+# Matrices are worked through a few rows at a time, so what is computed on the way needs
+# next to no memory, however large the matrix. Weights may be an fp32 array or st.Rows,
+# which converts a tensor's rows from the file as they are asked for.
+PIECE = 1 << 18        # weights at a time on each core (speed and memory only)
+
+
+def pieces(shape, size: int | None = None) -> list[slice]:
+    """A matrix's rows, in slices of about `size` weights."""
+    rows = max(1, (size or PIECE) // max(shape[1], 1))
+    return [slice(i, min(i + rows, shape[0])) for i in range(0, shape[0], rows)]
+
+
+def spans(n: int) -> list[slice]:
+    """0..n in slices of about PIECE that begin at multiples of 8."""
+    step = max(8, PIECE & ~7)
+    return [slice(i, min(i + step, n)) for i in range(0, n, step)]
+
+
+_here = threading.local()
+_pools: dict = {}      # (process, threads) -> pool: starting threads each time takes longer
+
+
+def each(fn, parts: list) -> list:
+    """[fn(p) for p in parts] on several cores: numpy works outside Python's lock."""
+    n = min(cores(), XZ_THREADS)
+    if min(n, len(parts)) < 2 or getattr(_here, "busy", False):
+        return [fn(p) for p in parts]
+    pool = _pools.get((os.getpid(), n))
+    if pool is None:
+        def begin():
+            _here.busy = True
+
+        pool = _pools[os.getpid(), n] = ThreadPoolExecutor(n, "deltapack", begin)
+    work = [pool.submit(fn, p) for p in parts]
+    try:
+        work.reverse()
+        return [work.pop().result() for _ in parts]
+    except BaseException:
+        for w in work:
+            w.cancel()
+        wait(work)
+        raise
+
+
 SCALE_RULE = "search"                                  # reference encoder since v1.6
 SEARCH_DIVS = tuple(7 + 0.25 * i for i in range(9))    # 7, 7.25, ..., 9
-_CHUNK = 1 << 22                                       # elements per search step (memory)
+_CHUNK = 1 << 22                                       # elements per merging step (memory)
 
 
 def scales_for(w32: np.ndarray, group: int, rule: str | None = None) -> np.ndarray:
@@ -43,19 +90,24 @@ def scales_for(w32: np.ndarray, group: int, rule: str | None = None) -> np.ndarr
                        the one with the least squared error; codes use all of -8..7,
                        and s can be negative (as in GGML's Q4_0)."""
     rule = rule or SCALE_RULE
-    if rule == "amax7":
-        amax = np.abs(_groups(w32, group)).max(axis=2)
-        s = (amax / np.float32(7)).astype(np.float16)
-        s[s == 0] = np.float16(1)
-        return s
-    if rule != "search":
+    if rule not in ("amax7", "search"):
         raise ValueError(f"unknown scale rule {rule!r}")
     m, n = w32.shape
     out = np.empty((m, n // group), np.float16)
-    rows = max(1, _CHUNK // max(n, 1))
-    for i in range(0, m, rows):
-        out[i:i + rows] = _search(w32[i:i + rows], group)
+
+    def one(p):
+        out[p] = _scales(w32[p], group, rule)
+
+    each(one, pieces(w32.shape))
     return out
+
+
+def _scales(w32: np.ndarray, group: int, rule: str) -> np.ndarray:
+    if rule == "search":
+        return _search(w32, group)
+    s = (np.abs(_groups(w32, group)).max(axis=2) / np.float32(7)).astype(np.float16)
+    s[s == 0] = np.float16(1)
+    return s
 
 
 def _search(w32: np.ndarray, group: int) -> np.ndarray:
@@ -84,8 +136,18 @@ def codes_raw(w32: np.ndarray, s: np.ndarray, group: int) -> np.ndarray:
 
 def quantize(w32: np.ndarray, group: int, rule: str | None = None):
     s = scales_for(w32, group, rule)
-    q = np.clip(codes_raw(w32, s, group), QMIN, QMAX).astype(np.int8)
-    return q.reshape(w32.shape), s
+    return nearest(w32, s, group), s
+
+
+def nearest(w32: np.ndarray, s: np.ndarray, group: int) -> np.ndarray:
+    """The 4-bit code nearest to each weight on the scales s."""
+    q = np.empty(w32.shape, np.int8)
+
+    def one(p):
+        q[p] = np.clip(codes_raw(w32[p], s[p], group), QMIN, QMAX).reshape(q[p].shape)
+
+    each(one, pieces(w32.shape))
+    return q
 
 
 def dequant(q: np.ndarray, s: np.ndarray, group: int) -> np.ndarray:
@@ -95,18 +157,27 @@ def dequant(q: np.ndarray, s: np.ndarray, group: int) -> np.ndarray:
 
 
 def pack_nibbles(q: np.ndarray) -> bytes:
-    u = (q.reshape(-1).astype(np.int16) + 8).astype(np.uint8)
-    if u.size % 2:
-        u = np.concatenate([u, np.zeros(1, np.uint8)])
-    return (u[0::2] | (u[1::2] << 4)).tobytes()
+    q = q.reshape(-1)
+    out = np.zeros((q.size + 1) // 2, np.uint8)
+
+    def one(p):
+        u = (q[p].astype(np.int16) + 8).astype(np.uint8)
+        low, high = u[0::2], u[1::2]
+        to = out[p.start // 2:]
+        to[:low.size] = low
+        to[:high.size] |= high << 4
+
+    each(one, spans(q.size))
+    return out.tobytes()
 
 
 def unpack_nibbles(b: bytes, shape) -> np.ndarray:
     p = np.frombuffer(b, np.uint8)
     u = np.empty(p.size * 2, np.uint8)
-    u[0::2], u[1::2] = p & 0xF, p >> 4
-    n = int(np.prod(shape))
-    return (u[:n].astype(np.int16) - 8).astype(np.int8).reshape(shape)
+    u[0::2] = p & 0xF
+    u[1::2] = p >> 4
+    u -= 8                                                   # as int8: -8..7
+    return u[:int(np.prod(shape))].view(np.int8).reshape(shape)
 
 
 def digest_q4g(shape, q: np.ndarray, s: np.ndarray, group: int) -> str:
@@ -148,31 +219,45 @@ def grid_plan(sB: np.ndarray, f32: np.ndarray, group: int, rescale: float | None
     shrank as a whole (median ratio below SHRUNK), e.g. a later training checkpoint.
     The base range is max|qB|·|s| (7·|s| if qB is not given)."""
     rescale = RESCALE if rescale is None else rescale
-    raw = codes_raw(f32, sB, group)
-    esc = (np.abs(raw) > ESC_LIMIT).any(axis=2)              # [out, ng]
-    if rescale > 0:
-        own = np.abs(_groups(f32, group)).max(axis=2)
-        qmax = (np.abs(_groups(qB.reshape(f32.shape), group)).max(axis=2).astype(np.float32)
-                if qB is not None else np.float32(7))
-        base = qmax * np.abs(sB.astype(np.float32))
-        ratio = np.divide(own, base, out=np.ones_like(own), where=base > 0)
-        if np.median(ratio) < SHRUNK:
-            esc |= ratio < np.float32(rescale)
     own_escape = OWN_ESCAPE if own_escape is None else own_escape
-    sF = None
-    if own_escape > 0:
-        g = _groups(f32, group)
-        sF = scales_for(f32, group)
-        err = lambda s_: np.square(np.clip(np.rint(g / s_.astype(np.float32)[..., None]),
-                                           QMIN, QMAX) * s_.astype(np.float32)[..., None] - g).sum(axis=2)
-        esc |= err(sF) < np.float32(own_escape) * err(sB)
-    smap = sB.copy()
-    if esc.any():
+    m, n = f32.shape
+    esc = np.empty((m, n // group), bool)                    # [out, ng]
+    ratio = np.ones((m, n // group), np.float32) if rescale > 0 else None
+    sF = np.empty((m, n // group), np.float16) if own_escape > 0 else None
+    if qB is not None:
+        qB = qB.reshape(f32.shape)
+
+    def one(p):
+        f = f32[p]
+        g, s = _groups(f, group), sB[p].astype(np.float32)
+        esc[p] = (np.abs(np.rint(g / s[..., None])) > ESC_LIMIT).any(axis=2)
+        if ratio is not None:
+            own = np.abs(g).max(axis=2)
+            qmax = (np.abs(_groups(qB[p], group)).max(axis=2).astype(np.float32)
+                    if qB is not None else np.float32(7))
+            base = qmax * np.abs(s)
+            np.divide(own, base, out=ratio[p], where=base > 0)
         if sF is not None:
-            smap[esc] = sF[esc]
-        else:
-            fg = _groups(f32, group)[esc]                    # [n_esc, group]
-            smap[esc] = scales_for(fg, group).reshape(-1)
+            sF[p] = _scales(f, group, SCALE_RULE)
+
+            def err(s_):
+                s_ = s_[..., None]
+                return np.square(np.clip(np.rint(g / s_), QMIN, QMAX) * s_ - g).sum(axis=2)
+
+            esc[p] |= err(sF[p].astype(np.float32)) < np.float32(own_escape) * err(s)
+
+    parts = pieces(f32.shape)
+    each(one, parts)
+    if ratio is not None and np.median(ratio) < SHRUNK:
+        esc |= ratio < np.float32(rescale)
+    smap = sB.copy()
+    if sF is not None:
+        smap[esc] = sF[esc]
+    else:
+        for p in parts:
+            if esc[p].any():
+                fg = _groups(f32[p], group)[esc[p]]          # [n_esc, group]
+                smap[p][esc[p]] = _scales(fg, group, SCALE_RULE).reshape(-1)
     return esc, smap
 
 
@@ -197,8 +282,7 @@ def moved_codes(b32: np.ndarray, f32: np.ndarray, qB: np.ndarray, sB: np.ndarray
     if b32.shape != f32.shape:
         raise ValueError(f"original weights have shape {b32.shape}, fine-tune {f32.shape}")
     esc, smap = plan
-    rows = max(1, MOVE_PIECE // max(f32.shape[1], 1))
-    pieces = [slice(i, i + rows) for i in range(0, len(f32), rows)]
+    parts = pieces(f32.shape, min(MOVE_PIECE, PIECE))
     n = _PUSH_BINS
 
     def place(p):
@@ -239,16 +323,18 @@ def moved_codes(b32: np.ndarray, f32: np.ndarray, qB: np.ndarray, sB: np.ndarray
             c = np.where(esc[p][..., None], own, c)
         out[p] = c.reshape(out[p].shape)
 
+    seen, stray = np.zeros(n, np.int64), 0
+    for a in range(0, len(parts), 64):                  # a count is 32 KB
+        for c, k in each(count, parts[a:a + 64]):
+            seen += c
+            stray += k
+    total = int(seen.sum())                             # about two edges per weight
+    if total < 2 * MIN_MOVED or stray > 0.0005 * total:
+        return None
+    share = np.concatenate([[0], np.cumsum(seen)]) / total
+    dist = np.linspace(0, 1, n + 1)
     out = np.empty(f32.shape, np.int8)
-    with ThreadPoolExecutor(min(cores(), XZ_THREADS, max(len(pieces), 1))) as pool:
-        counts = list(pool.map(count, pieces))          # numpy works outside Python's lock
-        seen = sum((c for c, _ in counts), np.zeros(n, np.int64))
-        total = int(seen.sum())                         # about two edges per weight
-        if total < 2 * MIN_MOVED or sum(k for _, k in counts) > 0.0005 * total:
-            return None
-        share = np.concatenate([[0], np.cumsum(seen)]) / total
-        dist = np.linspace(0, 1, n + 1)
-        list(pool.map(code, pieces))
+    each(code, parts)
     return out
 
 
@@ -282,9 +368,9 @@ def merged_codes(w: np.ndarray, parts: list, sB: np.ndarray, plan, own: np.ndarr
     esc, smap = plan
     own = (own | esc).astype(np.intp)
     rows = max(1, _CHUNK // max(w.shape[1], 1))
-    pieces = [slice(i, i + rows) for i in range(0, len(w), rows)]
+    parts_of = [slice(i, i + rows) for i in range(0, len(w), rows)]
     off, size = np.zeros((2, len(parts))), np.zeros((2, len(parts)))
-    for p in pieces:
+    for p in parts_of:
         s = smap[p].astype(np.float32)[..., None]
         y = _groups(w[p], group) / s
         e = (np.rint(y) - y) * s
@@ -294,7 +380,7 @@ def merged_codes(w: np.ndarray, parts: list, sB: np.ndarray, plan, own: np.ndarr
                 total[:, i] += np.bincount(own[p].ravel(), x.sum(axis=2, dtype=np.float64).ravel(), 2)
     share = (np.abs(off) > MERGE_FAIR * size).any(axis=1)
     out, done = np.empty(w.shape, np.int8), 0
-    for p in pieces:
+    for p in parts_of:
         y = _groups(w[p], group) / smap[p].astype(np.float32)[..., None]
         c, here = np.rint(y), share[own[p]]
         if here.any():
@@ -312,34 +398,54 @@ def grid_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, group: int,
     src: the original weights that qB are the codes of, for moved_codes.
     With neither, round to nearest."""
     esc, smap = plan = plan if plan is not None else grid_plan(sB, f32, group, qB=qB)
+    dq = None                                    # qF, then what is left of it, in place
     if qF is None and src is not None:
-        qF = moved_codes(src, f32, qB, sB, plan, group)
+        dq = qF = moved_codes(src, f32, qB, sB, plan, group)
     if qF is None:
-        qF = np.clip(codes_raw(f32, smap, group), QMIN, QMAX).astype(np.int8)
-    qFg = _groups(qF.reshape(f32.shape), group)
-    dq = (qFg.astype(np.int16) - _groups(qB, group).astype(np.int16)).astype(np.int8)
-    dq[esc] = 0
-    flat = dq.reshape(-1)
-    nz = flat != 0
+        dq = qF = nearest(f32, smap, group)
+    if dq is None:
+        dq = np.empty(f32.shape, np.int8)        # the caller keeps qF
+    qF = qF.reshape(f32.shape)
+    parts = pieces(f32.shape)
+    count = [np.count_nonzero(esc[p]) for p in parts]
+    first = dict(zip((p.start for p in parts), np.cumsum([0, *count])))
+    own = np.empty((sum(count), group), np.int8)
+
+    def differ(p):
+        e, i = esc[p], first[p.start]
+        q = _groups(qF[p], group)
+        d = (q.astype(np.int16) - _groups(qB[p], group)).astype(np.int8)
+        if e.any():
+            mine = q[e]
+            own[i:i + len(mine)] = mine
+            d[e] = 0
+        dq[p] = d.reshape(dq[p].shape)
+
+    each(differ, parts)
+    c = lambda a: z(bytes_of(a), codec)
     esc_idx = np.flatnonzero(esc.reshape(-1)).astype("<i4")
-    if esc_idx.size:
-        esc_s = smap.reshape(-1)[esc_idx].astype("<f2")
-        esc_q = pack_nibbles(qFg.reshape(-1, group)[esc_idx])
-    else:
-        esc_s, esc_q = np.zeros(0, "<f2"), b""
-    c = lambda b: z(b, codec)
+    flat = dq.reshape(-1)
+    mask, n = np.empty((flat.size + 7) // 8, np.uint8), 0
+    for p in spans(flat.size):                   # the changes move up to the front
+        nz = flat[p] != 0
+        mask[p.start // 8:(p.stop + 7) // 8] = np.packbits(nz)
+        v = flat[p][nz]
+        flat[n:n + v.size] = v
+        n += v.size
     return {
-        "mask": c(np.packbits(nz).tobytes()),
-        "vals": c(flat[nz].tobytes()),
-        "esc_idx": c(esc_idx.tobytes()),
-        "esc_scale": c(esc_s.tobytes()),
-        "esc_codes": c(esc_q),
+        "mask": c(mask),
+        "vals": c(flat[:n]),
+        "esc_idx": c(esc_idx),
+        "esc_scale": c(smap.reshape(-1)[esc_idx].astype("<f2")),
+        "esc_codes": z(pack_nibbles(own) if len(own) else b"", codec),
     }
 
 
 CODECS = ("zlib", "lzma")
 _XZ_MAGIC = b"\xfd7zXZ\x00"
 _LZMA_FILTERS = [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME}]
+_NOTHING = bytes.fromhex("fd377a585a000000ff12d941000000001cdf4421"     # b"" as xz
+                         "06729e7a010000000000595a")
 XZ_BLOCK = 8 << 20     # longer streams are compressed in blocks of this size (encoder only)
 XZ_THREADS = 8         # at most: each needs about 95 MB
 
@@ -360,14 +466,28 @@ def _varint(n: int) -> bytes:
     return bytes(out) + bytes([n])
 
 
-def _xz_blocks(b: bytes) -> bytes:
+def _xz(b) -> bytes:
+    """A short stream as one xz block. Compressing with a dictionary of 64 MB means clearing
+    a table of 64 MB first, so it gets one that just holds the stream. The header still says
+    64 MB, for the same bytes as from earlier versions."""
+    fits = max(4096, 1 << (len(b) - 1).bit_length())
+    c = bytearray(lzma.compress(b, format=lzma.FORMAT_XZ, check=lzma.CHECK_NONE,
+                                filters=[dict(_LZMA_FILTERS[0], dict_size=fits)]))
+    # the block's header: its size, no flags, LZMA2 with 1 byte of settings, padding, CRC32
+    assert c[12:16] == b"\x02\x00\x21\x01", "unexpected xz header"
+    c[16] = 28                                              # 64 MB
+    c[20:24] = zlib.crc32(c[12:20]).to_bytes(4, "little")
+    return bytes(c)
+
+
+def _xz_blocks(get, total: int) -> bytes:
     """One xz stream of independently compressed blocks, which any xz reader accepts. The
-    bytes depend only on the data, not on the number of cores."""
+    bytes depend only on the data, not on the number of cores. get(start, stop): that part
+    of the data, asked for when its block's turn has come."""
     filters = [dict(_LZMA_FILTERS[0], dict_size=XZ_BLOCK)]
-    view = memoryview(b)
 
     def one(i):
-        part = view[i:i + XZ_BLOCK]
+        part = get(i, min(i + XZ_BLOCK, total))
         c = lzma.compress(part, format=lzma.FORMAT_XZ, check=lzma.CHECK_NONE, filters=filters)
         # header (12 bytes), one block, index, footer (12: CRC32, index size, flags, "YZ")
         block_end = len(c) - 12 - 4 * (int.from_bytes(c[-8:-4], "little") + 1)
@@ -380,9 +500,7 @@ def _xz_blocks(b: bytes) -> bytes:
                 break
         return c[:12], c[12:block_end], _varint(size) + _varint(len(part)), c[-4:-2]
 
-    starts = range(0, len(b), XZ_BLOCK)
-    with ThreadPoolExecutor(min(cores(), XZ_THREADS, len(starts))) as pool:
-        parts = list(pool.map(one, starts))                # lzma works outside Python's lock
+    parts = each(one, list(range(0, total, XZ_BLOCK)))      # lzma too works outside the lock
     crc = lambda x: zlib.crc32(x).to_bytes(4, "little")
     index = b"\0" + _varint(len(parts)) + b"".join(p[2] for p in parts)
     index += bytes(-len(index) % 4)
@@ -391,15 +509,28 @@ def _xz_blocks(b: bytes) -> bytes:
                      crc(tail), tail, b"YZ"])
 
 
+def z_parts(get, total: int, codec: str) -> bytes:
+    """z() of data that is computed a part at a time: get(start, stop), even numbers."""
+    if codec == "lzma" and total > XZ_BLOCK and XZ_BLOCK % 2 == 0:
+        return _xz_blocks(get, total)
+    if codec != "zlib":
+        return z(get(0, total), codec)
+    c, step = zlib.compressobj(9), 1 << 20
+    return b"".join([*(c.compress(get(i, min(i + step, total))) for i in range(0, total, step)),
+                     c.flush()])
+
+
 def z(b: bytes, codec: str = "lzma") -> bytes:
     """Compress one stream. Streams are self-identifying (zlib / xz magic)."""
     if codec == "zlib":
         return zlib.compress(b, 9)
     if codec == "lzma" and len(b) > XZ_BLOCK:
-        return _xz_blocks(b)
+        view = memoryview(b)
+        return _xz_blocks(lambda i, j: view[i:j], len(b))
+    if codec == "lzma" and not len(b):
+        return _NOTHING
     if codec == "lzma":
-        return lzma.compress(b, format=lzma.FORMAT_XZ, check=lzma.CHECK_NONE,
-                             filters=_LZMA_FILTERS)
+        return _xz(b)
     raise ValueError(f"unknown codec {codec}")
 
 
@@ -428,21 +559,61 @@ def unz(b: bytes, limit: int) -> bytes:
     return out
 
 
+class _Stream:
+    """A compressed stream, read a part at a time, with the checks of unz()."""
+    FEED = 1 << 16
+
+    def __init__(self, b: bytes):
+        self.b, self.at, self.xz = memoryview(b), 0, b[:6] == _XZ_MAGIC
+        self.d = lzma.LZMADecompressor(format=lzma.FORMAT_XZ) if self.xz else zlib.decompressobj()
+
+    def read(self, n: int) -> bytes:
+        """The next n bytes, or all that are left."""
+        out = []
+        while n > 0 and not self.d.eof:
+            if self.xz:
+                feed = b"" if not self.d.needs_input else self._feed()
+            else:
+                feed = self.d.unconsumed_tail or self._feed()
+            try:
+                part = self.d.decompress(feed, n)
+            except (lzma.LZMAError, zlib.error) as e:
+                raise ValueError(f"corrupt stream: {e}") from None
+            if not part and not len(feed) and not self.d.eof:
+                raise ValueError("truncated stream")
+            out.append(part)
+            n -= len(part)
+        return out[0] if len(out) == 1 else b"".join(out)
+
+    def _feed(self):
+        self.at += self.FEED
+        return self.b[self.at - self.FEED:self.at]
+
+    def end(self):
+        """Nothing may be left."""
+        if self.read(1):
+            raise ValueError("stream larger than allowed")
+
+
 def grid_apply(qB: np.ndarray, sB: np.ndarray, streams: dict, group: int):
     out, inn = qB.shape
     n, ng = qB.size, sB.size
-    nz = np.unpackbits(np.frombuffer(unz(streams["mask"], (n + 7) // 8), np.uint8))
-    if nz.size < n:
+    mask = np.frombuffer(unz(streams["mask"], (n + 7) // 8), np.uint8)
+    if 8 * mask.size < n:
         raise ValueError("mask too short")
-    nz = nz[:n].astype(bool)
-    vals = np.frombuffer(unz(streams["vals"], n), np.int8)
-    if vals.size != int(nz.sum()):
-        raise ValueError("value count does not match mask")
-    q = qB.reshape(-1).astype(np.int16)
-    q[nz] += vals
-    if q.min() < QMIN or q.max() > QMAX:
-        raise ValueError("applied code out of range")
-    q = q.astype(np.int8).reshape(out, inn // group, group)
+    vals, base, q = _Stream(streams["vals"]), qB.reshape(-1), np.empty(n, np.int8)
+    for p in spans(n):
+        nz = np.unpackbits(mask[p.start // 8:(p.stop + 7) // 8])[:p.stop - p.start].view(bool)
+        k = int(np.count_nonzero(nz))
+        v = np.frombuffer(vals.read(k), np.int8)
+        if v.size != k:
+            raise ValueError("value count does not match mask")
+        x = base[p].astype(np.int16)
+        x[nz] += v
+        if x.min() < QMIN or x.max() > QMAX:
+            raise ValueError("applied code out of range")
+        q[p] = x
+    vals.end()
     s = sB.copy()
     esc_idx = np.frombuffer(unz(streams["esc_idx"], 4 * ng), "<i4")
     if esc_idx.size:
@@ -452,8 +623,7 @@ def grid_apply(qB: np.ndarray, sB: np.ndarray, streams: dict, group: int):
         ecb = unz(streams["esc_codes"], (esc_idx.size * group + 1) // 2)
         if es.size != esc_idx.size or len(ecb) != (esc_idx.size * group + 1) // 2:
             raise ValueError("escape stream size mismatch")
-        eq = unpack_nibbles(ecb, (esc_idx.size, group))
-        q.reshape(-1, group)[esc_idx] = eq
+        q.reshape(-1, group)[esc_idx] = unpack_nibbles(ecb, (esc_idx.size, group))
         s.reshape(-1)[esc_idx] = es
     return q.reshape(out, inn), s
 
@@ -468,11 +638,19 @@ Q8MAX = 127
 
 
 def quantize8(w32: np.ndarray):
-    g = _groups(np.asarray(w32, np.float32), Q8_GROUP)
-    s = (np.abs(g).max(axis=2) / np.float32(Q8MAX)).astype(np.float16)
-    s[s == 0] = np.float16(1)
-    q = np.clip(np.rint(g / s.astype(np.float32)[..., None]), -Q8MAX, Q8MAX).astype(np.int8)
-    return q.reshape(w32.shape), s
+    m, n = w32.shape
+    q, s = np.empty((m, n), np.int8), np.empty((m, n // Q8_GROUP), np.float16)
+
+    def one(p):
+        g = _groups(np.asarray(w32[p], np.float32), Q8_GROUP)
+        t = (np.abs(g).max(axis=2) / np.float32(Q8MAX)).astype(np.float16)
+        t[t == 0] = np.float16(1)
+        s[p] = t
+        q[p] = np.clip(np.rint(g / t.astype(np.float32)[..., None]), -Q8MAX, Q8MAX).reshape(
+            q[p].shape)
+
+    each(one, pieces(w32.shape))
+    return q, s
 
 
 def digest_q8g(shape, q: np.ndarray, s: np.ndarray) -> str:
@@ -509,37 +687,65 @@ def grid8_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, codec: str = "
     G = Q8_GROUP
     step = GRID8_STEP if step is None else int(step)
     limit = GRID8_LIMIT if limit is None else int(limit)
-    raw = codes_raw(f32, sB, G)
-    esc = (np.abs(raw) > limit).any(axis=2)
-    own = np.abs(_groups(f32, G)).max(axis=2)
-    base = np.abs(_groups(qB, G)).max(axis=2).astype(np.float32) * np.abs(sB.astype(np.float32))
-    # An all-zero group uses a placeholder scale of 1. Give it a real scale
-    # as soon as the target needs nonzero weights.
-    esc |= (base == 0) & (own > 0)
-    ratio = np.divide(own, base, out=np.ones_like(own), where=base > 0)
+    m, n = f32.shape
+    esc, ratio = np.empty((m, n // G), bool), np.ones((m, n // G), np.float32)
+    parts = pieces(f32.shape)
+
+    def plan(p):
+        g, s = _groups(f32[p], G), sB[p].astype(np.float32)
+        own = np.abs(g).max(axis=2)
+        base = np.abs(_groups(qB[p], G)).max(axis=2).astype(np.float32) * np.abs(s)
+        # An all-zero group uses a placeholder scale of 1. Give it a real scale
+        # as soon as the target needs nonzero weights.
+        esc[p] = ((np.abs(np.rint(g / s[..., None])) > limit).any(axis=2)
+                  | ((base == 0) & (own > 0)))
+        np.divide(own, base, out=ratio[p], where=base > 0)
+
+    each(plan, parts)
     if np.median(ratio) < SHRUNK:
         esc |= ratio < np.float32(RESCALE)
-    gB = _groups(qB, G).astype(np.int16)
-    if share:
-        dq = _groups(f32, G) / sB.astype(np.float32)[..., None] - gB
-        dq[esc] = 0
-        dq = (step * shared_steps(dq / step)[0]).astype(np.int16)
-        dq = np.clip(gB + dq, -Q8MAX, Q8MAX) - gB
-    else:
-        dq = np.clip(raw, -Q8MAX, Q8MAX).astype(np.int16) - gB
-        if step > 1:                   # coarser: fewer distinct differences to store
-            dq = (step * np.rint(dq / step)).astype(np.int16)
-            dq = np.clip(gB + dq, -Q8MAX, Q8MAX) - gB
-    dq[esc] = 0
+    done = 0                                       # shared_steps: values not whole so far
+
+    def diff(p):
+        nonlocal done
+        g, s, gB = _groups(f32[p], G), sB[p].astype(np.float32)[..., None], \
+            _groups(qB[p], G).astype(np.int16)
+        if share:
+            dq = g / s - gB
+            dq[esc[p]] = 0
+            dq, k = shared_steps(dq / step, done)
+            done += k
+            dq = np.clip(gB + (step * dq).astype(np.int16), -Q8MAX, Q8MAX) - gB
+        else:
+            dq = np.clip(np.rint(g / s), -Q8MAX, Q8MAX).astype(np.int16) - gB
+            if step > 1:                           # coarser: fewer distinct differences to store
+                dq = (step * np.rint(dq / step)).astype(np.int16)
+                dq = np.clip(gB + dq, -Q8MAX, Q8MAX) - gB
+        dq[esc[p]] = 0
+        return dq.reshape(-1).astype("<i2")
+
+    def some(i, j):
+        """Bytes i..j of all the differences, one row after the other."""
+        i, j = i // 2, j // 2
+        out = np.empty(j - i, "<i2")
+        for p in pieces((-(-j // n) - i // n, n)):
+            p = slice(p.start + i // n, p.stop + i // n)
+            a, b = max(i, p.start * n), min(j, p.stop * n)
+            out[a - i:b - i] = diff(p)[a - p.start * n:b - p.start * n]
+        return bytes_of(out)
+
     esc_idx = np.flatnonzero(esc.reshape(-1)).astype("<i4")
-    if esc_idx.size:
-        eq, es = quantize8(_groups(f32, G).reshape(-1, G)[esc_idx])
-        es = es.reshape(-1).astype("<f2")
-    else:
-        eq, es = np.zeros((0, G), np.int8), np.zeros(0, "<f2")
-    c = lambda b: z(b, codec)
-    return {"diff": c(dq.astype("<i2").tobytes()), "esc_idx": c(esc_idx.tobytes()),
-            "esc_scale": c(es.tobytes()), "esc_codes": c(eq.tobytes())}
+    eq, es = np.empty((esc_idx.size, G), np.int8), np.empty(esc_idx.size, "<f2")
+    at = 0
+    for p in parts:
+        if esc[p].any():
+            c, t = quantize8(_groups(f32[p], G)[esc[p]])
+            eq[at:at + len(c)], es[at:at + len(c)] = c, t.reshape(-1)
+            at += len(c)
+    c = lambda a: z(bytes_of(a), codec)
+    size = 2 * m * n
+    stream = z(some(0, size), codec) if share else z_parts(some, size, codec)
+    return {"diff": stream, "esc_idx": c(esc_idx), "esc_scale": c(es), "esc_codes": c(eq)}
 
 
 GRID8_KEYS = ("diff", "esc_idx", "esc_scale", "esc_codes")
@@ -548,13 +754,17 @@ GRID8_KEYS = ("diff", "esc_idx", "esc_scale", "esc_codes")
 def grid8_apply(qB: np.ndarray, sB: np.ndarray, streams: dict):
     G = Q8_GROUP
     n, ng = qB.size, sB.size
-    dq = np.frombuffer(unz(streams["diff"], 2 * n), "<i2")
-    if dq.size != n:
-        raise ValueError("diff stream size mismatch")
-    q = qB.reshape(-1).astype(np.int16) + dq
-    if q.min() < -Q8MAX or q.max() > Q8MAX:
-        raise ValueError("applied code out of range")
-    q = q.astype(np.int8).reshape(-1, G)
+    diff, base, q = _Stream(streams["diff"]), qB.reshape(-1), np.empty(n, np.int8)
+    for p in spans(n):
+        b = diff.read(2 * (p.stop - p.start))
+        if len(b) != 2 * (p.stop - p.start):
+            raise ValueError("diff stream size mismatch")
+        x = base[p].astype(np.int32) + np.frombuffer(b, "<i2")
+        if x.min() < -Q8MAX or x.max() > Q8MAX:
+            raise ValueError("applied code out of range")
+        q[p] = x
+    diff.end()
+    q = q.reshape(-1, G)
     s = sB.copy()
     esc_idx = np.frombuffer(unz(streams["esc_idx"], 4 * ng), "<i4")
     if esc_idx.size:

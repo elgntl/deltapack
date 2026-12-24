@@ -74,13 +74,15 @@ _stream_hash = M.stream_hash
 # ---------------------------------------------------------------- base pack
 
 def _q4g_entry(name, shape, q, s, group, entries):
-    entries[f"{name}::codes"] = _u8(Q.pack_nibbles(q))
-    entries[f"{name}::scales"] = _u8(np.ascontiguousarray(s, "<f2").tobytes())
-    return {"kind": "q4g", "shape": list(shape), "sha256": Q.digest_q4g(shape, q, s, group)}
+    codes, scales = Q.pack_nibbles(q), np.ascontiguousarray(s, "<f2").tobytes()
+    entries[f"{name}::codes"] = _u8(codes)
+    entries[f"{name}::scales"] = _u8(scales)
+    return {"kind": "q4g", "shape": list(shape),
+            "sha256": Q.digest_packed_q4g(shape, codes, scales, group)}
 
 
 def _q8g_entry(name, shape, q, s, entries):
-    entries[f"{name}::codes8"] = _u8(np.ascontiguousarray(q, np.int8).tobytes())
+    entries[f"{name}::codes8"] = _u8(st.bytes_of(np.ascontiguousarray(q, np.int8)))
     entries[f"{name}::scales"] = _u8(np.ascontiguousarray(s, "<f2").tobytes())
     return {"kind": "q8g", "shape": list(shape), "sha256": Q.digest_q8g(shape, q, s)}
 
@@ -108,12 +110,13 @@ def copied_tables(ft, base) -> dict:
     q8 = {n: e["sha256"] for n, e in base.tensors.items() if e["kind"] == "q8g" and n in ft}
     out = {}
     for name in sorted(output_names(ft)) if q8 else ():
-        t, own = ft[name].get(name), base.tensors.get(name)
+        own = base.tensors.get(name)
         for table in sorted(q8):
             if table == name or table in out or (own and own["sha256"] != q8[table]):
                 continue
-            u = ft[table].get(table)
-            if (u.dtype, u.shape) == (t.dtype, t.shape) and np.array_equal(u.array, t.array):
+            t, u = ft[name].get(name), ft[table].get(table)
+            if (u.dtype, u.shape) == (t.dtype, t.shape) and all(
+                    np.array_equal(u.array[p], t.array[p]) for p in Q.pieces(Q.mat(t.shape))):
                 out[name] = table
                 break
     return out
@@ -270,25 +273,27 @@ def pack_base(model_path: str, out_path: str, group: int = 32, source: str = "",
     out8 = output_names(model, files) if output_bits == 8 else set()
     entries, meta_t = st.Writer(out_path), {}
     source_digests = {}
-    for i, name in enumerate(sorted(model)):
-        if progress:
-            progress(i, len(model), name)
+
+    def one(name):
         t = model[name].get(name)
         source_digests[name] = _source_digest(t)
         if name in out8 and Q.eligible(t.shape, t.dtype, Q.Q8_GROUP):
-            meta_t[name] = _q8g_entry(name, t.shape, *Q.quantize8(
-                st.to_f32(t).reshape(Q.mat(t.shape))), entries)
-        elif Q.eligible(t.shape, t.dtype, group):
-            w = st.to_f32(t).reshape(Q.mat(t.shape))
+            return _q8g_entry(name, t.shape, *Q.quantize8(st.rows(t)), entries)
+        if Q.eligible(t.shape, t.dtype, group):
+            w = st.rows(t)
             q, s = Q.quantize(w, group)
             if hess is not None and name in hess:
                 from .calib import gptq_codes
-                q = gptq_codes(w, s, hess[name], group)
+                q = gptq_codes(np.asarray(w), s, hess[name], group)
                 if log:
                     log(f"gptq {name}")
-            meta_t[name] = _q4g_entry(name, t.shape, q, s, group, entries)
-        else:
-            meta_t[name] = _raw_entry(name, t.dtype, t.shape, model[name].get_bytes(name), entries)
+            return _q4g_entry(name, t.shape, q, s, group, entries)
+        return _raw_entry(name, t.dtype, t.shape, model[name].get_bytes(name), entries)
+
+    for i, name in enumerate(sorted(model)):
+        if progress:
+            progress(i, len(model), name)
+        meta_t[name] = one(name)
     meta = {"format": MBP, "quant": "q4g", "group_size": group, "source": source,
             "scale_rule": Q.SCALE_RULE,
             "source_weights_sha256": root_hash(source_digests),
@@ -478,101 +483,100 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
     names = sorted(set(ft) | set(base.tensors))
     ft_out8 = output_names(ft, F.collect(finetune_path)) if uses_q8(base) else set()
     copies = copied_tables(ft, base)
-    for i, name in enumerate(names):
-        if progress:
-            progress(i, len(names), name)
-        if name not in ft:
-            meta_t[name] = {"kind": "deleted"}
-            continue
+
+    def put(name, streams, prefix=""):
+        for k, v in streams.items():
+            entries[f"{name}::{prefix}{k}"] = _u8(v)
+
+    def one(name) -> dict:
+        """The entry of one tensor. What it takes in memory is gone when it returns."""
         t = ft[name].get(name)
         source_digests[name] = _source_digest(t)
         bm = base.tensors.get(name)
         same_shape = bm is not None and tuple(bm["shape"]) == t.shape
         if (bw is not None and same_shape and name in bw
                 and bw[name].entries[name][0] == t.dtype
-                and bw[name].get_bytes(name) == ft[name].get_bytes(name)):
-            meta_t[name] = {"kind": "same", "sha256_out": bm["sha256"]}
-        elif name in copies:                         # its hash is known after the loop
-            meta_t[name] = {"kind": "copy", "of": copies[name], "shape": list(t.shape)}
-        elif same_shape and bm["kind"] == "q8g" and t.dtype in st.FLOAT_DTYPES:
+                and st.same_bytes(bw[name].get(name), t)):
+            return {"kind": "same", "sha256_out": bm["sha256"]}
+        if name in copies:                           # its hash is known after the loop
+            return {"kind": "copy", "of": copies[name], "shape": list(t.shape)}
+        if same_shape and bm["kind"] == "q8g" and t.dtype in st.FLOAT_DTYPES:
             # the 8-bit output layer: coded on the base's q8g grid, whatever the method
             qB, sB = base.q8g(name)
-            streams = Q.grid8_encode(qB, sB, st.to_f32(t).reshape(Q.mat(t.shape)), codec=opt.codec)
+            streams = Q.grid8_encode(qB, sB, st.rows(t), codec=opt.codec)
             q, s = Q.grid8_apply(qB, sB, streams)  # encoder self-check
-            for k, v in streams.items():
-                entries[f"{name}::{k}"] = _u8(v)
-            meta_t[name] = {"kind": "grid8", "shape": list(t.shape),
-                            "payload_sha256": _stream_hash(streams),
-                            "sha256_out": Q.digest_q8g(t.shape, q, s)}
-        elif same_shape and bm["kind"].startswith("q4g") and t.dtype in st.FLOAT_DTYPES:
+            put(name, streams)
+            return {"kind": "grid8", "shape": list(t.shape),
+                    "payload_sha256": _stream_hash(streams),
+                    "sha256_out": Q.digest_q8g(t.shape, q, s)}
+        if same_shape and bm["kind"].startswith("q4g") and t.dtype in st.FLOAT_DTYPES:
             # parent is q4g, or q4g + unmerged layers (a chain): grid4 re-codes on the
             # parent's base grid (flattening its layers); lowrank/sign1 push a layer
-            mshape = Q.mat(t.shape)
-            f32 = st.to_f32(t).reshape(mshape)
-            use_grid4, d, plan = method == "grid4", None, None
-            if method == "auto":
-                if name not in bw or tuple(bw[name].get(name).shape) != t.shape:
-                    raise ValueError(f"{name}: missing or reshaped in --base-weights")
-                d = f32 - st.to_f32(bw[name].get(name)).reshape(mshape)
-                choice, plan = M.auto_choice(d, opt, (hess or {}).get(name))
-                use_grid4 = choice == "grid4"
-            if use_grid4:
-                qB, sB = base.q4g(name)
-                if hess is not None and name in hess:
-                    from .calib import gptq_codes
-                    plan = Q.grid_plan(sB, f32, g, qB=qB)
-                    streams = Q.grid_encode(qB, sB, f32, g, codec=opt.codec,
-                                            qF=gptq_codes(f32, plan[1], hess[name], g), plan=plan)
-                else:
-                    known = (bm["kind"] == "q4g" and bw is not None and name in bw
-                             and tuple(bw[name].get(name).shape) == t.shape)
-                    streams = Q.grid_encode(qB, sB, f32, g, codec=opt.codec, src=st.to_f32(
-                        bw[name].get(name)).reshape(mshape) if known else None)
-                q, s = Q.grid_apply(qB, sB, streams, g)  # encoder self-check
-                out = Q.digest_q4g(t.shape, q, s, g)
-                if out == bm["sha256"]:                  # codes and scales unchanged
-                    meta_t[name] = {"kind": "same", "sha256_out": out}
-                    continue
-                for k, v in streams.items():
-                    entries[f"{name}::{k}"] = _u8(v)
-                meta_t[name] = {"kind": "grid4", "shape": list(t.shape),
-                                "payload_sha256": _stream_hash(streams),
-                                "sha256_out": out}
-            else:
-                if d is None:
-                    if name not in bw or tuple(bw[name].get(name).shape) != t.shape:
-                        raise ValueError(f"{name}: missing or reshaped in --base-weights")
-                    d = f32 - st.to_f32(bw[name].get(name)).reshape(mshape)
-                d_fit = (f32 - base.tensor_f16(name).astype(np.float32).reshape(mshape)
-                         if opt.absorb else None)
-                H = (hess or {}).get(name)
-                if plan is not None:
-                    kind, streams, dmeta = M.encode_auto(d, opt, plan, H=H, d_fit=d_fit)
-                else:
-                    kind, streams, dmeta = M.encode(method, d, opt, H=H, d_fit=d_fit)
-                for k, v in streams.items():
-                    entries[f"{name}::d::{k}"] = _u8(v)
-                meta_t[name] = {"kind": kind, "shape": list(t.shape), "delta_meta": dmeta,
-                                "streams": sorted(streams),
-                                "payload_sha256": _stream_hash(streams),
-                                "sha256_out": M.digest_unmerged(kind, bm["sha256"], streams, dmeta)}
+            return changed(name, t, bm)
+        if bm and bm["kind"] == "raw" and bm["dtype"] == t.dtype \
+                and same_shape and base.raw(name) == ft[name].get_bytes(name):
+            return {"kind": "same", "sha256_out": bm["sha256"]}
+        want8 = (bm is not None and bm["kind"] == "q8g") or name in ft_out8
+        if want8 and Q.eligible(t.shape, t.dtype, Q.Q8_GROUP):  # e.g. a grown vocab
+            e = _q8g_entry(name, t.shape, *Q.quantize8(st.rows(t)), entries)
+        elif Q.eligible(t.shape, t.dtype, g):  # new or reshaped 2-D tensor
+            e = _q4g_entry(name, t.shape, *Q.quantize(st.rows(t), g), g, entries)
         else:
-            data = ft[name].get_bytes(name)
-            if bm and bm["kind"] == "raw" and bm["dtype"] == t.dtype \
-                    and same_shape and base.raw(name) == data:
-                meta_t[name] = {"kind": "same", "sha256_out": bm["sha256"]}
+            e = _raw_entry(name, t.dtype, t.shape, ft[name].get_bytes(name), entries)
+        e["sha256_out"] = e.pop("sha256")
+        return e
+
+    def changed(name, t, bm) -> dict:
+        """The entry of a tensor that has 4-bit codes in the base."""
+        f32, H = st.rows(t), (hess or {}).get(name)
+        b32 = None
+        if bw is not None and name in bw and tuple(bw[name].entries[name][1]) == t.shape:
+            b32 = st.rows(bw[name].get(name))
+        kind, plan = method, None
+        if method != "grid4":
+            if b32 is None:
+                raise ValueError(f"{name}: missing or reshaped in --base-weights")
+            d = st.Rows(f32.shape, lambda p: f32[p] - b32[p])
+            if method == "auto":
+                kind, plan = M.auto_choice(d, opt, H)
+        if kind == "grid4":
+            plan = None
+            qB, sB = base.q4g(name)
+            if H is not None:
+                from .calib import gptq_codes
+                w = np.asarray(f32)
+                plan = Q.grid_plan(sB, w, g, qB=qB)
+                streams = Q.grid_encode(qB, sB, w, g, codec=opt.codec, plan=plan,
+                                        qF=gptq_codes(w, plan[1], H, g))
             else:
-                want8 = (bm is not None and bm["kind"] == "q8g") or name in ft_out8
-                if want8 and Q.eligible(t.shape, t.dtype, Q.Q8_GROUP):  # e.g. a grown vocab
-                    e = _q8g_entry(name, t.shape, *Q.quantize8(
-                        st.to_f32(t).reshape(Q.mat(t.shape))), entries)
-                elif Q.eligible(t.shape, t.dtype, g):  # new or reshaped 2-D tensor
-                    q, s = Q.quantize(st.to_f32(t).reshape(Q.mat(t.shape)), g)
-                    e = _q4g_entry(name, t.shape, q, s, g, entries)
-                else:
-                    e = _raw_entry(name, t.dtype, t.shape, data, entries)
-                e["sha256_out"] = e.pop("sha256")
-                meta_t[name] = e
+                streams = Q.grid_encode(qB, sB, f32, g, codec=opt.codec,
+                                        src=b32 if bm["kind"] == "q4g" else None)
+            q, s = Q.grid_apply(qB, sB, streams, g)  # encoder self-check
+            del qB, sB
+            out = Q.digest_q4g(t.shape, q, s, g)
+            if out == bm["sha256"]:                  # codes and scales unchanged
+                return {"kind": "same", "sha256_out": out}
+            put(name, streams)
+            return {"kind": "grid4", "shape": list(t.shape),
+                    "payload_sha256": _stream_hash(streams), "sha256_out": out}
+        d_fit = (np.asarray(f32) - base.tensor_f16(name).astype(np.float32).reshape(f32.shape)
+                 if opt.absorb else None)
+        if plan is not None:
+            kind, streams, dmeta = M.encode_auto(d, opt, plan, H=H, d_fit=d_fit)
+        else:
+            kind, streams, dmeta = M.encode(method, d, opt, H=H, d_fit=d_fit)
+        put(name, streams, "d::")
+        return {"kind": kind, "shape": list(t.shape), "delta_meta": dmeta,
+                "streams": sorted(streams), "payload_sha256": _stream_hash(streams),
+                "sha256_out": M.digest_unmerged(kind, bm["sha256"], streams, dmeta)}
+
+    for i, name in enumerate(names):
+        if progress:
+            progress(i, len(names), name)
+        if name not in ft:
+            meta_t[name] = {"kind": "deleted"}
+            continue
+        meta_t[name] = one(name)
         kind = meta_t[name]["kind"]
         counts[kind] = counts.get(kind, 0) + 1
         if log:

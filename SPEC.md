@@ -202,6 +202,8 @@ decompression is capped at the stream's maximum legal size.
 Since v1.12 the encoder writes data longer than 8 MiB as **one** xz stream with one block
 per 8 MiB, each with a dictionary of that size, so that blocks can be compressed at the same
 time. This is ordinary xz: decoders of every version read it.
+Shorter streams name a dictionary of 64 MiB in their header, which is an upper bound: since
+0.9.1 the encoder's own is only as large as the data, which gives the same bytes sooner.
 
 Measured on a real merged-LoRA delta: lzma is 8.4% smaller than zlib, and the
 order-0 entropy bound is only 12% below zlib; conditioning on the base code

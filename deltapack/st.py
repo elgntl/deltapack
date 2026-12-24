@@ -48,6 +48,50 @@ def to_f32(t: TensorRef) -> np.ndarray:
     return t.array.astype(np.float32)
 
 
+class Rows:
+    """A float matrix whose rows are computed as fp32 when they are asked for:
+    r[start:stop]. np.asarray(r) is the whole of it."""
+
+    def __init__(self, shape, read):
+        self.shape, self.read = tuple(int(x) for x in shape), read
+        self.size = self.shape[0] * self.shape[1]
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, rows: slice) -> np.ndarray:
+        return self.read(rows)
+
+    def __array__(self, dtype=None, copy=None):
+        a = self.read(slice(None))
+        return a if dtype is None else a.astype(dtype, copy=False)
+
+
+def rows(t: TensorRef) -> Rows:
+    """A tensor as a matrix [out, in*prod(kernel)], converted a few rows at a time."""
+    if t.dtype not in FLOAT_DTYPES:
+        raise TypeError(f"{t.name}: not a float tensor ({t.dtype})")
+    a = t.array.reshape(t.shape[0], -1)
+
+    def read(p):
+        part = a[p]
+        return to_f32(TensorRef(t.name, t.dtype, part.shape, part))
+
+    return Rows(a.shape, read)
+
+
+def same_bytes(t: TensorRef, u: TensorRef) -> bool:
+    """Do two tensors hold the very same bytes?"""
+    if (t.dtype, tuple(t.shape)) != (u.dtype, tuple(u.shape)):
+        return False
+    a, b = (np.ascontiguousarray(x.array).reshape(-1).view(np.uint8) for x in (t, u))
+    return all(np.array_equal(a[i:i + COMPARE], b[i:i + COMPARE])
+               for i in range(0, a.size, COMPARE))
+
+
+COMPARE = 1 << 20            # bytes compared at a time
+
+
 class SafeFile:
     """Read-only, memory-mapped safetensors file with bounds checks."""
 
@@ -138,7 +182,7 @@ class Writer:
     def __setitem__(self, name, value):
         dt, shape, data = value if isinstance(value, tuple) else (
             _FROM_NP[np.ascontiguousarray(value).dtype], value.shape,
-            np.ascontiguousarray(value).tobytes())
+            bytes_of(value))
         if name in self._header:
             raise ValueError(f"duplicate tensor {name}")
         self._f.write(data)
@@ -178,6 +222,11 @@ class Writer:
         for p in (self._tmp_data, self.path + ".tmp"):
             if os.path.exists(p):
                 os.remove(p)
+
+
+def bytes_of(a: np.ndarray):
+    """An array's bytes, copied only if they aren't in one piece."""
+    return memoryview(np.ascontiguousarray(a)).cast("B") if a.size else b""
 
 
 def _header_bytes(header) -> bytes:

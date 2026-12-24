@@ -55,6 +55,39 @@ def test_small_streams_stay_byte_for_byte_the_same(small, n):
     assert Q.z(data(n)) == one_go(data(n))
 
 
+KINDS = {
+    "changes": lambda r, n: r.choice([-2, -1, 1, 2], n, p=[.02, .48, .48, .02]).astype(np.int8),
+    "mask": lambda r, n: np.packbits(r.random(8 * n) < .07),
+    "scales": lambda r, n: np.exp(r.normal(-6, .4, n // 2 + 1)).astype("<f2"),
+    "places": lambda r, n: np.sort(r.integers(0, 40 * n, n // 4 + 1)).astype("<i4"),
+    "random": lambda r, n: r.integers(0, 256, n, np.uint8),
+    "zeros": lambda r, n: np.zeros(n, np.uint8),
+    "words": lambda r, n: np.frombuffer(b" ".join(r.choice(
+        [b"the", b"model", b"delta", b"pack", b"weights"], n // 4 + 1)), np.uint8),
+}
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_small_dictionary_gives_the_same_bytes(kind):
+    """The compressor's tables fit the stream; the stream is the one 0.9.0 wrote."""
+    rng = np.random.default_rng(3)
+    for n in (1, 2, 5, 100, 4095, 4096, 4097, 70_000, 300_001):
+        b = KINDS[kind](rng, n).tobytes()[:n]
+        assert Q.z(b) == one_go(b), n
+
+
+def test_the_dictionary_is_no_larger_than_the_stream(monkeypatch):
+    seen, real = [], lzma.compress
+
+    def compress(*a, filters, **k):
+        seen.append(filters[0]["dict_size"])
+        return real(*a, filters=filters, **k)
+    monkeypatch.setattr(Q.lzma, "compress", compress)
+    for n in (1, 5000, 1 << 16, (1 << 16) + 1):
+        Q.z(bytes(n))
+    assert seen == [4096, 8192, 1 << 16, 1 << 17]
+
+
 def test_the_bytes_do_not_depend_on_the_machine(small, monkeypatch):
     b, seen = data(9 * small + 5), []
     for cores in (1, 2, 16):

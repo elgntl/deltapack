@@ -51,17 +51,47 @@ class Options:
 
 # ------------------------------------------------------------------ lowrank
 
+WHOLE = 1 << 27        # st.Rows of up to this many weights are read at once, as that is faster
+
+
+def _whole(d):
+    """An array, or st.Rows that are too many for one."""
+    return np.asarray(d) if isinstance(d, np.ndarray) or d.size <= WHOLE else d
+
+
+def _times(d, x: np.ndarray) -> np.ndarray:
+    """d @ x"""
+    if isinstance(d, np.ndarray):
+        return d @ x
+    out = np.empty((d.shape[0], x.shape[1]), np.float32)
+    for p in Q.pieces(d.shape, WHOLE // 16):
+        out[p] = d[p] @ x
+    return out
+
+
+def _t_times(d, x: np.ndarray) -> np.ndarray:
+    """d.T @ x"""
+    if isinstance(d, np.ndarray):
+        return d.T @ x
+    return sum(d[p].T @ x[p] for p in Q.pieces(d.shape, WHOLE // 16))
+
+
+def _energy(d) -> float:
+    return sum(float(np.sum(d[p].astype(np.float64) ** 2)) for p in Q.pieces(d.shape))
+
+
 def top_singular(d: np.ndarray, k: int, seed: int = 0, power: int = 2):
     """Randomized SVD: top-k (U, s, Vt) of d. Encoder-side only."""
     m, n = d.shape
     k = min(k, m, n)
     rng = np.random.default_rng(seed)
-    y = d @ rng.standard_normal((n, min(k + 10, n))).astype(np.float32)
+    y = _times(d, rng.standard_normal((n, min(k + 10, n))).astype(np.float32))
     for _ in range(power):
         y, _ = np.linalg.qr(y)
-        y = d @ (d.T @ y)
+        y = _times(d, _t_times(d, y))
     qm, _ = np.linalg.qr(y)
-    u, s, vt = np.linalg.svd(qm.T @ d, full_matrices=False)
+    b = qm.T @ d if isinstance(d, np.ndarray) else _t_times(d, qm).T
+    u, s, vt = np.linalg.svd(b, full_matrices=False)
     return (qm @ u)[:, :k], s[:k], vt[:k]
 
 
@@ -74,15 +104,14 @@ def output_energy(d: np.ndarray, H: np.ndarray) -> float:
 def lowrank_plan(d: np.ndarray, opt: Options, H=None):
     """Smallest rank reaching opt.energy (or None), and the SVD pieces.
     With H, energy and factors are measured in output space (‖ΔX‖)."""
-    total_src = d if H is None else None
+    d = _whole(d) if H is None else np.asarray(d)
     if H is None:
         u, s, vt = top_singular(d, opt.max_rank, opt.seed)
         L = None
     else:
         from .calib import whitened_svd
         u, s, vt, L = whitened_svd(d, H, opt.max_rank)
-    total = (float(np.sum(d.astype(np.float64) ** 2)) if total_src is not None
-             else output_energy(d, H))
+    total = _energy(d) if H is None else output_energy(d, H)
     if total <= 0:
         return 0, None
     cum = np.cumsum(s.astype(np.float64) ** 2) / total
@@ -134,6 +163,7 @@ def lowrank_decode(streams, shape, meta) -> np.ndarray:
 # -------------------------------------------------------------------- sign1
 
 def sign1_encode(d, opt: Options, H=None):
+    d = np.asarray(d)
     m, n = d.shape
     flat = d.reshape(-1)
     k = int(round(opt.outliers * flat.size))

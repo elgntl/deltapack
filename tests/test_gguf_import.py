@@ -5,6 +5,7 @@ Needs what test_gguf.py needs (llama.cpp's converter, a tokenizer, torch)."""
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import types
@@ -16,6 +17,8 @@ import deltapack as dp
 from deltapack import cli, st
 from deltapack import gguf_export as G
 from deltapack import gguf_import as I
+from deltapack import methods as M
+from deltapack import quant as Q
 
 from test_gguf import ARCHS, _tiny_model, gguf  # noqa: F401  (gguf is a fixture)
 
@@ -142,6 +145,112 @@ def test_iq4_weights_on_the_border_of_two_codes(gguf):
     w = np.full((1, 32), 7.002 * float(scale[0]), np.float32)
     assert not g.moved(w).any()
     assert g.moved(w * 1.01).all()
+
+
+def ref_estimate(g, w, opt=None, whole=False):
+    """I.estimate as it was up to 0.9.0: with every matrix in memory at once."""
+    opt = opt or M.Options()
+    size = lambda x: float(np.abs(x).sum(dtype=np.float64))
+    noisier = lambda a, b: np.vdot(a, a) > np.vdot(b, b)
+    v, d = g.values(), g.moved(w)
+    if not d.any():
+        return w
+    rng = np.random.default_rng(opt.seed)
+    most = min(opt.max_rank, min(w.shape) // 4)
+    off = v - w
+    noise = off - d
+    first = np.vdot(noise, noise) < np.vdot(d, d)
+    total, best, left, r = size(d), None, 1.0, d
+    for i in range(I.ROUNDS):
+        if first and i == 0:
+            y, z = off, noise
+        else:
+            y = r if best is None else best + r
+            z = r * rng.choice(np.array([-1, 1], np.float32), r.shape)
+        top = M.top_singular(z, 1, opt.seed)[1][0]
+        u, s, vt = M.top_singular(y, most + 1, opt.seed)
+        k = int((s > 1.1 * top).sum())
+        if not 1 <= k <= most:
+            break
+        new = (u[:, :k] * s[:k]) @ vt[:k]
+        r_new = g.moved(w + new)
+        now = size(r_new) / total
+        if now >= left:
+            break
+        done = now > 0.8 * left or now < 0.02
+        best, r, left = new, r_new, now
+        if done:
+            break
+    if best is None:
+        return v if whole and noisier(d, v - w - d) else w + d
+    left = min(left, size(g.moved(I._bf16(w + best))) / size(d))
+    if left <= 1 - I.EXPLAINED:
+        return w + best
+    if whole and noisier(r, v - w - d):
+        return v
+    return w + best + r
+
+
+CHANGES = {"none": (0, 0, 0), "low-rank": (0.003, 2, 0), "many ranks": (0.0006, 12, 0),
+           "retrain": (0, 0, 0.004), "small": (0, 0, 0.0002), "both": (0.003, 2, 0.002)}
+
+
+def _change(name, shape, rng):
+    low, rank, noise = CHANGES[name]
+    x = rng.standard_normal(shape) * noise
+    if rank:
+        x = x + rng.standard_normal((shape[0], rank)) @ rng.standard_normal((rank, shape[1])) * low
+    return x.astype(np.float32)
+
+
+@pytest.mark.parametrize("whole", [False, True])
+@pytest.mark.parametrize("name", CHANGES)
+@pytest.mark.parametrize("kind", ["Q8_0", "Q4_0"])
+def test_working_in_pieces_changes_nothing(gguf, kind, name, whole, monkeypatch):
+    rng = np.random.default_rng(7)
+    w = (rng.standard_normal((400, 512)) * 0.03).astype(np.float32)
+    want = ref_estimate(_quantized(gguf, w + _change(name, w.shape, rng), kind), w, whole=whole)
+    rng = np.random.default_rng(7)
+    rng.standard_normal((400, 512))
+    for chunk, keep in ((1 << 20, 1 << 26), (5000, 0), (5000, 1 << 26)):
+        monkeypatch.setattr(I, "CHUNK", chunk)
+        monkeypatch.setattr(I, "KEEP", keep)
+        g = _quantized(gguf, w + _change(name, w.shape, np.random.default_rng(1)), kind)
+        want = ref_estimate(g, w, whole=whole)
+        got = I.estimate(g, w, whole=whole)
+        assert np.abs(got - want).max() <= 1e-7      # the last bit of a matrix product
+        assert np.array_equal(got == w, want == w)
+        view = I.changes(g, st.Rows(w.shape, lambda p: w[p]), whole=whole)
+        assert (view is None) == (name == "none")
+        if view is not None:
+            assert np.abs(np.concatenate([view[p] for p in g.parts]) - want).max() <= 1e-7
+
+
+@pytest.mark.parametrize("name, limit", [("none", 0.7), ("low-rank", 4.8), ("retrain", 4.8)])
+def test_memory_of_reading_a_tensor(gguf, name, limit, monkeypatch):
+    """One working copy in fp32 (4 bytes a weight); it was up to 35 bytes a weight."""
+    from test_pieces import peak
+    monkeypatch.setattr(Q, "cores", lambda: 1)
+    monkeypatch.setattr(I, "CHUNK", 1 << 14)
+    monkeypatch.setattr(I, "KEEP", 1 << 16)
+    rng = np.random.default_rng(8)
+    w = (rng.standard_normal((4096, 1024)) * 0.03).astype(np.float32)
+    t = gguf.GGMLQuantizationType.Q8_0
+    raw = gguf.quants.quantize(w + _change(name, w.shape, rng), t)
+    g = I.Grid(gguf, raw, t, w.shape)
+    base = st.rows(st.TensorRef("t", "F32", w.shape, w))
+    out = np.empty(w.shape, np.float16)
+
+    def read():
+        r = I.changes(g, base, M.Options(max_rank=8))
+        for p in g.parts if r is not None else ():
+            out[p] = r[p]
+
+        return r is not None
+
+    found, used = peak(read)
+    assert found == (name != "none")
+    assert used < limit * w.size
 
 
 # ---------------------------------------------------------------- whole models
@@ -278,6 +387,139 @@ def test_split_files(tmp_path, gguf, monkeypatch):
     os.remove(parts[1])
     with pytest.raises(ValueError, match="parts"):
         dp.make(b, parts[0], base_weights=base, quiet=True)
+
+
+@pytest.mark.parametrize("arch, outtype", [("qwen2", "q8_0"), ("gemma3", "f16"), ("llama", "bf16"),
+                                           ("phi3", "f32")])
+def test_the_header_reads_as_with_the_gguf_package(tmp_path, gguf, arch, outtype, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _tiny_model("m", arch, np.random.default_rng(0))
+    _convert("m", "m.gguf", outtype)
+    ref, r = gguf.GGUFReader("m.gguf"), I.Reader("m.gguf")
+    for k, f in ref.fields.items():
+        if not k.startswith("GGUF.") and k not in I.UNUSED:
+            assert r.get(k) == f.contents(), k
+    assert list(r.tensors) == [t.name for t in ref.tensors]
+    for t in ref.tensors:
+        g = r.grid(t.name)
+        assert r.shape(t.name) == tuple(int(x) for x in reversed(t.shape))
+        assert r.tensors[t.name].tensor_type == t.tensor_type
+        assert np.array_equal(g.values().reshape(-1),
+                              gguf.quants.dequantize(t.data, t.tensor_type).reshape(-1))
+
+
+def test_every_kind_of_value_in_a_header(tmp_path, gguf):
+    w = gguf.GGUFWriter(str(tmp_path / "v.gguf"), "llama")
+    values = {"a.u8": 200, "b.i8": -3, "c.u16": 60000, "d.i16": -300, "e.u32": 4 * 10**9,
+              "f.i32": -5, "g.f32": 0.5, "h.bool": True, "i.u64": 2**63, "j.i64": -(2**60),
+              "k.f64": 0.1, "l.string": "h\u00e9 \u2581", "m.array": [1, -2, 3],
+              "n.array": ["a", "", "\u00df"], "o.array": [0.5, 0.25], "p.array": [True, False]}
+    for (k, v), add in zip(values.items(), (
+            w.add_uint8, w.add_int8, w.add_uint16, w.add_int16, w.add_uint32, w.add_int32,
+            w.add_float32, w.add_bool, w.add_uint64, w.add_int64, w.add_float64, w.add_string,
+            *[w.add_array] * 4)):
+        add(k, v)
+    w.add_custom_alignment(64)
+    w.add_tensor("x", np.arange(6, dtype=np.float32).reshape(2, 3))
+    w.add_tensor("y", np.arange(4, dtype=np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    r = I.Reader(str(tmp_path / "v.gguf"))
+    assert {k: r.get(k) for k in values} == values
+    assert r.shape("x") == (2, 3) and r.grid("x").values().tolist() == [[0, 1, 2], [3, 4, 5]]
+    assert r.grid("y").values().tolist() == [[0, 1, 2, 3]]
+
+
+def test_any_cut_of_a_file_is_refused(tmp_path, gguf):
+    path = str(tmp_path / "v.gguf")
+    w = gguf.GGUFWriter(path, "llama")
+    w.add_array("tokenizer.ggml.tokens", ["a", "bc"])
+    w.add_tensor("x", np.zeros((2, 32), np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    with open(path, "rb") as f:
+        whole = f.read()
+    end = max(i for i in range(len(whole)) if whole[i]) + 1
+    I.Reader(path)
+    for n in [*range(4, end), len(whole) - 64]:
+        with open(path, "wb") as f:
+            f.write(whole[:n])
+        with pytest.raises(ValueError, match="damaged or incomplete"):
+            I.Reader(path)
+    for at, bad in ((4, b"\x00\x00\x00\x03"), (8, b"\xff" * 8), (16, b"\xff" * 8)):
+        with open(path, "wb") as f:                   # a big-endian file; absurd counts
+            f.write(whole[:at] + bad + whole[at + len(bad):])
+        with pytest.raises(ValueError):
+            I.Reader(path)
+
+
+def test_arrays_nested_too_deep_are_refused(tmp_path):
+    path = str(tmp_path / "v.gguf")
+    with open(path, "wb") as f:
+        f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, 1) + struct.pack("<Q", 1) + b"a"
+                + struct.pack("<I", 9) + struct.pack("<IQ", 9, 1) * 50_000)
+    with pytest.raises(ValueError, match="damaged or incomplete"):
+        I.Reader(path)
+
+
+def test_memory_of_a_large_vocabulary(tmp_path, gguf):
+    from test_pieces import peak
+    path, n = str(tmp_path / "v.gguf"), 20_000
+    w = gguf.GGUFWriter(path, "llama")
+    w.add_array("tokenizer.ggml.tokens", [f"word{i}" for i in range(n)])
+    w.add_array("tokenizer.ggml.merges", [f"word{i} x" for i in range(n)])
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    r, used = peak(lambda: I.Reader(path))
+    assert r.get("tokenizer.ggml.tokens")[-1] == f"word{n - 1}"
+    assert used < 200 * n                             # it was 1700 a word
+
+
+def _pad_shapes(gguf, path):
+    """Store every shape with four dimensions, as llama.cpp does since December 2026."""
+    r = gguf.GGUFReader(path)
+    at, data = min(int(t.field.offset) for t in r.tensors), int(r.data_offset)
+    with open(path, "rb") as f:
+        b = f.read()
+    out = bytearray(b[:at])
+    for _ in r.tensors:
+        k = 8 + struct.unpack_from("<Q", b, at)[0]
+        n = struct.unpack_from("<I", b, at + k)[0]
+        dims = struct.unpack_from(f"<{n}Q", b, at + k + 4)
+        out += b[at:at + k] + struct.pack("<I4Q", 4, *dims, *[1] * (4 - n))
+        out += b[at + k + 4 + 8 * n:at + k + 16 + 8 * n]      # its type and place
+        at += k + 16 + 8 * n
+    out += bytes(-len(out) % r.alignment) + b[data:]
+    with open(path, "wb") as f:
+        f.write(out)
+    assert all(len(t.shape) == 4 for t in I.Reader(path).tensors.values())
+
+
+@pytest.mark.parametrize("arch, outtype", [("llama", "q8_0"), ("gemma3", "q8_0"), ("qwen2", "f16")])
+def test_shapes_with_four_dimensions(tmp_path, gguf, arch, outtype, monkeypatch):
+    """The same model either way: as a delta, as a folder with its base, and by itself."""
+    monkeypatch.chdir(tmp_path)
+    base, ft, *_ = _pair(tmp_path, arch)
+    _convert(ft, "a.gguf", outtype)
+    shutil.copy("a.gguf", "b.gguf")
+    _pad_shapes(gguf, "b.gguf")
+    dp.base(str(base), "base.mbp", quiet=True)
+    roots = []
+    for x in "ab":
+        dp.make("base.mbp", f"{x}.gguf", f"{x}.mdp", base_weights=str(base), quiet=True)
+        roots.append(st.SafeFile(f"{x}.mdp").metadata["root_sha256_out"])
+        dp.from_gguf(f"{x}.gguf", f"{x}-based", base=str(base), quiet=True)
+        dp.from_gguf(f"{x}.gguf", f"{x}-alone", quiet=True)
+    assert roots[0] == roots[1]
+    for how in ("based", "alone"):
+        a, b = st_read(f"a-{how}"), st_read(f"b-{how}")
+        assert a.keys() == b.keys() and all(np.array_equal(a[n], b[n]) for n in a)
 
 
 @pytest.mark.parametrize("outtype", ["f16", "bf16", "f32"])

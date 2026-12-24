@@ -15,25 +15,31 @@ holds the grid each block was rounded on. With the base's original weights at ha
 Without them, the file's values are used as they are.
 
 Names and row order follow llama.cpp's converter, the other way around than
-gguf_export.py, for the same model families. Tensors are computed one at a time.
+gguf_export.py, for the same model families. Tensors are computed one at a time, and
+each a few rows at a time: only finding a low-rank change takes a copy of the matrix.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import struct
+import threading
+from dataclasses import dataclass
 
 import numpy as np
 
 from . import files as F
 from . import methods as M
+from . import quant as Q
 from . import st
 from .gguf_export import (NORM_PLUS_ONE, PERMUTE_QK, SUPPORTED, _gguf, _qk_perm, llama_cpp_dir)
 from .hfout import f32_to_bf16
 
 SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.I)
-CHUNK = 1 << 22              # weights rounded at a time
-KEEP = 1 << 26               # keep the grid of tensors up to this many weights in memory
+CHUNK = 1 << 18              # weights rounded at a time, on each core
+KEEP = 1 << 23               # keep the grid of tensors up to this many weights in memory
 ROUNDS = 6
 
 # kind: (weights per block, bytes per block, where the codes are, the byte for all-lowest
@@ -87,26 +93,35 @@ class Grid:
     """A rounded matrix of a GGUF file, and the grid it was rounded on."""
 
     def __init__(self, gguf, raw, qtype, shape):
-        self.gguf, self.raw, self.qtype, self.shape = gguf, raw, qtype, tuple(shape)
+        self.gguf, self.qtype, self.shape = gguf, qtype, tuple(shape)
+        self.raw = raw.reshape(self.shape[0], -1)
         self.known = qtype.name in KINDS
+        self.parts = Q.pieces(self.shape, CHUNK)
         self.cache = {}
 
     def _deq(self, raw):
         return self.gguf.quants.dequantize(raw, self.qtype).astype(np.float32, copy=False)
 
-    def values(self) -> np.ndarray:
-        return self._deq(self.raw).reshape(self.shape)
+    def rows(self, p: slice) -> np.ndarray:
+        """The file's values of some rows."""
+        levels = self.cache.get((p.start, p.stop))
+        return levels[0] if levels else self._deq(self.raw[p]).reshape(-1, self.shape[1])
 
-    def moved(self, x: np.ndarray) -> np.ndarray:
-        """The file's values minus x rounded on the same grid: 0 where x rounds to the
-        code in the file."""
+    def values(self) -> np.ndarray:
+        return self.rows(slice(None))
+
+    def moved_rows(self, p: slice, x: np.ndarray) -> np.ndarray:
+        """The file's values of some rows minus x rounded on the same grid: 0 where x
+        rounds to the code in the file."""
+        key = p.start, p.stop
+        levels = self.cache.get(key) or self._levels(p.start, p.stop)
+        if self.shape[0] * self.shape[1] <= KEEP:
+            self.cache[key] = levels
+        return self._moved(levels, x)
+
+    def moved(self, x) -> np.ndarray:
         out = np.empty(self.shape, np.float32)
-        rows = max(1, CHUNK // self.shape[1])
-        for a in range(0, self.shape[0], rows):
-            levels = self.cache.get(a) or self._levels(a, a + rows)
-            if out.size <= KEEP:
-                self.cache[a] = levels
-            out[a:a + rows] = self._moved(levels, x[a:a + rows])
+        _fill(self, out, lambda p, _: self.moved_rows(p, x[p]))
         return out
 
     def _levels(self, start, stop):
@@ -159,68 +174,129 @@ def _size(x: np.ndarray) -> float:
     return float(np.abs(x).sum(dtype=np.float64))
 
 
-def low_rank_change(g: Grid, w: np.ndarray, d: np.ndarray, opt: M.Options):
-    """The low-rank part of the change that stands out from the rounding, and how much of
-    what moved it leaves unexplained (1: all of it). d: g.moved(w).
+def _fill(g: Grid, out: np.ndarray, rows) -> float:
+    """out[p] = rows(p, out[p]) for all of the rows. Returns the sum of their sizes."""
+    def one(p):
+        out[p] = rows(p, out[p])
+        return _size(out[p])
+
+    return sum(Q.each(one, g.parts))
+
+
+def _more(g: Grid, one, two) -> bool:
+    """Is matrix one larger than matrix two (Σ squares)? Given as functions of rows."""
+    def squares(p):
+        a, b = one(p), two(p)
+        return float(np.vdot(a, a)), float(np.vdot(b, b))
+
+    a, b = map(sum, zip(*Q.each(squares, g.parts)))
+    return a > b
+
+
+def low_rank_change(g: Grid, w, d: np.ndarray, total: float, opt: M.Options):
+    """The low-rank part of the change that stands out from the rounding, as factors
+    (U·s, Vt) or None, and how much of what moved it leaves unexplained (1: all of it).
+    d: g.moved(w), which is overwritten: the only matrix there is room for. total: its size.
 
     Rounding noise has no structure, so its largest singular value is that of the same
     noise with random signs. What stands out of it is the change's; with that taken into
     account less has moved, so there is less noise, and more stands out: a few rounds."""
     rng = np.random.default_rng(opt.seed)
-    most = min(opt.max_rank, min(w.shape) // 4)
-    off = g.values() - w
-    noise = off - d                                  # the base's own rounding on this grid
-    first = np.vdot(noise, noise) < np.vdot(d, d)    # a large change: it shows better there
-    total, best, left, r = _size(d), None, 1.0, d
+    most = min(opt.max_rank, min(g.shape) // 4)
+    noise = lambda p, d: g.rows(p) - w[p] - d         # the base's own rounding on this grid
+    # a large change: it shows better in all of the difference
+    first = _more(g, lambda p: d[p], lambda p: noise(p, d[p]))
+    best, left, buf = None, 1.0, d
     for i in range(ROUNDS):
+        # buf is what moved and is not explained yet
         if first and i == 0:
-            y, z = off, noise
+            _fill(g, buf, noise)
         else:
-            y = r if best is None else best + r
-            z = r * rng.choice(np.array([-1, 1], np.float32), r.shape)
-        top = M.top_singular(z, 1, opt.seed)[1][0]
-        u, s, vt = M.top_singular(y, most + 1, opt.seed)
+            for p in g.parts:
+                buf[p] *= rng.choice(np.array([-1, 1], np.float32), buf[p].shape)
+        top = M.top_singular(buf, 1, opt.seed)[1][0]
+        if first and i == 0:
+            _fill(g, buf, lambda p, _: g.rows(p) - w[p])
+        elif best is None:
+            _fill(g, buf, lambda p, _: g.moved_rows(p, w[p]))
+        else:                                         # with what is explained already
+            np.matmul(*best, out=buf)
+            _fill(g, buf, lambda p, low: low + g.moved_rows(p, w[p] + low))
+        u, s, vt = M.top_singular(buf, most + 1, opt.seed)
         k = int((s > 1.1 * top).sum())
         if not 1 <= k <= most:
             break
-        new = (u[:, :k] * s[:k]) @ vt[:k]
-        r_new = g.moved(w + new)
-        now = _size(r_new) / total
+        new = u[:, :k] * s[:k], vt[:k]
+        np.matmul(*new, out=buf)
+        now = _fill(g, buf, lambda p, low: g.moved_rows(p, w[p] + low)) / total
         if now >= left:
             break
         done = now > 0.8 * left or now < 0.02
-        best, r, left = new, r_new, now
+        best, left = new, now
         if done:
             break
-    return best, r, left
+    return best, left
 
 
-def estimate(g: Grid, w: np.ndarray, opt: M.Options | None = None, whole: bool = False):
-    """The fine-tune's weights, from their rounded copy and the base's weights w.
+def changes(g: Grid, w, opt: M.Options | None = None, whole: bool = False) -> st.Rows | None:
+    """The fine-tune's weights, from their rounded copy and the base's weights w (an fp32
+    matrix or st.Rows); None if they are the base's. Rows are best asked for in g.parts.
 
     For a delta, weights that can't be told from the base's keep its values, which costs
     nothing to store. whole: for a model on its own, take the file's values where the
     change is larger than the rounding, as they have less noise there."""
     if not g.known:
-        return g.values()
+        return st.Rows(g.shape, g.rows)
     opt = opt or M.Options()
-    d = g.moved(w)
-    if not d.any():
-        return w
-    low, rest, left = low_rank_change(g, w, d, opt)
+    moved = lambda p: g.moved_rows(p, w[p])
+    buf, lock = None, threading.Lock()
+
+    def look(p):
+        nonlocal buf
+        x = moved(p)
+        size = _size(x)
+        if size != 0:
+            with lock:                                # room is made once something changed
+                buf = np.zeros(g.shape, np.float32) if buf is None else buf
+            buf[p] = x
+        return size
+
+    total = sum(Q.each(look, g.parts))
+    if buf is None:
+        return None
+    rounding = lambda p: g.rows(p) - w[p] - moved(p)
+    low, left = low_rank_change(g, w, buf, total, opt)
     if low is None:
-        return g.values() if whole and _noisier(d, g.values() - w - d) else w + d
+        del buf
+        if whole and _more(g, moved, rounding):
+            return st.Rows(g.shape, g.rows)
+        return st.Rows(g.shape, lambda p: w[p] + moved(p))
     # a fine-tune saved in 16 bits was rounded once more, which leaves a little too
-    left = min(left, _size(g.moved(_bf16(w + low))) / _size(d))
+    np.matmul(*low, out=buf)
+    left = min(left, _fill(g, buf, lambda p, x: g.moved_rows(p, _bf16(w[p] + x))) / total)
+    del buf
+    us, vt = low
+    known = lambda p: w[p] + us[p] @ vt
     if left <= 1 - EXPLAINED:
-        return w + low
-    if whole and _noisier(rest, g.values() - w - d):
-        return g.values()
-    return w + low + rest
+        return st.Rows(g.shape, known)
+    if whole and _more(g, lambda p: g.moved_rows(p, known(p)), rounding):
+        return st.Rows(g.shape, g.rows)
+
+    def rows(p):
+        x = known(p)
+        return x + g.moved_rows(p, x)
+
+    return st.Rows(g.shape, rows)
 
 
-def _noisier(moved: np.ndarray, rounding: np.ndarray) -> bool:
-    return np.vdot(moved, moved) > np.vdot(rounding, rounding)
+def estimate(g: Grid, w: np.ndarray, opt: M.Options | None = None, whole: bool = False):
+    """changes() as an array."""
+    r = changes(g, w, opt, whole)
+    if r is None:
+        return w
+    out = np.empty(g.shape, np.float32)
+    _fill(g, out, lambda p, _: r[p])
+    return out
 
 
 def _bf16(x: np.ndarray) -> np.ndarray:
@@ -228,6 +304,91 @@ def _bf16(x: np.ndarray) -> np.ndarray:
 
 
 # ---------------------------------------------------------------- the file
+
+# The header is read here and not with gguf.GGUFReader, which keeps several objects for
+# every word of the vocabulary: half a GB and 6 seconds for Qwen's.
+SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q",
+           11: "<q", 12: "<d"}
+STRING, ARRAY = 8, 9
+UNUSED = ("tokenizer.ggml.merges", "tokenizer.ggml.scores")     # long, and not needed
+
+
+@dataclass
+class Stored:
+    """A tensor in a GGUF file. shape: as written there, the row length first."""
+    name: str
+    shape: tuple
+    tensor_type: object
+    data: np.ndarray
+
+
+def _header(path: str, gguf) -> tuple[dict, list[Stored]]:
+    """A GGUF file's settings and tensors (their data stays on the disk)."""
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        def take(n):
+            if n > size:
+                raise ValueError(f"{n} bytes expected in a file of {size}")
+            b = f.read(n)
+            if len(b) != n:
+                raise ValueError("it ends too early")
+            return b
+
+        def scalar(form):
+            return struct.unpack(form, take(struct.calcsize(form)))[0]
+
+        def text(keep=True):
+            b = take(scalar("<Q"))
+            return b.decode("utf-8", "replace") if keep else None
+
+        def value(kind, keep=True):
+            if kind == STRING:
+                return text(keep)
+            if kind != ARRAY:
+                return scalar(SCALARS[kind])
+            of, n = scalar("<I"), scalar("<Q")
+            if of in SCALARS:
+                return np.frombuffer(take(n * struct.calcsize(SCALARS[of])), SCALARS[of]).tolist()
+            out = []
+            for _ in range(n):                       # ends with the file at the latest
+                v = value(of, keep)
+                if keep:
+                    out.append(v)
+            return out
+
+        take(4)
+        version = scalar("<I")
+        if version not in (2, 3):
+            raise ValueError(f"version {version}" if version < 1 << 16 else "big-endian")
+        count, settings, infos = scalar("<Q"), {}, []
+        for _ in range(scalar("<Q")):
+            k = text()
+            v = value(scalar("<I"), k not in UNUSED)
+            if k not in UNUSED:
+                settings[k] = v
+        for _ in range(count):
+            name, dims = text(), scalar("<I")
+            if not 1 <= dims <= 4:
+                raise ValueError(f"{name} has {dims} dimensions")
+            infos.append((name, struct.unpack(f"<{dims}Q", take(8 * dims)), scalar("<I"),
+                          scalar("<Q")))
+        align = settings.get("general.alignment", 32)
+        if not isinstance(align, int) or align < 1:
+            raise ValueError(f"alignment {align}")
+        start = -(-f.tell() // align) * align
+    whole, out = np.memmap(path, np.uint8, "r"), []
+    for name, shape, kind, at in infos:
+        kind = gguf.GGMLQuantizationType(kind)
+        per, each = gguf.GGML_QUANT_SIZES[kind]
+        n = math.prod(shape)
+        if shape[0] % per or n < 1:
+            raise ValueError(f"{name}: {list(shape)} values of type {kind.name}")
+        end = start + at + n // per * each
+        if end > size:
+            raise ValueError(f"it ends before {name}")
+        out.append(Stored(name, shape, kind, whole[start + at:end]))
+    return settings, out
+
 
 class Reader:
     """The settings and tensors of a GGUF file (all of its parts)."""
@@ -250,10 +411,9 @@ class Reader:
         self.tensors, self.kv = {}, {}
         for p in parts(path):
             try:
-                r = self.gguf.GGUFReader(p)
-                kv = r.fields
-                self.tensors.update((t.name, t) for t in r.tensors)
-            except (ValueError, IndexError, KeyError, OverflowError, MemoryError) as e:
+                kv, tensors = _header(p, self.gguf)
+                self.tensors.update((t.name, t) for t in tensors)
+            except (ValueError, KeyError, OverflowError, MemoryError, RecursionError) as e:
                 raise ValueError(f"{p}: damaged or incomplete GGUF file ({e})") from None
             self.kv = {**kv, **self.kv}
         self.arch = self.get("general.architecture")
@@ -262,11 +422,14 @@ class Reader:
                              f"{', '.join(sorted(SUPPORTED))} models so far")
 
     def get(self, key: str, default=None):
-        f = self.kv.get(key.replace("{arch}", getattr(self, "arch", "")))
-        return default if f is None else f.contents()
+        return self.kv.get(key.replace("{arch}", getattr(self, "arch", "")), default)
 
     def shape(self, name: str) -> tuple:
-        return tuple(int(x) for x in reversed(self.tensors[name].shape))
+        """As in the model: llama.cpp also writes a matrix as [1, 1, rows, columns]."""
+        shape = [int(x) for x in reversed(self.tensors[name].shape)]
+        while len(shape) > 1 and shape[0] == 1:
+            del shape[0]
+        return tuple(shape)
 
     def grid(self, name: str) -> Grid:
         t = self.tensors[name]
@@ -361,69 +524,82 @@ class GgufModel:
 
     # -- one tensor
 
-    def _weights(self, n: str) -> np.ndarray:
-        """fp32 values, in Hugging Face's row order."""
-        g, shape, r = self.names_[n], self.shapes[n], self.r
-        t = self.source(n)
-        w = st.to_f32(t) if t is not None and t.dtype in st.FLOAT_DTYPES else None
-        if g is None:
-            if w is None:
-                raise ValueError(f"{r.name} has no {n}, and the base's isn't at hand")
-            return w
-        grid = r.grid(g)
-        one = 1 if r.arch in NORM_PLUS_ONE and n.endswith("norm.weight") else 0
-        perm = None
+    def _order(self, n: str):
+        """Where the file's rows are in the model, if not at the same place."""
+        r = self.r
         if r.arch in PERMUTE_QK:
             heads = r.get("{arch}.attention.head_count")
             if re.search(r"self_attn\.q_proj\.(weight|bias)$", n):
-                perm = _qk_perm(shape[0], heads)
-            elif re.search(r"self_attn\.k_proj\.(weight|bias)$", n):
-                perm = _qk_perm(shape[0], r.get("{arch}.attention.head_count_kv", heads))
-        rows = slice(None) if perm is None else np.argsort(perm)
-        if w is None:
-            v = grid.values().reshape(r.shape(g))
-            return (v - np.float32(one))[rows]
-        have = r.shape(g)
-        common = min(have[0], w.shape[0])
-        x = w[:common] if perm is None else w[perm]
-        kind = grid.qtype.name
-        if kind in PLAIN or len(have) == 1:
-            v = grid.values().reshape(have)
-            y = v[:common]
-            same = {"F16": lambda z: z.astype(np.float16).astype(np.float32),
-                    "BF16": _bf16}.get(kind, lambda z: z)((x + np.float32(one)).astype(np.float32)) == y
-            got = np.where(same, x, y - np.float32(one))
+                return _qk_perm(self.shapes[n][0], heads)
+            if re.search(r"self_attn\.k_proj\.(weight|bias)$", n):
+                return _qk_perm(self.shapes[n][0], r.get("{arch}.attention.head_count_kv", heads))
+        return None
+
+    def _tensor(self, n: str, t) -> np.ndarray:
+        """The tensor as it is stored. t: the base's, or None if it isn't at hand."""
+        (dt, shape), r = self.entries[n][:2], self.r
+        grid, order = r.grid(self.names_[n]), self._order(n)
+        one = np.float32(r.arch in NORM_PLUS_ONE and n.endswith("norm.weight"))
+        if len(shape) == 1:                          # one column, its values the rows
+            values = grid.values().reshape(-1, 1)
+            grid, rows = None, lambda p: values[p]
         else:
-            v = None
-            part = grid if common == have[0] else Grid(r.gguf, grid.raw[:common], grid.qtype,
-                                                       (common, *have[1:]))
-            got = estimate(part, x, self.opt, self.whole)
-        got = got[rows]
-        if shape[0] > common:                        # new rows, or padding rows left out
-            if have[0] > common:
-                rest = (v if v is not None else grid.values())[common:]
-            else:
-                rest = w[common:]
-            got = np.concatenate([got, rest])
-        return got
+            rows = grid.rows
+        have = r.shape(self.names_[n])[0]
+        size = have, int(np.prod(shape[1:], dtype=np.int64))
+        w = None
+        if t is not None:
+            own = st.rows(t)
+            w = own if order is None else st.Rows(own.shape, lambda p: own[order[p]])
+        kind = r.tensors[self.names_[n]].tensor_type.name
+        common = have if w is None else min(have, len(w))
+        parts = Q.pieces((common, size[1]))
+        if w is None:
+            read = lambda p: rows(p) - one
+        elif grid is None or kind in PLAIN:
+            stored = {"F16": lambda x: x.astype(np.float16).astype(np.float32),
+                      "BF16": _bf16}.get(kind, lambda x: x)
+
+            def read(p):
+                x, y = w[p], rows(p)
+                return np.where(stored((x + one).astype(np.float32)) == y, x, y - one)
+        else:
+            if common < have:
+                grid = Grid(r.gguf, grid.raw[:common], grid.qtype, (common, size[1]))
+            found = changes(grid, w, self.opt, self.whole)
+            read, parts = (w if found is None else found).read, grid.parts
+            if found is None and tuple(t.shape) == shape:
+                return t.array                       # not even rounded again
+        out = np.empty((shape[0], size[1]), st._NP[dt])
+        store = f32_to_bf16 if dt == "BF16" else lambda x: x
+
+        def put(p):
+            x = read(p)
+            out[p if order is None else order[p]] = store(x)
+            return w is not None and np.array_equal(x, w[p])
+
+        same = all(Q.each(put, parts))
+        for p in Q.pieces((shape[0] - common, size[1])):     # new rows, or padding left out
+            p = slice(p.start + common, p.stop + common)
+            out[p] = store(rows(p) if have > common else w[p])
+        if same and t is not None and tuple(t.shape) == shape:
+            return t.array
+        return out.reshape(shape)
 
     def get(self, n: str) -> st.TensorRef:
         if n not in self.kept:
             dt, shape = self.entries[n][:2]
+            size = int(np.prod(shape, dtype=np.int64))
+            while self.kept and (len(self.kept) > 1 or size + sum(
+                    x.array.size for x in self.kept.values()) > KEEP):
+                self.kept.pop(next(iter(self.kept)))
             t = self.source(n)
             if self.names_[n] is None or (t is not None and t.dtype not in st.FLOAT_DTYPES):
+                if t is None:
+                    raise ValueError(f"{self.r.name} has no {n}, and the base's isn't at hand")
                 self.kept[n] = t
                 return t
-            x = self._weights(n)
-            if t is not None and tuple(t.shape) == x.shape and np.array_equal(x, st.to_f32(t)):
-                a = t.array                          # not even rounded again
-            elif dt == "BF16":
-                a = f32_to_bf16(x).reshape(shape)
-            else:
-                a = np.ascontiguousarray(x, {"F16": "<f2", "F32": "<f4", "F64": "<f8"}[dt])
-            while len(self.kept) >= 2:
-                self.kept.pop(next(iter(self.kept)))
-            self.kept[n] = st.TensorRef(n, dt, tuple(shape), a)
+            self.kept[n] = st.TensorRef(n, dt, tuple(shape), self._tensor(n, t))
         return self.kept[n]
 
     def get_bytes(self, n: str) -> bytes:
