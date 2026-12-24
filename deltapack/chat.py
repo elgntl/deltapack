@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sys
 
-from .api import load
+from .api import load, no_length_limit
 
 
 def run(base: str, deltas, prompt: str | None = None, system: str | None = None,
@@ -15,6 +15,7 @@ def run(base: str, deltas, prompt: str | None = None, system: str | None = None,
     model, tok = load(base, *deltas, device=device, quiet=False, strength=strength)
     if tok is None:
         raise ValueError("this pack has no tokenizer files, so it can't chat")
+    no_length_limit(model.generation_config)
     streamer = TextStreamer(tok, skip_prompt=True, skip_special_tokens=True)
     history = [{"role": "system", "content": system}] if system else []
 

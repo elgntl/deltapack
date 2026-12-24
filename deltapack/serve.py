@@ -145,7 +145,7 @@ class Server:
         self.kept, self.hooks = {}, []               # delta root -> {name: factors}, least used first
         self.keep_bytes = sum(t.numel() * t.element_size() for t in self.params.values()) // 4
         self.views = {base_name: self.base}
-        self.toks = {base_name: (tok, self.model.generation_config)}
+        self.toks = {base_name: (tok, api.no_length_limit(self.model.generation_config))}
         for name, paths in entries:
             if len(paths) == 1:
                 continue
@@ -183,10 +183,7 @@ class Server:
                 with builtins.open(os.path.join(tmp, n), "wb") as f:
                     f.write(v.file_bytes(n))
             tok = transformers.AutoTokenizer.from_pretrained(tmp)
-            try:
-                gen = transformers.GenerationConfig.from_pretrained(tmp)
-            except OSError:
-                gen = self.model.generation_config
+            gen = api.no_length_limit(api.own_settings(tmp, self.model.generation_config))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         return tok, gen

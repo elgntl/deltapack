@@ -381,6 +381,23 @@ def load(base: str, *deltas: str, dtype=None, device: str | None = None, quiet: 
     return load_view(v, dtype, device, quiet)
 
 
+def own_settings(folder: str, default):
+    """The model's own generation_config.json, or `default`. Some models name the token that ends
+    an answer only there."""
+    import transformers
+    try:
+        return transformers.GenerationConfig.from_pretrained(folder)
+    except (OSError, TypeError):               # no such file, or not a readable one
+        return default
+
+
+def no_length_limit(gen):
+    """The same settings without a length of their own, for chat and serve: they always set one, and
+    transformers prints a note about two limits otherwise."""
+    gen.max_length = type(gen)().max_length
+    return gen
+
+
 def load_view(v, dtype, device: str, quiet: bool = True):
     """load() for a pack view; dtype is a torch dtype."""
     import transformers
@@ -411,6 +428,8 @@ def load_view(v, dtype, device: str, quiet: bool = True):
             model = cls.from_pretrained(None, config=cfg, state_dict=sd, dtype=dtype).to(device)
         del sd
         model.eval()
+        if getattr(model, "generation_config", None) is not None:
+            model.generation_config = own_settings(tmp, model.generation_config)
         tok = None
         if any(n.startswith("tokenizer") for n in v.files):
             tok = transformers.AutoTokenizer.from_pretrained(tmp)

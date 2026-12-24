@@ -375,6 +375,8 @@ model: config, tokenizer, chat template, generation config.
   `.model`, `.jinja`, `.tiktoken`, at most 64 MiB each. Never code (`*.py`),
   never the safetensors index. Names must match `[A-Za-z0-9][A-Za-z0-9._-]*`
   (no paths); a loader rejects any other name.
+- A loader that generates text uses `generation_config.json` when the pack has it:
+  some models name the token that ends an answer only there.
 - Each file is a uint8 entry `__files__/<name>`.
 - `.mbp`: `files = {name: sha256}`, `files_root = root_hash(files)`.
 - `.mdp`: `files = {name: {kind, sha256}}` with kind `same` (parent's copy,
