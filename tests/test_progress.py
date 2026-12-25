@@ -85,6 +85,14 @@ def test_a_plain_function_is_still_called_before_each_tensor(threads, tmp_path, 
     assert sorted(c[2] for c in calls) == [c for c in sorted(pair[2])]
 
 
+def until(seen, seconds=30):
+    """Waits for it: how soon a thread gets its turn differs between computers."""
+    end = time.time() + seconds
+    while not seen():
+        assert time.time() < end, "it never came"
+        time.sleep(0.001)
+
+
 def lines(text):
     """What is left on the screen of a terminal."""
     out = []
@@ -101,11 +109,11 @@ def test_a_terminal_shows_every_step(monkeypatch):
     s = Screen(True)
     bar = ui.Steps(3, stream=s)
     bar.step("Getting the model")
-    time.sleep(0.05)
+    until(lambda: s.getvalue().count("\r") >= 3)
     bar.step("Making it", 1000)
     for i in range(0, 1001, 100):
         bar.move(i, "layer.0.weight: compressing")
-        time.sleep(0.012)
+        until(lambda: f" {i // 10}%" in s.getvalue())
     bar.note("something to know")
     bar.step("Saving")
     bar.done("out.mbp  1.0 MB")
@@ -123,10 +131,8 @@ def test_the_clock_runs_even_if_nothing_is_reported(monkeypatch):
     s = Screen(True)
     bar = ui.Steps(1, stream=s)
     bar.step("Thinking", 100)
-    time.sleep(0.15)
-    n = s.getvalue().count("\r")
+    until(lambda: s.getvalue().count("\r") >= 5)
     bar.done()
-    assert n >= 5
     size = len(s.getvalue())
     time.sleep(0.05)
     assert len(s.getvalue()) == size                          # and stops with the work
@@ -140,13 +146,15 @@ def test_a_log_gets_a_line_now_and_then(monkeypatch):
     bar.step("Getting the model")
     bar.step("Making it", 1000)
     bar.move(300, "a: reading")
-    time.sleep(0.15)
+    begun = time.time()
+    until(lambda: s.getvalue().count("a: reading") >= 2)
     bar.done("out.mbp")
+    most = (time.time() - begun) / 0.04 + 1
     text = s.getvalue()
     assert "\r" not in text and "\x1b" not in text
     rows = text.splitlines()
     assert rows[1].startswith("[1/2] Getting the model") and rows[2].startswith("[2/2] Making it")
-    assert 2 <= sum("30%" in r and "a: reading" in r for r in rows) <= 5
+    assert 2 <= sum("30%" in r and "a: reading" in r for r in rows) <= most
 
 
 def test_quiet_means_quiet():
@@ -183,7 +191,7 @@ def test_the_line_fits_the_window(width, monkeypatch):
     bar = ui.Steps(2, stream=s)
     bar.step("Comparing with the base pack", 10**9)
     bar.move(10**8 * 5, "model.layers.27.mlp.down_proj.weight: compressing")
-    time.sleep(0.03)
+    until(lambda: s.getvalue().count("\r") >= 4)
     bar.done()
     for part in s.getvalue().split("\r"):
         if "Comparing" in part and "\n" not in part:
@@ -215,7 +223,7 @@ def test_old_terminals_get_plain_letters(monkeypatch):
     bar = ui.Steps(1, stream=s)
     bar.step("Making it", 10)
     bar.move(5, "a")
-    time.sleep(0.02)
+    until(lambda: "50%" in s.getvalue())
     bar.done("ok")
     s.getvalue().replace("·", "").encode("ascii")
 
