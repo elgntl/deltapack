@@ -65,14 +65,17 @@ the CPU because every step is a single fp32 operation, which CPU and GPU round a
 added in numpy's order. Before its first use the GPU is compared with numpy on made-up weights,
 and it isn't used if a single bit differs. The
 [GPU check notebook](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/gpu_check.ipynb)
-compares whole files and times both. On Colab (Tesla T4, 2 CPU cores, 2026-12-24) all files were
+compares whole files and times both. On Colab (Tesla T4, 2 CPU cores, 2026-12-25) all files were
 the same:
 
 | Qwen2.5-0.5B | CPU | GPU |
 |---|---|---|
-| `base` | 22.7 s | 8.3 s |
-| `make`, Qwen2.5-0.5B → Instruct (a full retrain) | 163.9 s | 130.0 s |
-| `merge` of two retrained deltas at strengths 0.5 and 0.25 | 243.2 s | 217.1 s |
+| `base` | 26.1 s | 11.8 s |
+| `make`, Qwen2.5-0.5B → Instruct (a full retrain) | 159.0 s | 120.2 s |
+| `merge` of two retrained deltas at strengths 0.5 and 0.25 | 223.0 s | 198.9 s |
 
 A delta of a retrain and a merge gain less, because the GPU does only a part of their work:
 compressing, hashing and reading stay on the CPU.
+
+The abliterated 0.5B, loaded onto the T4 in 1.7 s, generates 34.7 tokens/s; the same model loaded
+by plain transformers 35.2 tokens/s.

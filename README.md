@@ -97,7 +97,7 @@ dp.get(base, delta, out="abliterated/")                             # model fold
 `load` (and `chat`) build the weights in memory, straight on the GPU when PyTorch sees
 one (`device="cpu"`, `"cuda"` or `"mps"` to choose), and write nothing to disk. The
 numbers are bit for bit the ones `get` writes. On CPU this loads the 0.5B example in 3 s
-instead of 7 s, and on Colab's T4 GPU in 2.5 s instead of 32 s. The
+instead of 7 s, and on Colab's T4 GPU in 1.7 s instead of 28 s. The
 [GPU check notebook](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/gpu_check.ipynb) measures it on yours.
 
 See [examples/quickstart.py](https://github.com/elgntl/deltapack/blob/main/examples/quickstart.py).
@@ -580,8 +580,8 @@ nothing.
   for that to pay off (from about 0.5 billion weights on 4 CPU cores). This needs a PyTorch with
   CUDA. `--device cuda` always uses the GPU, `--device cpu` never does; `DELTAPACK_DEVICE` does
   the same from Python. Compressing, reading and writing stay on the CPU, so a base pack gains
-  most: with Colab's T4 and its 2 CPU cores, 23 s become 8 s for a 0.5B model. A delta of a full
-  retrain takes 130 s instead of 164 s.
+  most: with Colab's T4 and its 2 CPU cores, 26 s become 12 s for a 0.5B model. A delta of a full
+  retrain takes 120 s instead of 159 s.
 - **The files don't depend on it:** any number of cores and any device give the same files, byte
   for byte. Before the GPU is used, it has to round exactly like the CPU in a short test. If it
   doesn't, or runs out of memory, the CPU does the work.
