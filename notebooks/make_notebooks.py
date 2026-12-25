@@ -459,7 +459,7 @@ deltapack uses a GPU to make packs (`base`, `make`, `merge`) and to run models (
 3. packs made on the GPU are the same files, byte for byte, and how much faster it is,
 4. `deltapack serve` switches between two models on the GPU and back without a trace,
 5. how long loading takes, against writing the model to disk first (the old way),
-6. how fast it generates.
+6. how fast it generates, next to the same model loaded by plain transformers.
 
 Use **Runtime → Change runtime type → T4 GPU**, then **Runtime → Run all**. It takes about
 ten minutes. The last cell prints a short report; please paste it into a GitHub issue or send
@@ -625,25 +625,35 @@ for _ in range(2):                   # the first run also warms up caches
     times["in memory"].append(time.time() - t); del m
     t = time.time(); d = tempfile.mkdtemp()
     hfout.export_folder(dp.open(base, delta, quiet=True), d + "/m")
-    m = transformers.AutoModelForCausalLM.from_pretrained(d + "/m", dtype=dtype).to(dev)
+    plain = transformers.AutoModelForCausalLM.from_pretrained(d + "/m", dtype=dtype).to(dev)
     if gpu: torch.cuda.synchronize()
-    times["via a folder on disk"].append(time.time() - t); shutil.rmtree(d); del m
+    times["via a folder on disk"].append(time.time() - t); shutil.rmtree(d)
     torch.cuda.empty_cache() if gpu else None
 for k, v in times.items():
     print(f"{k:22s} {min(v):6.1f} s")'''),
     code('''# @title 7 · Generation speed { display-mode: "form" }
+# Colab's machines differ a lot, so the same model loaded by plain transformers runs in turns with it.
 model, tok = dp.load(base, delta, device=dev)
 x = tok.apply_chat_template([{"role": "user", "content": "Tell me a long story about a robot."}],
                             add_generation_prompt=True, return_tensors="pt", return_dict=True).to(dev)
-model.generate(**x, max_new_tokens=8, do_sample=False, temperature=None, top_p=None, top_k=None)
-t = time.time()
-out = model.generate(**x, max_new_tokens=200, min_new_tokens=200, do_sample=False,
-                     temperature=None, top_p=None, top_k=None)
-if gpu: torch.cuda.synchronize()
-tps = (out.shape[1] - x["input_ids"].shape[1]) / (time.time() - t)
-print(f"{tps:.1f} tokens/s")'''),
+
+def speed(m, n):
+    """Tokens per second."""
+    t = time.time()
+    m.generate(**x, max_new_tokens=n, min_new_tokens=n, do_sample=False,
+               temperature=None, top_p=None, top_k=None)
+    if gpu: torch.cuda.synchronize()
+    return n / (time.time() - t)
+
+speed(model, 8); speed(plain, 8)     # warm up
+tps, plain_tps = (max(r) for r in zip(*[(speed(model, 100), speed(plain, 100)) for _ in range(3)]))
+print(f"{tps:.1f} tokens/s; plain transformers {plain_tps:.1f} tokens/s")'''),
     code('''# @title 8 · Report (copy this) { display-mode: "form" }
-report = [f"deltapack {dp.__version__}, torch {torch.__version__}, transformers {transformers.__version__}",
+import importlib.metadata, json
+made = json.loads(importlib.metadata.distribution("deltapack").read_text("direct_url.json") or "{}")
+made = made.get("vcs_info", {}).get("commit_id", "")[:7]      # if it was installed from GitHub
+report = [f"deltapack {dp.__version__}{made and f' ({made})'}, torch {torch.__version__}, "
+          f"transformers {transformers.__version__}",
           f"device: {gpu or 'CPU'} ({platform.processor() or platform.machine()})",
           f"models: {base_model} + {fine_tune}",
           *[f"model {k}: {v}" for k, v in results.items()],
@@ -651,7 +661,7 @@ report = [f"deltapack {dp.__version__}, torch {torch.__version__}, transformers 
           *[f"packs {k}: {v}" for k, v in packs.items()],
           *[f"switch {k}: {v}" for k, v in swap.items()],
           *[f"load {k}: {min(v):.1f} s" for k, v in times.items()],
-          f"generate: {tps:.1f} tokens/s"]
+          f"generate: {tps:.1f} tokens/s, plain transformers {plain_tps:.1f} tokens/s"]
 print("\\n".join(report))'''),
 ]
 

@@ -22,12 +22,9 @@ _TORCH = {"F16": "float16", "BF16": "bfloat16", "F32": "float32", "F64": "float6
           "BOOL": "bool"}
 
 
-def _raw(torch, view, name, e, device):
-    dt = e["dtype"]
-    if dt == "BF16":     # NumPy has no bfloat16: move the bits, then reinterpret
-        u = np.frombuffer(view.raw(name), "<u2").reshape(e["shape"]).copy()
-        return torch.from_numpy(u.view(np.int16)).to(device).view(torch.bfloat16)
-    arr = np.frombuffer(view.raw(name), st._NP[dt]).reshape(e["shape"]).copy()
+def _raw(torch, arr, e, device):
+    if e["dtype"] == "BF16":     # NumPy has no bfloat16: move the bits, then reinterpret
+        return torch.from_numpy(arr.view(np.int16)).to(device).view(torch.bfloat16)
     return torch.from_numpy(arr).to(device)
 
 
@@ -125,55 +122,107 @@ def _delta(torch, layers, shape, device):
     return tot
 
 
-def tensor(view, name, device="cpu", dtype=None):
-    """One tensor as torch: float weights in `dtype` (default: fp16 for 4-bit
-    tensors, the stored dtype for raw ones); non-float raw tensors as stored."""
+def _read(view, name, cpu: bool):
+    """What _build needs of a tensor, checked: an array for a raw one, else (codes, scales,
+    layers), with the codes packed as stored (bytes) if the device can unpack them."""
+    e = view.tensors[name]
+    if e["kind"] == "raw":
+        dt = "<u2" if e["dtype"] == "BF16" else st._NP[e["dtype"]]
+        return np.frombuffer(view.raw(name), dt).reshape(e["shape"]).copy()
+    if e["kind"].startswith("q4g") and not cpu:
+        packed = _packed4(view, name)
+        if packed is not None:
+            return packed
+    q, s = view.q8g(name) if e["kind"] == "q8g" else view.q4g(name)
+    q = np.ascontiguousarray(q)
+    return (q if q.flags.writeable else q.copy(), np.array(s, "<f2"),
+            view.layers(name) if e["kind"].startswith("q4g+") else [])
+
+
+def _single(torch):
+    """PyTorch must not split the math of this thread any further (see state_dict)."""
+    if torch.get_num_threads() > 1:                  # each thread has a setting of its own
+        torch.set_num_threads(1)
+
+
+def _dequantize(torch, codes, scales, shape, group, dtype):
+    """On the CPU, on several cores. The same numbers as the lines at the end of _build."""
+    m, k = shape
+    codes, scales = codes.reshape(m, k), scales.reshape(m, k // group)
+    out = torch.empty((m, k), dtype=dtype or torch.float16)
+
+    def part(p):
+        _single(torch)
+        q = torch.from_numpy(codes[p]).reshape(-1, k // group, group).float()
+        out[p] = (q * torch.from_numpy(scales[p]).float()[..., None]).reshape(-1, k).half()
+    Q.each(part, Q.pieces(shape))
+    return out
+
+
+def _build(view, name, read, device, dtype, split=False):
+    """The tensor on the device, from what _read returned. split: with deltapack's threads
+    instead of PyTorch's."""
     import torch
     e = view.tensors[name]
     if e["kind"] == "raw":
-        t = _raw(torch, view, name, e, device)
+        t = _raw(torch, read, e, device)
         if dtype is not None and e["dtype"] in st.FLOAT_DTYPES:
             t = t.to(dtype)
         return t
     m, k = Q.mat(e["shape"])
-    packed = (_packed4(view, name) if e["kind"].startswith("q4g")
-              and torch.device(device).type != "cpu" else None)
-    if packed is not None:
-        codes, scales, layers = packed
-        g = view.group
+    g = Q.Q8_GROUP if e["kind"] == "q8g" else view.group
+    codes, scales, layers = read
+    if split and not layers and isinstance(codes, np.ndarray):
+        return _dequantize(torch, codes, scales, (m, k), g, dtype).reshape(e["shape"])
+    if isinstance(codes, np.ndarray):
+        qt, stt = torch.from_numpy(codes).to(device), torch.from_numpy(scales).to(device)
+    else:
         qt = _unpack4(torch, codes, (m, k), device)
         stt = _upload(torch, scales, "<f2", device)
-    else:
-        if e["kind"] == "q8g":
-            q, s = view.q8g(name)
-            g = Q.Q8_GROUP
-        else:
-            q, s = view.q4g(name)
-            g = view.group
-        q = np.ascontiguousarray(q)
-        qt = torch.from_numpy(q if q.flags.writeable else q.copy()).to(device)
-        stt = torch.from_numpy(np.array(s, "<f2")).to(device)
     qt = qt.reshape(m, k // g, g)
     stt = stt.reshape(m, k // g)
     w = (qt.float() * stt.float()[..., None]).reshape(m, k).half()
     if e["kind"].startswith("q4g+"):
-        if packed is None:
-            layers = view.layers(name)
         d = _delta(torch, layers, (m, k), device)
         w = (w.float() + d).half()
     w = w.reshape(e["shape"])
     return w if dtype is None else w.to(dtype)
 
 
+def _on_cpu(device) -> bool:
+    return str(device).split(":")[0] == "cpu"
+
+
+def tensor(view, name, device="cpu", dtype=None):
+    """One tensor as torch: float weights in `dtype` (default: fp16 for 4-bit
+    tensors, the stored dtype for raw ones); non-float raw tensors as stored."""
+    return _build(view, name, _read(view, name, _on_cpu(device)), device, dtype)
+
+
 def state_dict(view, device="cpu", dtype=None, progress=None) -> dict:
-    """All tensors of `view` as {name: torch.Tensor} on `device`."""
-    cpu = str(device).split(":")[0] == "cpu"
+    """All tensors of `view` as {name: torch.Tensor} on `device`.
+
+    Several threads read. On the CPU they also do the math; a card gets it from this thread
+    alone. PyTorch must not split the math of these threads any further: the threads it starts
+    for each of them would stay, and the model would then run at half the speed."""
+    import torch
+    cpu, threads = _on_cpu(device), torch.get_num_threads()
+
+    def build(n, read):
+        return _build(view, n, read, device, dtype, split=cpu)
 
     def one(n, _):
+        _single(torch)
         on_device = not cpu and view.tensors[n]["kind"].startswith("q4g")
         if isinstance(view, P.Pack) and not on_device and view.digest(n) != view.tensors[n]["sha256"]:
             raise P.IntegrityError(f"tensor {n}: hash mismatch")
-        return tensor(view, n, device, dtype)
+        read = _read(view, n, cpu)
+        return build(n, read) if cpu else read
 
-    return P.for_each(sorted(view.tensors), one, {}, progress, "Loading the weights",
-                      P._sizes(view.tensors, tensors=view.tensors), cost=16, alone=not cpu)
+    torch.set_num_threads(1)
+    try:
+        return P.for_each(sorted(view.tensors), one, {}, progress, "Loading the weights",
+                          P._sizes(view.tensors, tensors=view.tensors), cost=16,
+                          then=(lambda n, t: t) if cpu else build)
+    finally:
+        torch.set_num_threads(threads)               # of this thread, and of new ones

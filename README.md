@@ -579,7 +579,9 @@ nothing.
 - **NVIDIA GPU:** `base`, `make` and `merge` do their math on it when the model is large enough
   for that to pay off (from about 0.5 billion weights on 4 CPU cores). This needs a PyTorch with
   CUDA. `--device cuda` always uses the GPU, `--device cpu` never does; `DELTAPACK_DEVICE` does
-  the same from Python. Compressing, reading and writing stay on the CPU.
+  the same from Python. Compressing, reading and writing stay on the CPU, so a base pack gains
+  most: with Colab's T4 and its 2 CPU cores, 23 s become 8 s for a 0.5B model. A delta of a full
+  retrain takes 130 s instead of 164 s.
 - **The files don't depend on it:** any number of cores and any device give the same files, byte
   for byte. Before the GPU is used, it has to round exactly like the CPU in a short test. If it
   doesn't, or runs out of memory, the CPU does the work.
@@ -594,6 +596,7 @@ On 4 CPU cores, without a GPU:
 | Delta: retrained completely (135M) | 70 s | 10 s |
 | Merge of two retrained deltas (135M) | 62 s | 14 s |
 | Rebuild a retrained model with `get` (135M) | 4.6 s | 1.8 s |
+| Load a retrained model in Python (135M, without PyTorch's start) | 2.8 s | 1.2 s |
 | Delta: abliterated, from its `Q4_K_M` GGUF file (0.5B) | 54 s | 27 s |
 | GGUF export, `q6_k` (0.5B) | 16 s | 8 s |
 | A `Q4_K_M` GGUF file as safetensors with `from-gguf` (0.5B) | 38 s | 24 s |

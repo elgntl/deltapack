@@ -15,6 +15,7 @@ without the model files, which are mapped from the disk.
 | `merge` of two low-rank deltas, 0.5B | 4.4 s | 4.2 s | 0.3 GB |
 | `merge` of two retrained deltas at strengths 0.5 and 0.3, 135M | 62 s | 14 s | 0.7 GB |
 | `get` of the retrained 135M | 4.6 s | 1.8 s | 0.2 GB |
+| `load` of the same: its weights as PyTorch tensors | 2.8 s | 1.2 s | |
 | `gguf` of the same (f16) | 10.4 s | 6.4 s | 0.2 GB |
 | `gguf` of the abliterated 0.5B, `q6_k` | 16.0 s | 7.8 s | 0.7 GB |
 | `from-gguf` of the abliterated 0.5B, `Q4_K_M` | 37.7 s | 23.8 s | 1.1 GB |
@@ -64,4 +65,14 @@ the CPU because every step is a single fp32 operation, which CPU and GPU round a
 added in numpy's order. Before its first use the GPU is compared with numpy on made-up weights,
 and it isn't used if a single bit differs. The
 [GPU check notebook](https://colab.research.google.com/github/elgntl/deltapack/blob/main/notebooks/gpu_check.ipynb)
-compares whole files and times both.
+compares whole files and times both. On Colab (Tesla T4, 2 CPU cores, 2026-12-24) all files were
+the same:
+
+| Qwen2.5-0.5B | CPU | GPU |
+|---|---|---|
+| `base` | 22.7 s | 8.3 s |
+| `make`, Qwen2.5-0.5B → Instruct (a full retrain) | 163.9 s | 130.0 s |
+| `merge` of two retrained deltas at strengths 0.5 and 0.25 | 243.2 s | 217.1 s |
+
+A delta of a retrain and a merge gain less, because the GPU does only a part of their work:
+compressing, hashing and reading stay on the CPU.

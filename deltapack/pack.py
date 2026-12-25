@@ -280,10 +280,10 @@ def _sizes(names, model=None, tensors=None) -> dict:
 
 
 def for_each(names, fn, write, progress=None, title: str = "", sizes: dict | None = None,
-             cost: float = 8, alone: bool = False) -> dict:
+             cost: float = 8, then=lambda name, r: r) -> dict:
     """{name: fn(name, entries)}, several tensors at a time. What fn puts into `entries` goes
     into `write`, in the order of the names. cost: bytes that fn needs for each weight.
-    alone: one tensor after the other, in this thread."""
+    then(name, what fn returned): makes the result of it, in this thread and in order."""
     names = list(names)
     sizes = sizes or dict.fromkeys(names, 1)
     track, out = Track(progress, title, {n: sizes[n] for n in names}), {}
@@ -294,15 +294,12 @@ def for_each(names, fn, write, progress=None, title: str = "", sizes: dict | Non
             return name, fn(name, new), new
 
     def put(r):
-        name, out[name], new = r
+        name, result, new = r
+        out[name] = then(name, result)
         for k, v in new.items():
             write[k] = v
 
-    if alone:
-        for n in names:
-            put(one(n))
-    else:
-        in_order(one, names, put, cost=lambda n: int(cost * sizes[n]))
+    in_order(one, names, put, cost=lambda n: int(cost * sizes[n]))
     return out
 
 
