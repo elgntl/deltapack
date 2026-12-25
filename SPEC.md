@@ -1,8 +1,9 @@
 # deltapack — Specification v1
 
-The optional [adaptive encoding extension](#11-adaptive-encoding-extension-06) is specified in §11.
+The optional [adaptive encoding extension](#11-adaptive-encoding-extension-06) is specified in §11,
+and layers with [finer codes](#12-finer-layers-and-auto-v3-011) in §12.
 
-Status: draft v1.16 (2026-12-24): xz and zlib settings by kind of stream (§3.3; no format change). v1.15: GGUF files as fine-tunes (§4.5.1, informative; no format change). v1.14: merges round so that every delta's change arrives at its strength, and keep low-rank changes exact next to a few new codes (§4.6; no format change). v1.13: `grid4` encoders with the original weights round so that small changes arrive in full (§3.2; no format change). v1.12: `copy` for a table that is stored twice, and xz streams with several blocks (§3.3). v1.11: changed model files as patches (§4.4). v1.10: adaptive encoding (§11); merging copies tensors one delta changes and adds sparse layers exactly (§4.6). v1.9: `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
+Status: draft v1.17 (2026-12-25): layers with finer codes, and the auto-v3 encoder (§12). v1.16: xz and zlib settings by kind of stream (§3.3; no format change). v1.15: GGUF files as fine-tunes (§4.5.1, informative; no format change). v1.14: merges round so that every delta's change arrives at its strength, and keep low-rank changes exact next to a few new codes (§4.6; no format change). v1.13: `grid4` encoders with the original weights round so that small changes arrive in full (§3.2; no format change). v1.12: `copy` for a table that is stored twice, and xz streams with several blocks (§3.3). v1.11: changed model files as patches (§4.4). v1.10: adaptive encoding (§11); merging copies tensors one delta changes and adds sparse layers exactly (§4.6). v1.9: `source_weights_sha256` and standalone checks of whole tensors (§4); 8-bit zero groups escape (§3.2.1); pick-base estimates capped updates as grid4 (§3.5); lookup with packs that share a root (§4.7); the server after a failed swap, and stop strings while streaming (§6). v1.8: pack names and lookup, card fields (§4.7); strength per request, chat page and stop on disconnect in the server (§6). v1.7: 8-bit output layer `q8g` and its delta `grid8` (§3.1.1, §3.2.1); strength and merge (§4.6); Hub card tags for search (§4.7); more GGUF architectures and Q6_K merges (§4.5); the server (§6). v1.6: scale search and group 32 for base packs (§3.1), escapes beyond ±9 and in shrunken tensors (§3.2); GGUF export (§4.5, informative; merged tensors as Q8_0). v1.5: packs carry model files (§4.4). v1.4: delta chains and stacked layers (§4.3, §6). v1.3: conv kernels via the matrix view (§3.1), lazy apply (§6). v1.2 added §3.4 delta methods, §3.5 base picker, calibration, lzma, signatures, fingerprint, gate, PEFT export, runtime. Supersedes the v0 concept note.
 
 ## 1. What it is
 
@@ -225,7 +226,7 @@ estimated in v0, and is deferred.
 
 Other tensor kinds: `raw` (original dtype bytes, used for norms, new tokens,
 shape mismatches); `same` (identical to base, no payload); `lowrank` and
-`sign1` (§3.4).
+`sign1` (§3.4); `fine` (§12).
 
 **`copy` (v1.12, deltapack 0.7.1).** Models with tied weights use one table as both the input
 embedding and the output layer. Some training tools save a fine-tune of such a model with both,
@@ -719,3 +720,80 @@ MBP1 and MDP1 retain the v1.9 envelope. Existing kinds retain their previous sem
 Decode a zero FP32 matrix for sparse or the FP32 product of the two factors for hybrid. Add each correction in FP32 at its indexed position. Accumulate layers in order as in §4.3 and round the resulting weights to FP16 once. Baked tensors use `q4g+sparse`, `q4g+lowrank+sparse` or `q4g+stack`.
 
 [Conformance vectors](tests/test_adaptive.py) cover ordering, nibble layout, both precisions, stacking and payload mutation. The [encoder guide](docs/adaptive.md) describes the optional allocation algorithm and collection manifest. The manifest is a local inventory. Each referenced pack retains its own verification requirements.
+
+## 12. Finer layers and auto-v3 (0.11)
+
+### 12.1 The `fine` kind
+
+A `fine` entry holds a tensor of the same shape as the parent's, with finer codes than the
+parent's. It has `shape`, `grid`, `wide`, `streams`, `payload_sha256` and `sha256_out`. The
+result is always a plain `q8g` tensor (§3.1.1), also when the parent is `q4g`, so every rule for
+`q8g` tensors applies to it: digest, further deltas, export.
+
+The base pack's group size must be a multiple of 32, and so must the matrix's columns. `q` and
+`s` are the parent's codes and scales, without any unmerged layers (as `grid4`), and with each
+scale repeated for its groups of 32. `j` is the stored matrix of differences:
+
+| Parent | `grid` | Code | Scale |
+|---|---|---|---|
+| `q4g`, `q4g+…` | t ∈ 1, 2, 4, 8, 16: so many times finer | `clamp(t·q + j, −127, 127)` | `fp16(fp32(s) / t)` |
+| `q8g` | k ∈ 1, 2, 4, 8, 16, 32: so many steps at once | `clamp(q + k·j, −127, 127)` | `s` |
+
+`j` is stored row by row in two streams, each compressed as in §3.3:
+
+- `codes`: if `wide` is false, two differences in a byte, the first in the low 4 bits, each as a
+  4-bit two's complement number; an odd number of them ends with a zero. If `wide` is true, one
+  signed byte for each. The least value (−8 or −128) says that the difference is in `far`.
+- `far`: those differences, little-endian int16, in order.
+
+A reader must refuse a `grid` that isn't in the table, streams that don't have exactly the
+implied lengths, and a parent that is `raw` or has another shape. Versions before 0.11 refuse the
+kind as unknown. [Conformance vectors](tests/test_fine.py) cover both parents and both widths.
+
+Merging (§4.6) adds deltas up on the finest grid that one of them has on a tensor, or on t = 16 if
+others than `fine` ones change it too, or not at strength 1; on a coarser one where codes would go
+beyond ±127 and that costs more than it brings.
+
+### 12.2 The auto-v3 encoder (informative)
+
+`auto-v3` stores what changed little as `auto` does: `same` for equal tensors, `lowrank` where
+that reaches the energy target with at most 1 bit per weight. The other layers become `fine`. If
+there are none, the model isn't run. The question for these layers is how many bits each weight
+gets. The answer is one formula for the whole model. For every weight, the encoder stores the
+difference `j` with the least
+
+    importance · error² + price · bits(j)
+
+among the two whole numbers around the exact one, and 0.
+
+**Importance.** Rounding changes the scores after a token by some `v`, and the KL to the fine-tune
+by about `½ · vᵀ(diag(p) − p·pᵀ)v`. The fine-tune writes 128 texts of 96 tokens, starting from
+where a user's message would start in its chat format, so no data is needed. For each token, a
+random vector `u` with `E[u·uᵀ] = diag(p) − p·pᵀ` goes backwards through the model. With `x` the
+input of a layer and `g` what arrives at its output, the KL of an error `E` in the layer is about
+`½ · mean (gᵀEx)²`. Of this, the encoder keeps the sums over the rows and over the columns of each
+layer: an error at (r, c) costs `rows[r] · cols[c] / total` per square. Other texts use other rows
+and columns, so 30% of the importance is spread evenly, and 80% over the words of a word table.
+
+**Price.** One price for a bit in all layers divides the bytes between the layers, and between the
+weights of each, such that no byte would do more good elsewhere. By default a bit for every weight
+has to be worth a KL of 0.08, and the price is lowered or raised if the result would otherwise be
+worse or larger than `auto`'s. `--target-size` and `--max-kl` choose the price instead; for
+`--max-kl` the finished delta is run on 32 further texts.
+
+**Grid.** Each layer gets the `grid` with the least cost, found on a sample of its rows. `bits(j)`
+comes from how often each difference is used, and is brought into line with the choice a few times.
+
+**The change arrives in full.** 0 takes the fewest bits, and it keeps the parent's value. This
+takes a part of every change away, always in the same direction. Rounding errors largely cancel
+out in a layer's output, this doesn't. The encoder therefore aims a little further than the
+fine-tune went, by so much that on average the whole change arrives.
+
+**Errors that cancel out.** A layer adds up its columns, and inputs often move together. The
+encoder goes through the columns and lets the later ones take back what rounding the earlier ones
+did to the output (as GPTQ does), using how the inputs went together on the same texts, at half
+strength. Layers with more than two inputs per output are left out: there it takes the most time
+and memory, and brings little.
+
+All of this only affects how `j` is chosen. Results of the measurement differ slightly between
+computers, so unlike the other methods, `auto-v3` doesn't give the same file everywhere.

@@ -36,7 +36,8 @@ METHODS = ("grid4", "lowrank", "sign1", "auto")
 LOWRANK_PREFERENCE = 8.0
 UNMERGED = ("lowrank", "sign1", *X.RESIDUAL)
 ADVANCED = ("auto-v2", "full", *X.RESIDUAL, *X.INDEXED)
-PACK_METHODS = METHODS + ADVANCED
+MEASURED = "auto-v3"                  # autov3.py: runs the fine-tune to see what matters in it
+PACK_METHODS = (*METHODS, "auto-v2", MEASURED, *ADVANCED[1:])
 
 
 @dataclass

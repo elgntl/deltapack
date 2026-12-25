@@ -34,7 +34,8 @@ def _method_opts(p):
 
 
 def _advanced(parser):
-    g = parser.add_argument_group("adaptive encoding (enables auto-v2)")
+    g = parser.add_argument_group("limits (enable auto-v2; --target-size and --max-kl also go with "
+                                  "--method auto-v3)")
     g.add_argument("--target-size", help="hard file limit including metadata, e.g. 50MB or 48MiB")
     g.add_argument("--optimize", choices=("size", "quality"),
                    help="default quality with a byte limit, otherwise size")
@@ -130,7 +131,10 @@ def _simple_commands(sub):
                         "elsewhere. grid4: always new 4-bit codes (larger, needs nothing "
                         "else). auto-v2: also tries changed rows, blocks and single "
                         "weights, and the limits below (slower; opens in deltapack 0.6 "
-                        "or later). The others force one kind.")
+                        "or later). auto-v3: runs the fine-tune to measure where "
+                        "precision counts, for models that changed a lot: mostly smaller "
+                        "and much closer (needs PyTorch, takes minutes; opens in deltapack "
+                        "0.11 or later). The others force one kind.")
     m.add_argument("--base-weights", metavar="MODEL",
                    help="original weights of the model the delta goes on. Found "
                         "automatically when the base was made from a Hugging Face name.")

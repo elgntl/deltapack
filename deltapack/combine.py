@@ -20,6 +20,7 @@ import time
 
 import numpy as np
 
+from . import fine
 from . import gpu
 from . import methods as M
 from . import pack as P
@@ -357,6 +358,21 @@ def _merge_tensor(name, parent, views, strengths, g, entries, codec, lost) -> di
             entries[f"{name}::{k}"] = P._u8(b)
         return {"kind": "grid8", "shape": list(pe["shape"]), "payload_sha256": P._stream_hash(streams),
                 "sha256_out": Q.digest_q8g(pe["shape"], q, s)}
+    if (pe["kind"].startswith("q4g") and g % Q.Q8_GROUP == 0
+            and any(views[i].tensors[name]["kind"] == "q8g" for i in changed)):
+        # One of them is on a finer grid (auto-v3), and so is the sum: on the finest of theirs, or
+        # on the finest there is if they have others.
+        q, s = parent.q4g(name)
+        same = all(kinds[i] == fine.KIND and strengths[i] == 1.0 for i in changed)
+        grid = max(int(views[i].dtensors[name]["grid"]) for i in changed) if same else fine.TIMES[-1]
+        j, grid = fine.exact(w, q, s, g, grid)
+        streams, more = fine.pack(j, codec)
+        for k, b in streams.items():
+            entries[f"{name}::{k}"] = P._u8(b)
+        e = {"kind": fine.KIND, "shape": list(pe["shape"]), "grid": grid, **more,
+             "streams": sorted(streams), "payload_sha256": P._stream_hash(streams)}
+        e["sha256_out"] = Q.digest_q8g(pe["shape"], *fine.decode(q, s, g, False, e, streams))
+        return e
     if pe["kind"].startswith("q4g"):
         qB, sB = parent.q4g(name)
         plan = Q.grid_plan(sB, w, g, qB=qB)

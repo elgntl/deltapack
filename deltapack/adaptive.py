@@ -512,23 +512,21 @@ def _evaluate(parent, path, model_dir, text):
             applied.d.close()
 
 
-def _kl(applied, folder, inputs):
-    """Mean KL per scored token. The first token of a prompt isn't scored: with no text
-    before it, any 4-bit copy is far off there (about 9 nats against 0.1 for the others on
-    Qwen2.5-0.5B), so a short prompt's mean would be mostly that one token."""
+def _kl(applied, folder, inputs, start=1):
+    """Mean KL per scored token, from `start` on. The first token of a prompt isn't scored: with
+    no text before it, any 4-bit copy is far off there (about 9 nats against 0.1 for the others
+    on Qwen2.5-0.5B), so a short prompt's mean would be mostly that one token."""
     import torch
-    from transformers import AutoModelForCausalLM
-    tokens = sum(x.numel() - 1 for x in inputs)
-    # torch_dtype also works with Transformers 4.x, before the dtype rename.
-    model = AutoModelForCausalLM.from_pretrained(folder, local_files_only=True,
-                                                 use_safetensors=True, torch_dtype=torch.float32).eval()
+    from .matter import open_model
+    tokens = sum(x.numel() - start for x in inputs)
+    model = open_model(folder, torch.float32)
     params = model.state_dict(keep_vars=True)
     covered = set()
     with torch.no_grad():
         # Spool logits so a large vocabulary doesn't multiply memory by prompt count.
         with tempfile.TemporaryFile() as refs:
             for x in inputs:
-                np.save(refs, model(x).logits[0, 1:].double().log_softmax(-1).numpy())
+                np.save(refs, model(x).logits[0, start:].double().log_softmax(-1).numpy())
             refs.seek(0)
             from .torch_backend import tensor
             for n in applied.tensors:
@@ -542,7 +540,7 @@ def _kl(applied, folder, inputs):
             total = 0.
             for x in inputs:
                 ref = torch.from_numpy(np.load(refs, allow_pickle=False)).double()
-                actual = model(x).logits[0, 1:].double().log_softmax(-1)
+                actual = model(x).logits[0, start:].double().log_softmax(-1)
                 total += float((ref.exp() * (ref - actual)).sum())
     value = total / tokens
     if not math.isfinite(value):

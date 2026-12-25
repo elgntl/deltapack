@@ -302,7 +302,7 @@ def _numbers(err: str) -> list[tuple[int, int]]:
 
 
 @pytest.mark.parametrize("how", ["lora", "grid4", "no weights", "weights changed",
-                                 "auto-v2", "max_error", "max_kl", "full"])
+                                 "auto-v2", "auto-v3", "max_error", "max_kl", "full"])
 def test_the_steps_add_up_whatever_make_finds(tmp_path, pair, capfd, monkeypatch, how):
     """The first line already says how many there will be."""
     from test_lora import _adapter
@@ -317,7 +317,7 @@ def test_the_steps_add_up_whatever_make_finds(tmp_path, pair, capfd, monkeypatch
         kw["method"] = "grid4"
     elif how == "weights changed":
         monkeypatch.setattr(dp.api, "_parent_weights", lambda parent: pair[1])
-    elif how in ("auto-v2", "full"):
+    elif how in ("auto-v2", "auto-v3", "full"):
         kw.update(method=how, base_weights=base)
     elif how == "max_error":
         kw.update(max_error=0.5)

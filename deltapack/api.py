@@ -103,13 +103,19 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
     "auto-v2" also tries indexed, sparse, hybrid and independent encodings.
     target_size is a hard byte cap (also accepts MB or MiB). max_error limits
     per-tensor relative RMS error. max_kl measures the assembled causal LM on
-    eval_text or built-in prompts. Supplying controls enables auto-v2."""
+    eval_text or built-in prompts. Supplying controls enables auto-v2.
+
+    "auto-v3" runs the fine-tune (it needs PyTorch and transformers) on texts it writes
+    itself, measures how much each layer, row and column matters for its answers, and
+    spends the bytes there: smaller deltas that are closer to a model that changed a lot.
+    It takes target_size and max_kl, too."""
+    measured = method == M.MEASURED
     adaptive = method in M.ADVANCED or any(v is not None for v in (target_size, max_kl, optimize,
                                                                     max_error))
-    steps = (5 if adaptive                                     # it checks every tensor at the end
+    steps = (9 if measured else 5 if adaptive                  # it checks every tensor at the end
              else 3 if method == "grid4" and base_weights is None else 4)  # nothing to compare with
-    if max_kl is not None:                                     # PyTorch, and a folder to run
-        steps += 2 if GI.is_gguf(finetune) else 1
+    steps += max_kl is not None                                # the finished delta is run
+    steps += (measured or max_kl is not None) and GI.is_gguf(finetune)     # from a folder
     with Steps(steps, quiet) as go:
         go.step("Getting the models", still=True)
         return _make(go, base, finetune, out, on, method, base_weights, opt, quiet, calib,
@@ -132,7 +138,7 @@ def _make(go, base, finetune, out, on, method, base_weights, opt, quiet, calib, 
         from .tlm import load_hessians
         controls.update(hess=load_hessians(calib), calib_path=calib)
     if not gg and lora.is_adapter(ft):
-        if method in M.ADVANCED or any(v is not None for v in controls.values()):
+        if method in (*M.ADVANCED, M.MEASURED) or any(v is not None for v in controls.values()):
             raise ValueError("adaptive encoding needs a full checkpoint. Merge the LoRA first")
         with builtins.open(os.path.join(ft, "adapter_config.json")) as f:
             cfg = json.load(f)
@@ -158,7 +164,7 @@ def _make(go, base, finetune, out, on, method, base_weights, opt, quiet, calib, 
         say("note: original base weights not found, so using grid4 (pass --base-weights "
             "for smaller deltas)", quiet)
         method = "grid4"
-    elif method == "auto-v2" and not bw:
+    elif method in ("auto-v2", M.MEASURED) and not bw:
         say("note: original base weights not found, so small changes may be rounded away "
             "(pass --base-weights for smaller, closer deltas)", quiet)
     if gg and not bw:
@@ -174,7 +180,7 @@ def _make(go, base, finetune, out, on, method, base_weights, opt, quiet, calib, 
         if not gg:
             return ft
         m = GI.on_pack(gg, parent, weights, opt, log)
-        if max_kl is None:
+        if max_kl is None and method != M.MEASURED:
             return m
         from .hfout import export_folder             # it is run, so it has to be a folder
         tmp = tmp or tempfile.mkdtemp(prefix=".deltapack-", dir=os.path.dirname(os.path.abspath(out)))
@@ -199,11 +205,11 @@ def _encode(go, parent, model, out, finetune, method, bw_path, found, opt, quiet
         meta = P.pack_delta(parent, ft, out, target_id=_ref(finetune), parent_id=P._label(parent),
                             method=method, base_weights=bw_path, opt=opt, progress=go, **controls)
     except P.SourceMismatch:
-        if not (found and method in ("auto", "auto-v2")):
+        if not (found and method in ("auto", "auto-v2", M.MEASURED)):
             raise
         # Found by name, not given: the model there changed since the base pack was
         # made (a new upload, a replaced folder). grid4 needs no original weights.
-        fallback = "grid4" if method == "auto" else "auto-v2"
+        fallback = "grid4" if method == "auto" else method
         say(f"note: {found} has changed since the pack this delta goes on was made, so "
             f"using {fallback} without source weights (pass the original weights with "
             "--base-weights for smaller deltas)",

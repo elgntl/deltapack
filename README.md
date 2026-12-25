@@ -236,6 +236,36 @@ On Qwen2.5-0.5B-Instruct, the abliterated delta (411 KB) merged with a Python Lo
 (17.7 MB) gives one 18.1 MB delta that answers the exam question and writes the code. At
 strength 0.5 the abliterated delta no longer refuses but still warns.
 
+## Models that changed a lot
+
+*New in 0.11.*
+
+A fine-tune that was trained in full changes every weight, and then its delta is large. For those
+there is `auto-v3`. It lets the fine-tune write some texts, measures which layers, rows and columns
+matter for its answers, and spends the bytes there:
+
+```bash
+deltapack make base.mbp ./fine-tune --method auto-v3
+```
+
+| Fine-tune | 4-bit copy | `auto` (default) | `auto-v3` |
+|---|---|---|---|
+| SmolLM2-135M-Instruct | 93.4 MB, KL 0.208 | 46.4 MB, KL 0.221 | **31.3 MB, KL 0.041** |
+| Qwen2.5-0.5B-Instruct | 357.7 MB, KL 0.120 | 178.9 MB, KL 0.121 | **88.8 MB, KL 0.033** |
+| QwQ-0.5B-Distilled-SFT | 362.0 MB, KL 0.202 | 85.2 MB, KL 0.210 | **62.8 MB, KL 0.060** |
+| SmolLM2-FT1 | 94.8 MB, KL 0.288 | 16.0 MB, KL 0.274 | **16.0 MB, KL 0.049** |
+
+KL is the distance from the original fine-tune's word probabilities; 0 is identical.
+
+- **It takes longer:** 2 to 6 minutes for these on 4 CPU cores, and 7 to 9 GB of memory. It needs
+  `deltapack[torch]` and a text model that Transformers can run.
+- **Small edits** such as LoRA or abliteration gain nothing. `auto-v3` stores them just like `auto`.
+- **To open the delta**, deltapack 0.11 or later is enough, without PyTorch. Its layers are 8-bit,
+  so a GGUF file made from it is larger.
+- `--target-size` and `--max-kl` work with it, too.
+
+[How it works, and how the rules were chosen](https://github.com/elgntl/deltapack/blob/main/docs/auto-v3.md)
+
 ## Size and quality limits
 
 *New in 0.6.*
@@ -255,7 +285,7 @@ deltapack make base.mbp ./fine-tune --max-kl 0.2 --eval-text prompts.txt
   limit of 0.2 keeps that delta, 0.1 gives a 179 MB one, and 0.02 stops with a message.
   It needs `deltapack[torch]` and memory for the full model.
 
-Both use the new `auto-v2` method. It helps most when a fine-tune adds a few tokens to the
+Both use the `auto-v2` method, unless you add `--method auto-v3`. It helps most when a fine-tune adds a few tokens to the
 vocabulary (3.4 KB instead of 2.2 MB in our test) or changes a few rows or weights. On
 ordinary fine-tunes it gives the same size as `auto` and takes longer, so `auto` stays the
 default. Deltas that use its new kinds need deltapack 0.6 or later to open; `deltapack get` turns
@@ -530,6 +560,7 @@ to choose:
 |---|---|---|
 | `auto` (default) | a small low-rank update where the change fits one, new 4-bit codes elsewhere | always, unless you have a reason |
 | `auto-v2` | also tries added or changed rows, single weights, and low-rank plus single weights | you set a size or quality limit, or added a few tokens (needs 0.6 to open) |
+| `auto-v3` | as `auto`, and finer codes where they matter for the model's answers | the fine-tune changed a lot ([more](#models-that-changed-a-lot); needs 0.11 to open) |
 | `grid4` | new 4-bit codes on the base's grid; the result is a plain 4-bit model | the original base weights are not available |
 | `lowrank` | low-rank factors only (like a LoRA) | you want to serve it as an adapter (`export-lora`) |
 | `sign1` | 1-bit signs | experiments |
@@ -556,6 +587,7 @@ These commands are for measuring, tuning and serving:
 The file format and every numeric definition are in [SPEC.md](https://github.com/elgntl/deltapack/blob/main/SPEC.md). Evaluation
 details:
 - [Ten random fine-tunes](https://github.com/elgntl/deltapack/blob/main/docs/real-finetunes.md)
+- [auto-v3](https://github.com/elgntl/deltapack/blob/main/docs/auto-v3.md)
 - [0.5B results](https://github.com/elgntl/deltapack/blob/main/docs/eval-results.md)
 - [7B, image and chain results](https://github.com/elgntl/deltapack/blob/main/docs/eval3-results.md)
 
@@ -565,7 +597,7 @@ deltapack looks at the computer first and uses what is there. Every command star
 that says what it found, numbers its steps, and shows a bar that keeps moving:
 
 ```
-deltapack 0.10.0 · 4 CPU cores · 16 GB memory (15 GB free) · no CUDA graphics card
+deltapack 0.11.0 · 4 CPU cores · 16 GB memory (15 GB free) · no CUDA graphics card
 [1/4] Getting the models
 [2/4] Checking the original weights: 0.5 s
 [3/4] Comparing and compressing  ━━━━━━━━━━━━━━━━━───────  75%, 0:02, 0:01 left, 158 million weights/s

@@ -10,6 +10,7 @@ import time
 import numpy as np
 
 from . import files as F
+from . import fine
 from . import gpu
 from . import methods as M
 from . import quant as Q
@@ -501,25 +502,48 @@ def open_chain(base, *deltas):
 
 # --------------------------------------------------------------- delta pack
 
+def check_source(base, bw, path, progress=None) -> None:
+    """Are these the weights that the pack was made from?"""
+    expected = base.meta.get("source_weights_sha256")
+    if bw and expected:
+        found = root_hash(_digests(bw, progress, "Checking the original weights"))
+        if found != expected:
+            raise SourceMismatch(f"{path}: not the weights the pack this delta goes "
+                                 "on was made from; pass those with --base-weights, or use "
+                                 "--method grid4 (which needs no original weights)")
+
+
 @_cleanup_on_error
 def pack_delta(base_pack: str, finetune_path: str, out_path: str,
                target_id: str = "", parent_id: str = "", method: str | None = None,
                base_weights: str | None = None, opt: M.Options | None = None,
                log=None, hess: dict | None = None, calib_path: str | None = None,
                progress=None, *, target_size=None, max_kl=None, optimize=None,
-               max_error=None, eval_text=None) -> dict:
-    """method: auto-v2 or a forced codec, or legacy grid4 | lowrank | sign1 | auto (SPEC §3.4).
+               max_error=None, eval_text=None, finer=None) -> dict:
+    """method: auto-v2 or a forced codec, or legacy grid4 | lowrank | sign1 | auto (SPEC §3.4),
+    or auto-v3, which runs the fine-tune (SPEC §12).
     lowrank/sign1/auto need base_weights (the original, unquantized base).
     hess: name -> XᵀX/N of the fine-tune's layer inputs (from `deltapack calibrate`);
-    when given every method minimizes output error instead of weight error."""
-    if method in M.ADVANCED or any(x is not None for x in
-                                   (target_size, max_kl, optimize, max_error, eval_text)):
+    when given every method minimizes output error instead of weight error.
+    finer: the plan of auto-v3 (autov3.Plan), which calls this to write the pack."""
+    if method == M.MEASURED and finer is None:
+        for given, x in (("--optimize", optimize), ("--max-error", max_error), ("--calib", hess)):
+            if x is not None:
+                raise ValueError(f"{given} doesn't go with --method auto-v3")
+        from .autov3 import build
+        return build(base_pack, finetune_path, out_path, target_id, parent_id, base_weights,
+                     opt or M.Options(), log, progress, target_size, max_kl, eval_text)
+    if finer is None and (method in M.ADVANCED or any(x is not None for x in
+                                   (target_size, max_kl, optimize, max_error, eval_text))):
         from .adaptive import build
         return build(base_pack, finetune_path, out_path, target_id, parent_id, method or "auto-v2",
                      base_weights, opt or M.Options(), log, progress, hess, calib_path,
                      target_size, max_kl, optimize, max_error, eval_text)
     if method is None:
         method = "grid4"
+    asked = method
+    if finer is not None:                            # what isn't in the plan: as auto does it
+        method = "auto" if base_weights else "grid4"
     if method not in M.METHODS:
         raise ValueError(f"unknown method {method}; choose from {M.METHODS}")
     if method != "grid4" and not base_weights:
@@ -529,13 +553,8 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
     g = base.group
     ft = st.open_model(finetune_path)
     bw = st.open_model(base_weights) if base_weights else None
-    expected = base.meta.get("source_weights_sha256")
-    if bw is not None and expected:
-        found = root_hash(_digests(bw, progress, "Checking the original weights"))
-        if found != expected:
-            raise SourceMismatch(f"{base_weights}: not the weights the pack this delta goes "
-                                 "on was made from; pass those with --base-weights, or use "
-                                 "--method grid4 (which needs no original weights)")
+    if finer is None:                                # else it is done
+        check_source(base, bw, base_weights, progress)
     source_digests = {}
     out, counts = st.Writer(out_path), {}
     names = sorted(set(ft) | set(base.tensors))
@@ -561,6 +580,8 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
             return {"kind": "same", "sha256_out": bm["sha256"]}
         if name in copies:                           # its hash is known after the loop
             return {"kind": "copy", "of": copies[name], "shape": list(t.shape)}
+        if finer is not None and name in finer:
+            return finely(name, t, bm, entries)
         if same_shape and bm["kind"] == "q8g" and t.dtype in st.FLOAT_DTYPES:
             # the 8-bit output layer: coded on the base's q8g grid, whatever the method
             qB, sB = base.q8g(name)
@@ -586,6 +607,22 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
         else:
             e = _raw_entry(name, t.dtype, t.shape, ft[name].get_bytes(name), entries)
         e["sha256_out"] = e.pop("sha256")
+        return e
+
+    def finely(name, t, bm, entries) -> dict:
+        """The entry of a tensor that auto-v3 puts on a finer grid."""
+        eight = bm["kind"] == "q8g"
+        q, s = (base.q8g if eight else base.q4g)(name)
+        j, grid = finer.encode(name, st.rows(t), q, s, Q.Q8_GROUP if eight else g, eight)
+        if not j.any() and bm["kind"] in ("q4g", "q8g"):
+            return {"kind": "same", "sha256_out": bm["sha256"]}
+        streams, more = fine.pack(j, opt.codec)
+        del j
+        at("checking", 1)
+        e = {"kind": fine.KIND, "shape": list(t.shape), "grid": grid, **more,
+             "streams": sorted(streams), "payload_sha256": _stream_hash(streams)}
+        e["sha256_out"] = Q.digest_q8g(t.shape, *fine.decode(q, s, g, eight, e, streams))
+        put(entries, name, streams)
         return e
 
     def changed(name, t, bm, entries) -> dict:
@@ -659,8 +696,9 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
             raise ValueError(f"{name}: parent already has {MAX_LAYERS} unmerged layers; "
                              "use --method grid4 to flatten the stack")
     meta = {"format": MDP, "base_root_sha256": base.root, "group_size": g,
-            "target_id": target_id, "parent_id": parent_id, "method": method,
+            "target_id": target_id, "parent_id": parent_id, "method": asked,
             "options": json.dumps(vars(opt)), "kinds": json.dumps(counts),
+            **(finer.info if finer is not None else {}),
             **_calib_info(hess, calib_path),
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "tensors": json.dumps(meta_t, sort_keys=True),
@@ -834,7 +872,11 @@ class Applied:
             return {"kind": f"q{int(tm['bits'])}g", "shape": tm["shape"], "sha256": tm["sha256_out"]}
         if kind in ("grid4", "q4g"):
             return {"kind": "q4g", "shape": tm["shape"], "sha256": tm["sha256_out"]}
-        if kind in ("grid8", "q8g"):
+        if kind == fine.KIND:
+            pe = self.parent.tensors.get(name)
+            if pe is None or pe["kind"] == "raw" or pe["shape"] != tm["shape"]:
+                raise st.FormatError(f"tensor {name}: finer codes need a parent of the same shape")
+        if kind in ("grid8", "q8g", fine.KIND):
             return {"kind": "q8g", "shape": tm["shape"], "sha256": tm["sha256_out"]}
         if kind == "raw":
             return {"kind": "raw", "dtype": tm["dtype"], "shape": tm["shape"],
@@ -887,6 +929,13 @@ class Applied:
             if _stream_hash(streams) != tm["payload_sha256"]:
                 raise IntegrityError(f"tensor {name}: payload hash mismatch")
             res = ("q8g", *Q.grid8_apply(*self.parent.q8g(name), streams), [])
+        elif kind == fine.KIND:
+            streams = {k: d.get_bytes(f"{name}::{k}") for k in fine.KEYS}
+            if _stream_hash(streams) != tm["payload_sha256"]:
+                raise IntegrityError(f"tensor {name}: payload hash mismatch")
+            eight = self.parent.tensors[name]["kind"] == "q8g"
+            res = ("q8g", *fine.decode(*(self.parent.q8g if eight else self.parent.q4g)(name), g,
+                                       eight, tm, streams), [])
         elif kind == "q8g":
             res = ("q8g", *Q.unpack_q8(d.get_bytes(f"{name}::codes8"),
                                        d.get_bytes(f"{name}::scales"), Q.mat(tm["shape"])), [])
@@ -991,7 +1040,7 @@ def verify_delta(path: str, progress=None) -> dict:
 
     def one(name, _):
         tm = tmeta[name]
-        if tm["kind"] in ("grid4", "grid8", *X.INDEXED, *M.UNMERGED):
+        if tm["kind"] in ("grid4", "grid8", fine.KIND, *X.INDEXED, *M.UNMERGED):
             keys = tm.get("streams") or (list(Q.GRID8_KEYS) if tm["kind"] == "grid8" else
                                          ["mask", "vals", "esc_idx", "esc_scale", "esc_codes"])
             pre = f"{name}::d::" if tm["kind"] in M.UNMERGED else f"{name}::"
@@ -1000,6 +1049,8 @@ def verify_delta(path: str, progress=None) -> dict:
                 raise IntegrityError(f"tensor {name}: payload hash mismatch")
             if tm["kind"] == "sign1":
                 M.sign1_indices(data, Q.mat(tm["shape"]), tm["delta_meta"])
+            if tm["kind"] == fine.KIND:
+                fine.unpack(data, tm["wide"], Q.mat(tm["shape"]))
             if tm["kind"] in X.INDEXED:
                 X.parts(tm, data, int(m["group_size"]))
             if tm["kind"] in X.RESIDUAL:
