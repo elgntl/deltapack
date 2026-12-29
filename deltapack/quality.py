@@ -11,6 +11,7 @@ import json
 import os
 
 from . import pack as P
+from . import status
 
 PROMPTS = (
     "The capital of France is Paris. The capital of Japan is",
@@ -50,15 +51,17 @@ def compare(a: dict, b: dict, min_top1=0.9, min_overlap=0.7) -> dict:
 
 
 def evaluate_delta(base_pack, delta_pack, ref_model_dir, tok_dir, text_parquet,
-                   seqs=4, length=256) -> dict:
+                   seqs=4, length=256, progress=None) -> dict:
     """Apply lazily (base_pack: path or view), then KL(fine-tune || delivered) on
     chat text, plus the delivered model's fingerprint."""
     from . import tlm
+    status.step(progress, "Running the fine-tune on the text")
     applied = P.Applied(base_pack, delta_pack)
     toks = tlm.chat_tokens(tok_dir, text_parquet, rows=(2000, 4000), seqs=seqs,
                            length=length, seed=7)
     model = tlm.load(ref_model_dir, ref_model_dir)
     ref = tlm.logprobs(model, toks)
+    status.step(progress, "Running base + delta on the text")
     tlm.set_weights(model, tlm.weights_from_pack(applied))
     s = tlm.score(model, toks, ref)
     fp = fingerprint(model, tok_dir)
@@ -66,10 +69,11 @@ def evaluate_delta(base_pack, delta_pack, ref_model_dir, tok_dir, text_parquet,
 
 
 def gate_and_stamp(base_pack, delta_pack, ref_model_dir, tok_dir, text_parquet,
-                   max_kl: float | None = None) -> dict:
+                   max_kl: float | None = None, progress=None) -> dict:
     """Measure, refuse (delete the delta) if KL exceeds max_kl, else record
     `eval` and `fingerprint` in the delta's metadata."""
-    ev, fp = evaluate_delta(base_pack, delta_pack, ref_model_dir, tok_dir, text_parquet)
+    ev, fp = evaluate_delta(base_pack, delta_pack, ref_model_dir, tok_dir, text_parquet,
+                            progress=progress)
     if max_kl is not None:
         ev["gate_max_kl"] = max_kl
         if ev["kl"] > max_kl:

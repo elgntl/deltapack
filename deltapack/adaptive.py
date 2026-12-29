@@ -14,7 +14,7 @@ from decimal import Decimal
 
 import numpy as np
 
-from . import files as F, methods as M, pack as P, patches as X, quant as Q, st
+from . import files as F, gpu, methods as M, pack as P, patches as X, quant as Q, st, status
 
 
 class ConstraintError(ValueError):
@@ -260,7 +260,8 @@ def choices(parent, name, t, src, out8, opt, method, h, budget, exact, equal):
             out = Q.digest_q8g(shape, qf, sf)
         else:
             if h is None:
-                streams = Q.grid_encode(qb, sb, w, g, codec=opt.codec)
+                streams = Q.grid_encode(qb, sb, w, g, codec=opt.codec, src=st.to_f32(src)
+                                        .reshape(mat) if plain and d is not None else None)
             else:
                 from .calib import gptq_codes
                 grid = Q.grid_plan(sb, w, g, qB=qb)
@@ -511,23 +512,21 @@ def _evaluate(parent, path, model_dir, text):
             applied.d.close()
 
 
-def _kl(applied, folder, inputs):
-    """Mean KL per scored token. The first token of a prompt isn't scored: with no text
-    before it, any 4-bit copy is far off there (about 9 nats against 0.1 for the others on
-    Qwen2.5-0.5B), so a short prompt's mean would be mostly that one token."""
+def _kl(applied, folder, inputs, start=1):
+    """Mean KL per scored token, from `start` on. The first token of a prompt isn't scored: with
+    no text before it, any 4-bit copy is far off there (about 9 nats against 0.1 for the others
+    on Qwen2.5-0.5B), so a short prompt's mean would be mostly that one token."""
     import torch
-    from transformers import AutoModelForCausalLM
-    tokens = sum(x.numel() - 1 for x in inputs)
-    # torch_dtype also works with Transformers 4.x, before the dtype rename.
-    model = AutoModelForCausalLM.from_pretrained(folder, local_files_only=True,
-                                                 use_safetensors=True, torch_dtype=torch.float32).eval()
+    from .matter import open_model
+    tokens = sum(x.numel() - start for x in inputs)
+    model = open_model(folder, torch.float32)
     params = model.state_dict(keep_vars=True)
     covered = set()
     with torch.no_grad():
         # Spool logits so a large vocabulary doesn't multiply memory by prompt count.
         with tempfile.TemporaryFile() as refs:
             for x in inputs:
-                np.save(refs, model(x).logits[0, 1:].double().log_softmax(-1).numpy())
+                np.save(refs, model(x).logits[0, start:].double().log_softmax(-1).numpy())
             refs.seek(0)
             from .torch_backend import tensor
             for n in applied.tensors:
@@ -541,7 +540,7 @@ def _kl(applied, folder, inputs):
             total = 0.
             for x in inputs:
                 ref = torch.from_numpy(np.load(refs, allow_pickle=False)).double()
-                actual = model(x).logits[0, 1:].double().log_softmax(-1)
+                actual = model(x).logits[0, start:].double().log_softmax(-1)
                 total += float((ref.exp() * (ref - actual)).sum())
     value = total / tokens
     if not math.isfinite(value):
@@ -569,6 +568,7 @@ def build(base_pack, ft_path, out, target_id, parent_id, method, base_weights,
             raise ValueError("quality limits must be finite and nonnegative")
     parent = P.Pack(base_pack) if isinstance(base_pack, str) else base_pack
     if max_kl is not None:
+        status.step(progress, "Starting PyTorch")
         _eval_inputs(ft_path, eval_text)
     # A KL limit alone must not end in a copy of the whole model: without a size limit,
     # the search stops at the size of the base pack.
@@ -580,7 +580,7 @@ def build(base_pack, ft_path, out, target_id, parent_id, method, base_weights,
         ceiling = os.path.getsize(root.f.path)
     ft = st.open_model(ft_path)
     src = st.open_model(base_weights) if base_weights else {}
-    original = {n: P._source_digest(sf.get(n)) for n, sf in src.items()}
+    original = P._digests(src, progress, "Checking the original weights") if src else {}
     expected = parent.meta.get("source_weights_sha256")
     if base_weights and expected and P.root_hash(original) != expected:
         raise P.SourceMismatch("wrong source checkpoint for parent, check --base-weights")
@@ -607,9 +607,9 @@ def build(base_pack, ft_path, out, target_id, parent_id, method, base_weights,
     with tempfile.TemporaryDirectory(dir=root, prefix=".deltapack-") as tmp, \
             tempfile.TemporaryFile(dir=tmp) as spool:
         bank, source_hashes = {}, {}
-        for i, name in enumerate(names):
-            if progress:
-                progress(i, len(names), name)
+
+        def one(name, new):
+            """The ways to encode one tensor."""
             t = ft[name].get(name) if name in ft else None
             if t is not None:
                 source_hashes[name] = P._source_digest(t)
@@ -632,13 +632,24 @@ def build(base_pack, ft_path, out, target_id, parent_id, method, base_weights,
             elif ceiling is not None:
                 # Avoid spooling a multi-GB raw tensor into a small-budget run.
                 row = [c for i, c in enumerate(row) if i == 0 or sum(map(len, c.blobs.values())) <= ceiling]
-            for c in row:
-                spans = {}
-                for key, data in c.blobs.items():
-                    spans[key] = (spool.tell(), len(data))
-                    spool.write(data)
-                c.blobs = spans
-            bank[name] = row
+            new[name] = row
+
+        class Bank:
+            def __setitem__(self, name, row):
+                for c in row:
+                    spans = {}
+                    for key, data in c.blobs.items():
+                        spans[key] = (spool.tell(), len(data))
+                        spool.write(data)
+                    c.blobs = spans
+                bank[name] = row
+
+        sizes = P._sizes(names, ft, parent.tensors)
+        gpu.start(sum(sizes.values()), progress)
+        P.for_each(names, one, Bank(), progress, "Trying the ways to encode each tensor", sizes,
+                   cost=48)
+        status.step(progress, "Choosing and checking" if max_kl is None else
+                    "Choosing, checking and running the model")
         fixed["source_weights_sha256"] = P.root_hash(source_hashes)
 
         def size_of(plan):
@@ -683,7 +694,7 @@ def build(base_pack, ft_path, out, target_id, parent_id, method, base_weights,
                 log(f"{n} {c.entry['kind']}{detail}")
         trial = P.Applied(parent, dest)
         try:
-            trial.verify()
+            trial.verify(progress)
         finally:
             trial.d.close()
         os.replace(dest, out)

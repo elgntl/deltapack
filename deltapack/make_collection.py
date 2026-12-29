@@ -11,6 +11,8 @@ import time
 from . import api, hub, methods as M, pack as P, st
 from .adaptive import ConstraintError, _evaluate, energy, parse_size
 from .pick import pick_base
+from .status import Within
+from .ui import Steps, size
 
 
 def _measure(paths, target):
@@ -70,16 +72,28 @@ def collection(models, out, *, root=None, max_depth=3, max_chain_bytes=None,
     if os.path.lexists(out):
         raise FileExistsError(f"{out} already exists, choose a new collection directory")
     opt = opt or M.Options()
-    log = None if quiet else api.say
+    with Steps(None, quiet) as go:
+        result = _collection(go, models, out, root, max_depth, cap, max_load_ms, max_error,
+                             max_kl, eval_text, opt, None if quiet else api.say)
+        go.done(f"{out}  {size(result['total_bytes'])}, {len(models)} models")
+    return result
+
+
+def _collection(go, models, out, root, max_depth, cap, max_load_ms, max_error, max_kl, eval_text,
+                opt, log):
+    go.step("Getting the models", still=True)
     paths = [hub.model(m, log) for m in models]
     if root is None:
-        chosen = pick_base(paths, opt, log=log)["recommended_base"]
+        chosen = pick_base(paths, opt, log=None, progress=go)["recommended_base"]
         root = paths.index(chosen)
     elif not isinstance(root, int):
         root = models.index(os.fspath(root))
     if not 0 <= root < len(models):
         raise ValueError("root index out of range")
 
+    names = [api._name(m) for m in models]
+    if len(set(names)) < len(names):
+        names = [f"{n} ({i})" for i, n in enumerate(names)]
     nodes, best = {}, {}
     remaining = set(range(len(models))) - {root}
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -89,8 +103,8 @@ def collection(models, out, *, root=None, max_depth=3, max_chain_bytes=None,
 
         def assess(i, parent, path, meta):
             below = nodes[parent]["chain"] if parent is not None else []
-            size = path.stat().st_size
-            chain_bytes = size + (nodes[parent]["chain_bytes"] if parent is not None else 0)
+            length = path.stat().st_size
+            chain_bytes = length + (nodes[parent]["chain_bytes"] if parent is not None else 0)
             if cap is not None and chain_bytes > cap:
                 raise ConstraintError(f"chain needs {chain_bytes} bytes, limit {cap}")
             chain = below + [path.name]
@@ -107,11 +121,14 @@ def collection(models, out, *, root=None, max_depth=3, max_chain_bytes=None,
                     raise ConstraintError(f"KL {kl:.8g} exceeds {max_kl:g}")
                 metrics.update(kl=kl, eval_tokens=tokens)
             return dict(index=i, model=api._ref(models[i]), parent=parent, depth=len(below),
-                        chain=chain, bytes=size, chain_bytes=chain_bytes, **metrics)
+                        chain=chain, bytes=length, chain_bytes=chain_bytes, **metrics)
 
         base = work / f"{root:03d}.mbp"
-        meta = P.pack_base(paths[root], str(base), source=api._ref(models[root]), output_bits=8)
-        P.Pack(str(base)).verify()
+        part = Within(go, names[root])
+        meta = P.pack_base(paths[root], str(base), source=api._ref(models[root]), output_bits=8,
+                           progress=part)
+        P.Pack(str(base)).verify(part)
+        part.step("Measuring")
         nodes[root] = assess(root, None, base, meta)
         last = root
         failures = {}
@@ -120,10 +137,13 @@ def collection(models, out, *, root=None, max_depth=3, max_chain_bytes=None,
                 parent = P.open_chain(*(str(work / f) for f in nodes[last]["chain"]))
                 for i in sorted(remaining):
                     trial = work / f"{last:03d}-{i:03d}.mdp"
+                    part = Within(go, f"{names[i]} on {names[last]}")
                     try:
                         meta = P.pack_delta(parent, paths[i], str(trial), api._ref(models[i]),
                                             method="auto-v2", base_weights=paths[last],
-                                            opt=opt, max_kl=max_kl, eval_text=eval_text)
+                                            opt=opt, max_kl=max_kl, eval_text=eval_text,
+                                            progress=part)
+                        part.step("Measuring")
                         node = assess(i, last, trial, meta)
                     except ConstraintError as e:
                         failures[i] = str(e)
@@ -138,7 +158,7 @@ def collection(models, out, *, root=None, max_depth=3, max_chain_bytes=None,
                     best[i] = (score, trial, node)
                 del parent
             if not best:
-                reasons = ", ".join(f"{i}: {failures.get(i, 'depth limit')}"
+                reasons = ", ".join(f"{names[i]}: {failures.get(i, 'depth limit')}"
                                     for i in sorted(remaining))
                 raise ConstraintError(f"no feasible collection plan found for {reasons}")
             last = min(best, key=lambda j: (best[j][0], j))
@@ -149,7 +169,7 @@ def collection(models, out, *, root=None, max_depth=3, max_chain_bytes=None,
             nodes[last] = node
             remaining.remove(last)
             if log:
-                log(f"model {last} via {node['parent']}, {node['bytes']:,} delta bytes")
+                log(f"{names[last]} goes on {names[node['parent']]}: {size(node['bytes'])}")
         result = dict(format="deltapack-collection-1", root=root, max_depth=max_depth,
                       max_chain_bytes=cap, max_load_ms=max_load_ms, max_error=max_error,
                       max_kl=max_kl, total_bytes=sum(n["bytes"] for n in nodes.values()),

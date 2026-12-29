@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import sys
 
-from . import __version__
+from . import __version__, hw
 
 
 def _version(mod: str) -> str | None:
@@ -104,13 +104,30 @@ def report() -> tuple[list[tuple[str, str, str]], list[str]]:
     def row(ok, what, detail=""):
         rows.append(("ok" if ok is True else "--" if ok is None else "!!", what, detail))
 
+    use, (total, free) = hw.threads(), hw.memory()
+    row(True, "processor", f"{hw.cores()} cores, {use} thread{'s' * (use != 1)} used "
+                           "(--threads N or DELTAPACK_THREADS changes it)")
+    if total:
+        row(True, "memory", f"{total / 2**30:.0f} GB, {free / 2**30:.0f} GB free")
+    tv, dev = _torch()
+    card = hw.card()
+    if card is None:
+        row(None, "graphics card", "no NVIDIA card found: the CPU does the math")
+    else:
+        what = f"{card.name}, {card.memory / 2**30:.0f} GB"
+        if "CUDA" in dev.partition("(")[2] and dev.startswith("GPU"):
+            row(True, "graphics card", f"{what}: does the math of base, make and merge for "
+                                       "large models (--device cpu or cuda chooses)")
+        else:
+            row(None, "graphics card", f"{what}, not used: " + (
+                "this PyTorch has no CUDA, see https://pytorch.org/get-started" if tv else
+                "it needs PyTorch"))
     row(True, "numpy", _version("numpy") or "?")
     hub = _version("huggingface_hub")
     row(bool(hub) or False, "huggingface_hub", f"{hub}; {_hf_login()}" if hub else
         "missing: Hugging Face names won't work")
     if not hub:
         fixes.append(f'{pip} huggingface_hub')
-    tv, dev = _torch()
     tf = _version("transformers")
     if tv:
         row(True, "torch", f"{tv}; {dev}")
@@ -118,9 +135,9 @@ def report() -> tuple[list[tuple[str, str, str]], list[str]]:
         row(None, "torch", "not installed: chat, serve and load need it")
     row(True if tf else None, "transformers", tf or "not installed: chat, serve and load need it")
     if not (tv and tf):
-        if not tv and sys.platform.startswith("linux"):
+        if not tv and card is None and sys.platform.startswith("linux"):
             fixes.append(f"{pip} torch --index-url https://download.pytorch.org/whl/cpu"
-                         "   # CPU-only torch: a much smaller download (skip with an NVIDIA GPU)")
+                         "   # CPU-only torch: a much smaller download")
         fixes.append(f'{pip} "deltapack[torch]"')
     gg = [m for m in ("sentencepiece", "yaml") if not _version(m)]
     ok, where = _llama_cpp()

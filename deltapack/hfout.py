@@ -12,6 +12,7 @@ import numpy as np
 
 from . import pack as P
 from . import st
+from .work import at
 
 DTYPES = {"auto": None, "fp16": "F16", "bf16": "BF16", "fp32": "F32"}
 _BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4, "I16": 2, "I8": 1,
@@ -42,6 +43,29 @@ def _tensor(view, name, entry, dt) -> tuple:
     if dt == "BF16":
         return dt, shape, f32_to_bf16(x).tobytes()
     return dt, shape, np.ascontiguousarray(x, {"F16": "<f2", "F32": "<f4", "F64": "<f8"}[dt]).tobytes()
+
+
+class _Shards:
+    """Writes each tensor to its file; the names come file by file."""
+
+    def __init__(self, folder: str, where: dict):
+        self.folder, self.where, self.name, self.w = folder, where, None, None
+
+    def __setitem__(self, n, value):
+        if self.where[n] != self.name:
+            self.close()
+            self.name = self.where[n]
+            self.w = st.Writer(os.path.join(self.folder, self.name))
+        self.w[n] = value
+
+    def close(self):
+        if self.w is not None:
+            self.w.close({"format": "pt"})
+            self.w = None
+
+    def abort(self):
+        if self.w is not None:
+            self.w.abort()
 
 
 def export_folder(view, out_dir: str, dtype: str = "auto", progress=None,
@@ -76,25 +100,24 @@ def export_folder(view, out_dir: str, dtype: str = "auto", progress=None,
     if os.path.exists(tmp):
         shutil.rmtree(tmp)
     os.makedirs(tmp)
-    weight_map, total, done = {}, 0, 0
+    weight_map = {n: fname for fname, members in zip(fnames, shards) for n in members}
+
+    def one(n, new):
+        if isinstance(view, P.Pack) and view.digest(n) != view.tensors[n]["sha256"]:
+            raise P.IntegrityError(f"tensor {n}: hash mismatch")
+        at("writing", 1)
+        new[n] = _tensor(view, n, view.tensors[n], plan[n])
+        return len(new[n][2])
+
+    out = _Shards(tmp, weight_map)
     try:
-        for fname, members in zip(fnames, shards):
-            w = st.Writer(os.path.join(tmp, fname))
-            try:
-                for n in members:
-                    if progress:
-                        progress(done, len(names), n)
-                    if isinstance(view, P.Pack) and view.digest(n) != view.tensors[n]["sha256"]:
-                        raise P.IntegrityError(f"tensor {n}: hash mismatch")
-                    dt, shape, data = _tensor(view, n, view.tensors[n], plan[n])
-                    w[n] = (dt, shape, data)
-                    weight_map[n] = fname
-                    total += len(data)
-                    done += 1
-                w.close({"format": "pt"})
-            except BaseException:
-                w.abort()
-                raise
+        try:
+            total = sum(P.for_each(names, one, out, progress, "Writing the model",
+                                   P._sizes(names, tensors=view.tensors)).values())
+            out.close()
+        except BaseException:
+            out.abort()
+            raise
         if k > 1:
             with open(os.path.join(tmp, f"{stem}.safetensors.index.json"), "w") as f:
                 json.dump({"metadata": {"total_size": total}, "weight_map": weight_map}, f,

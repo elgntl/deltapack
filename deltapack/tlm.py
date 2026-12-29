@@ -11,7 +11,7 @@ import os
 import numpy as np
 
 from . import pack as P
-from . import st
+from . import st, status
 
 CALIB_ROWS = (0, 2000)        # UltraChat test_gen rows used for calibration
 EVAL_ROWS = (20000, 28304)    # disjoint rows used for evaluation
@@ -119,7 +119,7 @@ def generate_reference(model, prompts, new_tokens=192):
 
 # -------------------------------------------------------------- statistics
 
-def collect_hessians(model, tokens, skip=("lm_head",)) -> dict:
+def collect_hessians(model, tokens, skip=("lm_head",), progress=None) -> dict:
     """H = XᵀX / N for the input X of every nn.Linear, keyed by weight name."""
     torch = _torch()
     hs, counts, hooks = {}, {}, []
@@ -133,9 +133,11 @@ def collect_hessians(model, tokens, skip=("lm_head",)) -> dict:
                 counts[key] = counts.get(key, 0) + x.shape[0]
             hooks.append(mod.register_forward_pre_hook(hook))
     try:
+        move = status.step(progress, "Running the model on the text", len(tokens))
         with torch.no_grad():
-            for row in tokens:
+            for i, row in enumerate(tokens):
                 model(row[None])
+                move(i + 1, f"text {i + 1} of {len(tokens)}")
     finally:
         for h in hooks:
             h.remove()

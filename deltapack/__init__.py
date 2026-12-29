@@ -7,12 +7,12 @@
 
 See README.md and SPEC.md.
 """
-__version__ = "0.7.1"
+__version__ = "0.11.0"
 
-__all__ = ["collection", "open_collection", "base", "make", "get", "gguf", "info", "load", "merge", "ollama", "open", "packs",
+__all__ = ["collection", "open_collection", "base", "make", "from_gguf", "get", "gguf", "info", "load", "merge", "ollama", "open", "packs",
            "pull", "push", "search", "IntegrityError"]
 
-from .api import (base, get, gguf, info, load, make, merge, ollama, open, packs,  # noqa: E402
+from .api import (base, from_gguf, get, gguf, info, load, make, merge, ollama, open, packs,  # noqa: E402
                   pull, push, search)
 from .pack import IntegrityError  # noqa: E402
 from .make_collection import collection, open_collection  # noqa: E402

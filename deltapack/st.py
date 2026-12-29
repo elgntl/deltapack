@@ -12,6 +12,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import status
+
 MAX_HEADER = 100 * 1024 * 1024  # refuse absurd headers (hostile files)
 
 _NP = {
@@ -36,12 +38,61 @@ class TensorRef:
     array: np.ndarray  # raw storage view (bf16 -> uint16)
 
 
+def from_bytes(name: str, dtype: str, shape: tuple, data: bytes) -> TensorRef:
+    return TensorRef(name, dtype, shape, np.frombuffer(data, _NP[dtype]).reshape(shape))
+
+
 def to_f32(t: TensorRef) -> np.ndarray:
     if t.dtype == "BF16":
         return (t.array.astype(np.uint32) << 16).view(np.float32)
     if t.dtype not in FLOAT_DTYPES:
         raise TypeError(f"{t.name}: not a float tensor ({t.dtype})")
     return t.array.astype(np.float32)
+
+
+class Rows:
+    """A float matrix whose rows are computed as fp32 when they are asked for:
+    r[start:stop]. np.asarray(r) is the whole of it."""
+
+    def __init__(self, shape, read, raw=None):
+        """raw: (dtype, matrix as stored), if the rows are nothing but that."""
+        self.shape, self.read, self.raw = tuple(int(x) for x in shape), read, raw
+        self.size = self.shape[0] * self.shape[1]
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, rows: slice) -> np.ndarray:
+        return self.read(rows)
+
+    def __array__(self, dtype=None, copy=None):
+        a = self.read(slice(None))
+        return a if dtype is None else a.astype(dtype, copy=False)
+
+
+def rows(t: TensorRef) -> Rows:
+    """A tensor as a matrix [out, in*prod(kernel)], converted a few rows at a time."""
+    if t.dtype not in FLOAT_DTYPES:
+        raise TypeError(f"{t.name}: not a float tensor ({t.dtype})")
+    a = t.array.reshape(t.shape[0], -1)
+
+    def read(p):
+        part = a[p]
+        return to_f32(TensorRef(t.name, t.dtype, part.shape, part))
+
+    return Rows(a.shape, read, (t.dtype, a))
+
+
+def same_bytes(t: TensorRef, u: TensorRef) -> bool:
+    """Do two tensors hold the very same bytes?"""
+    if (t.dtype, tuple(t.shape)) != (u.dtype, tuple(u.shape)):
+        return False
+    a, b = (np.ascontiguousarray(x.array).reshape(-1).view(np.uint8) for x in (t, u))
+    return all(np.array_equal(a[i:i + COMPARE], b[i:i + COMPARE])
+               for i in range(0, a.size, COMPARE))
+
+
+COMPARE = 1 << 20            # bytes compared at a time
 
 
 class SafeFile:
@@ -128,13 +179,13 @@ class Writer:
         self.path = path
         self._tmp_data = path + ".data.tmp"
         self._f = open(self._tmp_data, "wb")
-        self._header, self._off = {}, 0
+        self._header, self._off, self._move = {}, 0, None
         _OPEN_WRITERS[os.path.abspath(path)] = self
 
     def __setitem__(self, name, value):
         dt, shape, data = value if isinstance(value, tuple) else (
             _FROM_NP[np.ascontiguousarray(value).dtype], value.shape,
-            np.ascontiguousarray(value).tobytes())
+            bytes_of(value))
         if name in self._header:
             raise ValueError(f"duplicate tensor {name}")
         self._f.write(data)
@@ -142,10 +193,20 @@ class Writer:
                               "data_offsets": [self._off, self._off + len(data)]}
         self._off += len(data)
 
-    def close(self, metadata: dict | None = None):
+    def saving(self, progress):
+        """The step that ends with close() begins; what is small is still to be added."""
+        self._move = status.step(progress, "Saving", self._off)
+        return self._move
+
+    def move(self, text: str):
+        """What is being added now, while the data waits to be saved."""
+        self._move(0, text)
+
+    def close(self, metadata: dict | None = None, progress=None):
         """Finish in place: shift the data up by the header size (back to front,
         so a pack needs its own size on disk, not twice it), write the header,
         then publish atomically."""
+        move = self._move or self.saving(progress)
         self._f.close()
         header = dict(self._header)
         if metadata:
@@ -161,6 +222,7 @@ class Writer:
                 f.seek(start + shift)
                 f.write(buf)
                 end = start
+                move(self._off - end)
             f.seek(0)
             f.write(prefix)
             f.flush()
@@ -174,6 +236,11 @@ class Writer:
         for p in (self._tmp_data, self.path + ".tmp"):
             if os.path.exists(p):
                 os.remove(p)
+
+
+def bytes_of(a: np.ndarray):
+    """An array's bytes, copied only if they aren't in one piece."""
+    return memoryview(np.ascontiguousarray(a)).cast("B") if a.size else b""
 
 
 def _header_bytes(header) -> bytes:
@@ -232,8 +299,10 @@ def write(path: str, tensors: dict, metadata: dict | None = None):
 
 
 def open_model(path: str) -> dict:
-    """A model = one .safetensors file or a directory of shards.
-    Returns name -> (SafeFile, name)."""
+    """A model = one .safetensors file or a directory of shards (or a GGUF file opened
+    with gguf_import). Returns name -> the file it is in."""
+    if hasattr(path, "open_model"):
+        return path.open_model()
     files = ([os.path.join(path, f) for f in sorted(os.listdir(path))
               if f.endswith(".safetensors")] if os.path.isdir(path) else [path])
     if not files:

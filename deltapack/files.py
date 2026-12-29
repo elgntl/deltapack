@@ -44,6 +44,8 @@ def check_name(name: str) -> str:
 def collect(model_path: str) -> dict[str, bytes]:
     """Small model files next to the weights (top level of the model directory,
     or of the directory holding a single weights file)."""
+    if hasattr(model_path, "open_model"):          # gguf_import.GgufModel
+        return dict(model_path.files)
     d = model_path if os.path.isdir(model_path) else os.path.dirname(os.path.abspath(model_path))
     out = {}
     for f in sorted(os.listdir(d)):
@@ -57,6 +59,8 @@ def collect(model_path: str) -> dict[str, bytes]:
 
 def weights_name(model_path: str) -> str:
     """Stem of the weights file(s): 'model', 'diffusion_pytorch_model', ..."""
+    if hasattr(model_path, "open_model"):
+        return model_path.meta["weights_name"]
     if os.path.isdir(model_path):
         names = sorted(f for f in os.listdir(model_path) if f.endswith(".safetensors"))
         name = names[0] if names else "model.safetensors"

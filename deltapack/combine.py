@@ -8,21 +8,26 @@ Merge:     several deltas made for the same parent -> one delta, each at an
            optional strength (default 1: their changes add up). A tensor that one
            delta changes, at strength 1, is copied as it is. Low-rank and sparse
            layers add exactly (the ranks add); other tensors are blended in fp32
-           and coded on the parent's grid (grid4 / grid8), or written raw.
+           and coded on the parent's grid (grid4 / grid8), rounded so that each
+           delta's change arrives at its strength (quant.merged_codes), or written raw.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 
 import numpy as np
 
+from . import fine
+from . import gpu
 from . import methods as M
 from . import pack as P
 from . import patches as X
 from . import quant as Q
 from . import st
+from .work import at, each
 
 
 def _to_dtype(w: np.ndarray, dtype: str) -> bytes:
@@ -78,7 +83,7 @@ class Scaled:
                 self.mode[name] = "blend"
         for name, of in self.same_as.items():
             self.tensors[name], self.mode[name] = dict(self.tensors[of]), self.mode[of]
-        self._cache = (None, None)
+        self._last = threading.local()
 
     def file_bytes(self, name) -> bytes:
         return self.applied.file_bytes(name)
@@ -106,13 +111,13 @@ class Scaled:
         name = self.same_as.get(name, name)
         if self.mode[name] != "blend":
             return self.applied.raw(name)
-        if self._cache[0] == name:
-            return self._cache[1]
+        if getattr(self._last, "name", None) == name:
+            return self._last.value
         e = self.tensors[name]
         p = self.parent.tensor_f32(name).astype(np.float32)
         a = self.applied.tensor_f32(name).astype(np.float32)
         out = _to_dtype((p + np.float32(self.alpha) * (a - p)).reshape(e["shape"]), e["dtype"])
-        self._cache = (name, out)
+        self._last.name, self._last.value = name, out
         return out
 
     def delta_f32(self, name):
@@ -135,8 +140,8 @@ class Scaled:
         self.applied.digest(name)
         return self.tensors[name]["sha256"]
 
-    def verify(self):
-        self.applied.verify()
+    def verify(self, progress=None):
+        self.applied.verify(progress)
 
 
 def with_strength(view, strength):
@@ -163,16 +168,23 @@ def merge(parent, deltas, out_path: str, strengths=None, target_id: str = "",
     copied = {n for v in views for n, m in v.dtensors.items() if m["kind"] == "copy"}
     names = sorted(set(parent.tensors).union(*(v.dtensors for v in views)),
                    key=lambda n: (n in copied, n))       # a copy after what it repeats
-    entries, meta_t, counts, lost = st.Writer(out_path), {}, {}, []
+    entries, counts, lost = st.Writer(out_path), {}, []
+    shapes = {n: t for v in (parent, *views) for n, t in v.tensors.items()}
     try:
-        for i, name in enumerate(names):
-            if progress:
-                progress(i, len(names), name)
-            meta_t[name] = (_merge_copy(name, parent, views, strengths, meta_t) if name in copied
-                            else None) or _merge_tensor(name, parent, views, strengths, g,
-                                                        entries, codec, lost)
+        def one(name, new):
+            return _merge_tensor(name, parent, views, strengths, g, new, codec, lost)
+
+        sizes = P._sizes(names, tensors=shapes)
+        gpu.start(sum(sizes.values()), progress)
+        meta_t = P.for_each([n for n in names if n not in copied], one, entries, progress,
+                            "Merging", sizes, cost=24)
+        for name in names:
+            if name in copied:
+                meta_t[name] = _merge_copy(name, parent, views, strengths, meta_t) or \
+                    one(name, entries)
             k = meta_t[name]["kind"]
             counts[k] = counts.get(k, 0) + 1
+        entries.saving(progress)
         files_meta, notes = _merge_files(parent, views, entries)
         out_digests = {n: m["sha256_out"] for n, m in meta_t.items() if m["kind"] != "deleted"}
         meta = {"format": P.MDP, "base_root_sha256": parent.root, "group_size": g,
@@ -188,12 +200,12 @@ def merge(parent, deltas, out_path: str, strengths=None, target_id: str = "",
                 **files_meta,
                 **{k: views[0].meta[k] for k in ("weights_name", "source_dtype")
                    if k in views[0].meta}}
-        entries.close(meta)
+        entries.close(meta, progress)
     except BaseException:
         entries.abort()
         raise
-    P.Applied(parent, out_path).verify()          # self-check: every tensor and the root
-    return {"meta": meta, "file_notes": notes, "lost": lost}
+    P.Applied(parent, out_path).verify(progress)  # self-check: every tensor and the root
+    return {"meta": meta, "file_notes": notes, "lost": sorted(lost)}
 
 
 def v_digest(v, name) -> str:
@@ -237,7 +249,7 @@ def _add_layers(name, parent, views, strengths, changed, kinds, entries) -> dict
         else:
             rest = np.zeros(m * n, np.float32) if rest is None else rest
             rest += np.float32(strengths[i]) * (
-                views[i].tensor_f32(name) - parent.tensor_f32(name)).reshape(-1)
+                _exact(views[i], name) - _exact(parent, name)).reshape(-1)
             codes = True
     if codes and np.count_nonzero(rest) > rest.size / 8:
         return None
@@ -274,6 +286,27 @@ def _merge_copy(name, parent, views, strengths, done) -> dict | None:
             "shape": done[of].get("shape") or parent.tensors[of]["shape"]}
 
 
+def _exact(view, name) -> np.ndarray:
+    """The tensor in fp32, without the fp16 rounding of tensor_f32: a merge then starts on
+    whole steps of the grid. Matrix shape (SPEC §3.1) unless it is raw."""
+    e = view.tensors[name]
+    if e["kind"] == "raw":
+        return view.tensor_f32(name).astype(np.float32)
+    q, s = (view.q8g if e["kind"] == "q8g" else view.q4g)(name)
+    m = Q.mat(e["shape"])
+    q, w = q.reshape(m), np.empty(m, np.float32)
+    more = view.delta_f32(name).reshape(m) if e["kind"].startswith("q4g+") else None
+
+    def one(p):
+        x = q[p].reshape(-1, s.shape[1], m[1] // s.shape[1]) * s[p].astype(np.float32)[..., None]
+        w[p] = x.reshape(w[p].shape)
+        if more is not None:
+            w[p] += more[p]
+
+    each(one, Q.pieces(m))
+    return w
+
+
 def _merge_tensor(name, parent, views, strengths, g, entries, codec, lost) -> dict:
     pe = parent.tensors.get(name)
     kinds = [v.dtensors.get(name, {"kind": "same"})["kind"] for v in views]
@@ -295,35 +328,69 @@ def _merge_tensor(name, parent, views, strengths, g, entries, codec, lost) -> di
         raise ValueError(f"{name}: a new or resized tensor can't take strength "
                          f"{strengths[changed[0]]:g}; give that delta strength 1")
     layers = all(kinds[i] in _LAYERS for i in changed)
-    # Merges of the older kinds alone stay readable by older versions.
-    if pe["kind"].startswith("q4g") and (
-            layers or any(kinds[i] in (*X.RESIDUAL, *X.INDEXED) for i in changed)):
-        if layers and len(P.layers_of(pe)) >= P.MAX_LAYERS:
+    # A low-rank change touches every weight by a little, which 4-bit codes can only hold on
+    # average. New codes alone stay codes, so that the result is a plain 4-bit model.
+    if pe["kind"].startswith("q4g") and any(kinds[i] in (*_LAYERS, *X.INDEXED) for i in changed):
+        full = len(P.layers_of(pe)) >= P.MAX_LAYERS
+        if layers and full:
             raise ValueError(f"{name}: parent already has {P.MAX_LAYERS} layers")
-        entry = _add_layers(name, parent, views, strengths, changed, kinds, entries)
+        entry = None if full else _add_layers(name, parent, views, strengths, changed, kinds, entries)
         if entry is not None:
             return entry
     # blend in fp32: W = P + Σ αᵢ (Aᵢ − P)
-    p = parent.tensor_f32(name).astype(np.float32).reshape(Q.mat(pe["shape"])
-                                                           if pe["kind"] != "raw" else pe["shape"])
-    w = p.copy()
-    for i in changed:
-        w += np.float32(strengths[i]) * (views[i].tensor_f32(name).reshape(p.shape) - p)
+    at("blending", 0.3)
+    w = _exact(parent, name).reshape(Q.mat(pe["shape"]))
+    parts = [_exact(views[i], name).reshape(w.shape) for i in changed]
+
+    def blend(r):
+        for i, part in zip(changed, parts):
+            part[r] -= w[r]
+            part[r] *= np.float32(strengths[i])
+        for part in parts:
+            w[r] += part[r]
+
+    each(blend, Q.pieces(w.shape))
     if pe["kind"] == "q8g":
         qB, sB = parent.q8g(name)
-        streams = Q.grid8_encode(qB, sB, w, codec=codec)
+        streams = Q.grid8_encode(qB, sB, w, codec=codec, share=True)
         q, s = Q.grid8_apply(qB, sB, streams)
         for k, b in streams.items():
             entries[f"{name}::{k}"] = P._u8(b)
         return {"kind": "grid8", "shape": list(pe["shape"]), "payload_sha256": P._stream_hash(streams),
                 "sha256_out": Q.digest_q8g(pe["shape"], q, s)}
+    if (pe["kind"].startswith("q4g") and g % Q.Q8_GROUP == 0
+            and any(views[i].tensors[name]["kind"] == "q8g" for i in changed)):
+        # One of them is on a finer grid (auto-v3), and so is the sum: on the finest of theirs, or
+        # on the finest there is if they have others.
+        q, s = parent.q4g(name)
+        same = all(kinds[i] == fine.KIND and strengths[i] == 1.0 for i in changed)
+        grid = max(int(views[i].dtensors[name]["grid"]) for i in changed) if same else fine.TIMES[-1]
+        j, grid = fine.exact(w, q, s, g, grid)
+        streams, more = fine.pack(j, codec)
+        for k, b in streams.items():
+            entries[f"{name}::{k}"] = P._u8(b)
+        e = {"kind": fine.KIND, "shape": list(pe["shape"]), "grid": grid, **more,
+             "streams": sorted(streams), "payload_sha256": P._stream_hash(streams)}
+        e["sha256_out"] = Q.digest_q8g(pe["shape"], *fine.decode(q, s, g, False, e, streams))
+        return e
     if pe["kind"].startswith("q4g"):
         qB, sB = parent.q4g(name)
-        streams = Q.grid_encode(qB, sB, w, g, codec=codec)
+        plan = Q.grid_plan(sB, w, g, qB=qB)
+        own = np.zeros(sB.shape, bool)
+        for i in changed:
+            own |= (views[i].q4g(name)[1] != sB if views[i].tensors[name]["kind"] != "raw" else True)
+        streams = Q.grid_encode(qB, sB, w, g, codec=codec, plan=plan,
+                                qF=Q.merged_codes(w, parts, sB, plan, own, g))
         q, s = Q.grid_apply(qB, sB, streams, g)
-        want = w - p
-        kept = float(np.vdot(Q.dequant(q, s, g).astype(np.float32) - p, want))
-        if kept < 0.5 * float(np.vdot(want, want)):
+        got = Q.dequant(q, s, g)
+
+        def kept(r):
+            error = got[r].astype(np.float32) - w[r]
+            return [((error * t[r]).sum(dtype=np.float64), np.square(t[r]).sum(dtype=np.float64))
+                    for t in parts]
+
+        found = np.array(each(kept, Q.pieces(w.shape))).sum(axis=0)
+        if any(off < -0.5 * size for off, size in found):
             lost.append(name)
         for k, b in streams.items():
             entries[f"{name}::{k}"] = P._u8(b)
@@ -331,7 +398,8 @@ def _merge_tensor(name, parent, views, strengths, g, entries, codec, lost) -> di
                 "sha256_out": Q.digest_q4g(pe["shape"], q, s, g)}
     if pe["dtype"] not in st.FLOAT_DTYPES:
         raise ValueError(f"{name}: more than one delta changes this non-float tensor")
-    out = P._raw_entry(name, pe["dtype"], pe["shape"], _to_dtype(w, pe["dtype"]), entries)
+    out = P._raw_entry(name, pe["dtype"], pe["shape"], _to_dtype(w.reshape(pe["shape"]), pe["dtype"]),
+                       entries)
     out["sha256_out"] = out.pop("sha256")
     return out
 
@@ -353,7 +421,7 @@ def _merge_files(parent, views, entries):
         i, h = versions[-1]
         if h is not None:
             out[fname], new[fname] = h, views[i].file_bytes(fname)
-    files_meta, files = P.delta_files(parent, out, new)
+    files_meta, files = P.delta_files(parent, out, new, entries.move)
     for key, data in files.items():
         entries[key] = P._u8(data)
     return files_meta, notes

@@ -7,6 +7,8 @@ import re
 import shutil
 import subprocess
 
+from .gguf_import import is_gguf, model_name
+
 INSTALL = "https://ollama.com/download"
 
 
@@ -36,6 +38,8 @@ def default_name(view, strength: float | None = None) -> str:
     """An Ollama model name from what the packs make: 'org/Model-7B' -> 'model-7b';
     a strength becomes the tag."""
     ref = view.meta.get("target_id") or view.meta.get("source") or "model"
+    if is_gguf(ref):
+        ref = model_name(ref)
     name = ref.rstrip("/").split("/")[-1].split("@")[0].lower()
     name = re.sub(r"[^a-z0-9._-]+", "-", name).strip("-._") or "model"
     if strength is not None and float(strength) != 1.0:

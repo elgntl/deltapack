@@ -31,7 +31,9 @@ import urllib.request
 
 import numpy as np
 
+from . import pack as P
 from . import quant as Q
+from . import status
 
 LLAMA_CPP_PIN = "de66854b32405bd7a174e32a4b7f6782cc960ed9"
 # architectures checked end to end against llama.cpp's converter (tests/test_gguf.py);
@@ -137,6 +139,19 @@ def q8_0_blocks(q: np.ndarray, s: np.ndarray) -> np.ndarray:
     return blk.reshape(m, nb * 34)
 
 
+def q8_0_quantize(gguf, w: np.ndarray) -> np.ndarray:
+    """fp32 [m, n], n a multiple of 32 -> Q8_0 bytes, by gguf's own code: a piece as one long
+    row, as it takes 16 rows at a time otherwise, which is mostly Python."""
+    out = np.empty((w.shape[0], w.shape[1] // 32 * 34), np.uint8)
+
+    def one(p):
+        out[p] = gguf.quants.quantize(w[p].reshape(-1), gguf.GGMLQuantizationType.Q8_0
+                                      ).reshape(-1, out.shape[1])
+
+    Q.each(one, Q.pieces(w.shape))
+    return out
+
+
 def _q6_k_scales(x: np.ndarray) -> np.ndarray:
     """ggml's make_qx_quants(16, 32, x, rmse_type=1) for sub-blocks x [B, 16]: the
     least-squares scale over 19 trial grids (weights x²), first best wins."""
@@ -171,9 +186,9 @@ def q6_k_quantize(w: np.ndarray) -> np.ndarray:
     if n % 256:
         raise ValueError(f"Q6_K needs rows of a multiple of 256 values, not {n}")
     out = np.empty((m, n // 256 * 210), np.uint8)
-    rows = max(1, (1 << 20) // n)
-    for r0 in range(0, m, rows):
-        x = np.ascontiguousarray(w[r0:r0 + rows], np.float32).reshape(-1, 256)
+
+    def one(p):
+        x = np.ascontiguousarray(w[p], np.float32).reshape(-1, 256)
         nb = len(x)
         sub = _q6_k_scales(x.reshape(-1, 16)).reshape(nb, 16)
         big = np.argmax(np.abs(sub), axis=1)
@@ -195,7 +210,9 @@ def q6_k_quantize(w: np.ndarray) -> np.ndarray:
               | ((L[:, :, 3] >> 4) << 6))
         blk = np.concatenate([ql.reshape(nb, 128), qh.reshape(nb, 64), sc.view(np.uint8),
                               d.reshape(nb, 1).view(np.uint8)], axis=1)
-        out[r0:r0 + rows] = blk.reshape(-1, n // 256 * 210)
+        out[p] = blk.reshape(-1, n // 256 * 210)
+
+    Q.each(one, Q.pieces(w.shape))
     return out
 
 
@@ -226,14 +243,17 @@ def export(view, out_path: str, adapter_path: str | None = None, lora: bool = Fa
         if bad:
             raise ValueError(f"{len(bad)} tensors (e.g. {bad[0]}) change in ways a LoRA adapter "
                              "can't hold; export the full model instead (drop --adapter-only)")
+    status.step(progress, "Preparing the settings and tokenizer")
     llama_dir = llama_cpp_dir(llama_cpp, log)
     gguf = _gguf(llama_dir)
     with tempfile.TemporaryDirectory(prefix="deltapack-gguf-") as tmp:
         name = os.path.basename(out_path)
         for ext in (".gguf", ".lora"):
             name = name[: -len(ext)] if name.endswith(ext) else name
-        vocab = gguf.GGUFReader(_vocab_gguf(view, llama_dir, tmp, name))
-        arch = vocab.fields["general.architecture"].contents()
+        from .gguf_import import _header         # gguf.GGUFReader takes seconds for a tokenizer
+        types = {}
+        vocab, _ = _header(_vocab_gguf(view, llama_dir, tmp, name), gguf, types)
+        arch = vocab["general.architecture"]
         if arch not in SUPPORTED:
             raise ValueError(f"GGUF export supports {', '.join(sorted(SUPPORTED))} models so far; "
                              f"this one is {arch}")
@@ -270,22 +290,21 @@ def export(view, out_path: str, adapter_path: str | None = None, lora: bool = Fa
             w = np.ascontiguousarray(w, np.float32)
             if merge_type == "q6_k" and w.shape[1] % 256 == 0:
                 return q6_k_quantize(w), gguf.GGMLQuantizationType.Q6_K
-            return (gguf.quants.quantize(w, gguf.GGMLQuantizationType.Q8_0),
-                    gguf.GGMLQuantizationType.Q8_0)
+            return q8_0_quantize(gguf, w), gguf.GGMLQuantizationType.Q8_0
 
-        main, adapter, notes = [], [], []
         tensor_names = sorted(view.tensors)
-        for i, n in enumerate(tensor_names):
-            if progress:
-                progress(i, len(tensor_names), n)
+
+        def one(n, _):
+            """What one tensor adds to the file, to the adapter and to the notes."""
+            main, adapter, notes = out = [], [], []
             e = view.tensors[n]
             if n in DROP.get(arch, ()):
-                continue
+                return out
             g = gname(n)
             shape = tuple(e["shape"])
             if e["kind"] == "raw":
                 if adapter_only:
-                    continue
+                    return out
                 if e.get("merged") and len(shape) >= 2 and Q.mat(shape)[1] % 32 == 0:
                     notes.append(n)          # blended by --strength: 8-bit, as merges are
                     w = view.tensor_f32(n).reshape(Q.mat(shape))
@@ -293,7 +312,7 @@ def export(view, out_path: str, adapter_path: str | None = None, lora: bool = Fa
                     if perm is not None:
                         w = w[perm]
                     main.append((g, *merged(w)))
-                    continue
+                    return out
                 arr = view.tensor_f32(n).reshape(shape)
                 if arch in NORM_PLUS_ONE and n.endswith("norm.weight"):
                     arr = arr + np.float32(1)
@@ -301,17 +320,17 @@ def export(view, out_path: str, adapter_path: str | None = None, lora: bool = Fa
                 if perm is not None:
                     arr = arr[perm]
                 main.append((g, np.ascontiguousarray(arr, np.float32), None))
-                continue
+                return out
             m, k = Q.mat(shape)
             if e["kind"] == "q8g":
                 if adapter_only:
-                    continue
+                    return out
                 q, s = view.q8g(n)
                 perm = perm_for(n, m)
                 if perm is not None:
                     q, s = q[perm], s[perm]
                 main.append((g, q8_0_blocks(q, s), gguf.GGMLQuantizationType.Q8_0))
-                continue
+                return out
             q, s = view.q4g(n)
             q = q.reshape(m, k)
             s = np.asarray(s).reshape(m, -1)
@@ -324,12 +343,12 @@ def export(view, out_path: str, adapter_path: str | None = None, lora: bool = Fa
             if not exact:
                 notes.append(n)
                 if adapter_only:
-                    continue
+                    return out
                 w = view.tensor_f32(n).reshape(m, k)
                 if perm is not None:
                     w = w[perm]
                 main.append((g, *merged(w)))
-                continue
+                return out
             if not adapter_only:
                 main.append((g, q4_0_blocks(q, s, view.group), gguf.GGMLQuantizationType.Q4_0))
             if layers:
@@ -341,16 +360,20 @@ def export(view, out_path: str, adapter_path: str | None = None, lora: bool = Fa
                     U = U[perm]
                 adapter.append((g + ".lora_a", np.ascontiguousarray(V, np.float16)))
                 adapter.append((g + ".lora_b", np.ascontiguousarray(U, np.float16)))
+            return out
+
+        parts = P.for_each(tensor_names, one, {}, progress, "Converting the weights",
+                           P._sizes(tensor_names, tensors=view.tensors), cost=8).values()
+        main, adapter, notes = ([x for part in parts for x in part[i]] for i in range(3))
 
         def copy_kv(w, skip_tokenizer=False):
-            for key, field in vocab.fields.items():
-                if key.startswith("GGUF.") or key in ("general.architecture", "general.file_type"):
+            for key, val in vocab.items():
+                if key in ("general.architecture", "general.file_type"):
                     continue
                 if skip_tokenizer and key.startswith("tokenizer."):
                     continue
-                vt = field.types[0]
-                sub_t = field.types[-1] if vt == gguf.GGUFValueType.ARRAY else None
-                w.add_key_value(key, field.contents(), vt, sub_type=sub_t)
+                vt, sub_t = (None if t is None else gguf.GGUFValueType(t) for t in types[key])
+                w.add_key_value(key, val, vt, sub_type=sub_t)
 
         extra_kv = {}
         if arch == "phi3" and not adapter_only:
@@ -362,10 +385,11 @@ def export(view, out_path: str, adapter_path: str | None = None, lora: bool = Fa
                              "export the full model instead (drop --adapter-only)")
         summary = {"arch": arch, "tensors": len(tensor_names), "merged": notes,
                    "adapter_tensors": len(adapter) // 2, "main": None, "adapter": None}
+        status.step(progress, "Saving")
         if not adapter_only:
             w = gguf.GGUFWriter(out_path, arch)
             copy_kv(w)
-            if "general.size_label" not in vocab.fields:   # vocab-only runs can't count weights
+            if "general.size_label" not in vocab:   # vocab-only runs can't count weights
                 n_params = sum(int(np.prod(view.tensors[n]["shape"])) for n in tensor_names)
                 w.add_size_label(gguf.size_label(n_params, 0, 0, 0))
             for key, (val, vt) in extra_kv.items():
@@ -432,7 +456,7 @@ def _phi3_rope(cfg, arch, vocab, gguf):
     tensors = [(gguf.TENSOR_NAMES[t] + ".weight", np.asarray(f, np.float32), None)
                for t, f in ((T.ROPE_FACTORS_LONG, long_f), (T.ROPE_FACTORS_SHORT, short_f))]
     key = gguf.Keys.Rope.SCALING_ATTN_FACTOR.format(arch=arch)
-    kv = {} if key in vocab.fields else {key: (attn, gguf.GGUFValueType.FLOAT32)}
+    kv = {} if key in vocab else {key: (attn, gguf.GGUFValueType.FLOAT32)}
     return tensors, kv
 
 
