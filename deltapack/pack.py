@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
@@ -258,10 +259,11 @@ def _calib_info(hess, calib_path):
 @_cleanup_on_error
 def pack_base(model_path: str, out_path: str, group: int = 32, source: str = "",
               hess: dict | None = None, calib_path: str | None = None, log=None,
-              progress=None, output_bits: int = 8) -> dict:
+              progress=None, output_bits: int = 8, threads: int | None = None) -> dict:
     """hess: name -> XᵀX/N of the layer input; when given, codes are chosen by
     GPTQ on the q4g scale grid (calibrated base, same format).
     output_bits: 8 stores the output layer as q8g, 4 as q4g like the rest.
+    threads: worker count for parallel tensor encoding (default: all available cores).
     progress(i, n, name) is called before each tensor."""
     if output_bits not in (4, 8):
         raise ValueError("output_bits must be 4 or 8")
@@ -270,25 +272,51 @@ def pack_base(model_path: str, out_path: str, group: int = 32, source: str = "",
     out8 = output_names(model, files) if output_bits == 8 else set()
     entries, meta_t = st.Writer(out_path), {}
     source_digests = {}
-    for i, name in enumerate(sorted(model)):
-        if progress:
-            progress(i, len(model), name)
+    names = sorted(model)
+    workers = max(1, min(int(threads) if threads else Q.cores(), max(1, len(names))))
+
+    def _encode_one(name):
+        local = {}
         t = model[name].get(name)
-        source_digests[name] = _source_digest(t)
+        sdig = _source_digest(t)
+        log_msg = None
         if name in out8 and Q.eligible(t.shape, t.dtype, Q.Q8_GROUP):
-            meta_t[name] = _q8g_entry(name, t.shape, *Q.quantize8(
-                st.to_f32(t).reshape(Q.mat(t.shape))), entries)
+            m = _q8g_entry(name, t.shape, *Q.quantize8(
+                st.to_f32(t).reshape(Q.mat(t.shape))), local)
         elif Q.eligible(t.shape, t.dtype, group):
             w = st.to_f32(t).reshape(Q.mat(t.shape))
             q, s = Q.quantize(w, group)
             if hess is not None and name in hess:
                 from .calib import gptq_codes
                 q = gptq_codes(w, s, hess[name], group)
-                if log:
-                    log(f"gptq {name}")
-            meta_t[name] = _q4g_entry(name, t.shape, q, s, group, entries)
+                log_msg = f"gptq {name}"
+            m = _q4g_entry(name, t.shape, q, s, group, local)
         else:
-            meta_t[name] = _raw_entry(name, t.dtype, t.shape, model[name].get_bytes(name), entries)
+            m = _raw_entry(name, t.dtype, t.shape, model[name].get_bytes(name), local)
+        return name, sdig, m, local, log_msg
+
+    if workers == 1:
+        for i, name in enumerate(names):
+            if progress:
+                progress(i, len(names), name)
+            _, sdig, m, local, log_msg = _encode_one(name)
+            source_digests[name] = sdig
+            meta_t[name] = m
+            for k, v in local.items():
+                entries[k] = v
+            if log and log_msg:
+                log(log_msg)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for i, (name, sdig, m, local, log_msg) in enumerate(pool.map(_encode_one, names)):
+                if progress:
+                    progress(i, len(names), name)
+                source_digests[name] = sdig
+                meta_t[name] = m
+                for k, v in local.items():
+                    entries[k] = v
+                if log and log_msg:
+                    log(log_msg)
     meta = {"format": MBP, "quant": "q4g", "group_size": group, "source": source,
             "scale_rule": Q.SCALE_RULE,
             "source_weights_sha256": root_hash(source_digests),
@@ -444,7 +472,8 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
                base_weights: str | None = None, opt: M.Options | None = None,
                log=None, hess: dict | None = None, calib_path: str | None = None,
                progress=None, *, target_size=None, max_kl=None, optimize=None,
-               max_error=None, eval_text=None) -> dict:
+               max_error=None, eval_text=None, threads: int | None = None,
+               verify: bool = False) -> dict:
     """method: auto-v2 or a forced codec, or legacy grid4 | lowrank | sign1 | auto (SPEC §3.4).
     lowrank/sign1/auto need base_weights (the original, unquantized base).
     hess: name -> XᵀX/N of the fine-tune's layer inputs (from `deltapack calibrate`);
@@ -476,37 +505,42 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
     source_digests = {}
     entries, meta_t, counts = st.Writer(out_path), {}, {}
     names = sorted(set(ft) | set(base.tensors))
-    ft_out8 = output_names(ft, F.collect(finetune_path)) if uses_q8(base) else set()
+    ft_files = F.collect(finetune_path)
+    ft_out8 = output_names(ft, ft_files) if uses_q8(base) else set()
     copies = copied_tables(ft, base)
-    for i, name in enumerate(names):
-        if progress:
-            progress(i, len(names), name)
+    # auto/lowrank call OpenBLAS SVD/QR which already multithreads internally;
+    # avoid outer thread oversubscription unless the caller explicitly sets threads.
+    default_workers = 1 if (method in ("auto", "lowrank") and threads is None) else Q.cores()
+    workers = max(1, min(int(threads) if threads else default_workers, max(1, len(names))))
+    inner_xz = 1 if workers > 1 else None
+
+    def _encode_delta_one(name):
         if name not in ft:
-            meta_t[name] = {"kind": "deleted"}
-            continue
+            return name, None, {"kind": "deleted"}, {}, False
+        local = {}
         t = ft[name].get(name)
-        source_digests[name] = _source_digest(t)
+        sdig = _source_digest(t)
         bm = base.tensors.get(name)
         same_shape = bm is not None and tuple(bm["shape"]) == t.shape
         if (bw is not None and same_shape and name in bw
                 and bw[name].entries[name][0] == t.dtype
                 and bw[name].get_bytes(name) == ft[name].get_bytes(name)):
-            meta_t[name] = {"kind": "same", "sha256_out": bm["sha256"]}
-        elif name in copies:                         # its hash is known after the loop
-            meta_t[name] = {"kind": "copy", "of": copies[name], "shape": list(t.shape)}
-        elif same_shape and bm["kind"] == "q8g" and t.dtype in st.FLOAT_DTYPES:
-            # the 8-bit output layer: coded on the base's q8g grid, whatever the method
+            return name, sdig, {"kind": "same", "sha256_out": bm["sha256"]}, local, True
+        if name in copies:                         # its hash is known after the loop
+            return name, sdig, {"kind": "copy", "of": copies[name], "shape": list(t.shape)}, local, True
+        if same_shape and bm["kind"] == "q8g" and t.dtype in st.FLOAT_DTYPES:
             qB, sB = base.q8g(name)
-            streams = Q.grid8_encode(qB, sB, st.to_f32(t).reshape(Q.mat(t.shape)), codec=opt.codec)
-            q, s = Q.grid8_apply(qB, sB, streams)  # encoder self-check
+            streams, q, s = Q.grid8_encode_with_result(
+                qB, sB, st.to_f32(t).reshape(Q.mat(t.shape)), codec=opt.codec, xz_threads=inner_xz)
+            if verify:
+                q, s = Q.grid8_apply(qB, sB, streams)
             for k, v in streams.items():
-                entries[f"{name}::{k}"] = _u8(v)
-            meta_t[name] = {"kind": "grid8", "shape": list(t.shape),
-                            "payload_sha256": _stream_hash(streams),
-                            "sha256_out": Q.digest_q8g(t.shape, q, s)}
-        elif same_shape and bm["kind"].startswith("q4g") and t.dtype in st.FLOAT_DTYPES:
-            # parent is q4g, or q4g + unmerged layers (a chain): grid4 re-codes on the
-            # parent's base grid (flattening its layers); lowrank/sign1 push a layer
+                local[f"{name}::{k}"] = _u8(v)
+            m = {"kind": "grid8", "shape": list(t.shape),
+                 "payload_sha256": _stream_hash(streams),
+                 "sha256_out": Q.digest_q8g(t.shape, q, s)}
+            return name, sdig, m, local, True
+        if same_shape and bm["kind"].startswith("q4g") and t.dtype in st.FLOAT_DTYPES:
             mshape = Q.mat(t.shape)
             f32 = st.to_f32(t).reshape(mshape)
             use_grid4, d, plan = method == "grid4", None, None
@@ -521,65 +555,82 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
                 if hess is not None and name in hess:
                     from .calib import gptq_codes
                     plan = Q.grid_plan(sB, f32, g, qB=qB)
-                    streams = Q.grid_encode(qB, sB, f32, g, codec=opt.codec,
-                                            qF=gptq_codes(f32, plan[1], hess[name], g), plan=plan)
+                    streams, q, s = Q.grid_encode_with_result(
+                        qB, sB, f32, g, codec=opt.codec, xz_threads=inner_xz,
+                        qF=gptq_codes(f32, plan[1], hess[name], g), plan=plan)
                 else:
-                    streams = Q.grid_encode(qB, sB, f32, g, codec=opt.codec)
-                q, s = Q.grid_apply(qB, sB, streams, g)  # encoder self-check
+                    streams, q, s = Q.grid_encode_with_result(
+                        qB, sB, f32, g, codec=opt.codec, xz_threads=inner_xz)
+                if verify:
+                    q, s = Q.grid_apply(qB, sB, streams, g)
                 out = Q.digest_q4g(t.shape, q, s, g)
                 if out == bm["sha256"]:                  # codes and scales unchanged
-                    meta_t[name] = {"kind": "same", "sha256_out": out}
-                    continue
+                    return name, sdig, {"kind": "same", "sha256_out": out}, local, False
                 for k, v in streams.items():
-                    entries[f"{name}::{k}"] = _u8(v)
-                meta_t[name] = {"kind": "grid4", "shape": list(t.shape),
-                                "payload_sha256": _stream_hash(streams),
-                                "sha256_out": out}
+                    local[f"{name}::{k}"] = _u8(v)
+                m = {"kind": "grid4", "shape": list(t.shape),
+                     "payload_sha256": _stream_hash(streams),
+                     "sha256_out": out}
+                return name, sdig, m, local, True
+            if d is None:
+                if name not in bw or tuple(bw[name].get(name).shape) != t.shape:
+                    raise ValueError(f"{name}: missing or reshaped in --base-weights")
+                d = f32 - st.to_f32(bw[name].get(name)).reshape(mshape)
+            d_fit = (f32 - base.tensor_f16(name).astype(np.float32).reshape(mshape)
+                     if opt.absorb else None)
+            H = (hess or {}).get(name)
+            if plan is not None:
+                kind, streams, dmeta = M.encode_auto(d, opt, plan, H=H, d_fit=d_fit)
             else:
-                if d is None:
-                    if name not in bw or tuple(bw[name].get(name).shape) != t.shape:
-                        raise ValueError(f"{name}: missing or reshaped in --base-weights")
-                    d = f32 - st.to_f32(bw[name].get(name)).reshape(mshape)
-                d_fit = (f32 - base.tensor_f16(name).astype(np.float32).reshape(mshape)
-                         if opt.absorb else None)
-                H = (hess or {}).get(name)
-                if plan is not None:
-                    kind, streams, dmeta = M.encode_auto(d, opt, plan, H=H, d_fit=d_fit)
-                else:
-                    kind, streams, dmeta = M.encode(method, d, opt, H=H, d_fit=d_fit)
-                for k, v in streams.items():
-                    entries[f"{name}::d::{k}"] = _u8(v)
-                meta_t[name] = {"kind": kind, "shape": list(t.shape), "delta_meta": dmeta,
-                                "streams": sorted(streams),
-                                "payload_sha256": _stream_hash(streams),
-                                "sha256_out": M.digest_unmerged(kind, bm["sha256"], streams, dmeta)}
+                kind, streams, dmeta = M.encode(method, d, opt, H=H, d_fit=d_fit)
+            for k, v in streams.items():
+                local[f"{name}::d::{k}"] = _u8(v)
+            m = {"kind": kind, "shape": list(t.shape), "delta_meta": dmeta,
+                 "streams": sorted(streams),
+                 "payload_sha256": _stream_hash(streams),
+                 "sha256_out": M.digest_unmerged(kind, bm["sha256"], streams, dmeta)}
+            return name, sdig, m, local, True
+        data = ft[name].get_bytes(name)
+        if bm and bm["kind"] == "raw" and bm["dtype"] == t.dtype                 and same_shape and base.raw(name) == data:
+            return name, sdig, {"kind": "same", "sha256_out": bm["sha256"]}, local, True
+        want8 = (bm is not None and bm["kind"] == "q8g") or name in ft_out8
+        if want8 and Q.eligible(t.shape, t.dtype, Q.Q8_GROUP):  # e.g. a grown vocab
+            e = _q8g_entry(name, t.shape, *Q.quantize8(
+                st.to_f32(t).reshape(Q.mat(t.shape))), local)
+        elif Q.eligible(t.shape, t.dtype, g):  # new or reshaped 2-D tensor
+            q, s = Q.quantize(st.to_f32(t).reshape(Q.mat(t.shape)), g)
+            e = _q4g_entry(name, t.shape, q, s, g, local)
         else:
-            data = ft[name].get_bytes(name)
-            if bm and bm["kind"] == "raw" and bm["dtype"] == t.dtype \
-                    and same_shape and base.raw(name) == data:
-                meta_t[name] = {"kind": "same", "sha256_out": bm["sha256"]}
-            else:
-                want8 = (bm is not None and bm["kind"] == "q8g") or name in ft_out8
-                if want8 and Q.eligible(t.shape, t.dtype, Q.Q8_GROUP):  # e.g. a grown vocab
-                    e = _q8g_entry(name, t.shape, *Q.quantize8(
-                        st.to_f32(t).reshape(Q.mat(t.shape))), entries)
-                elif Q.eligible(t.shape, t.dtype, g):  # new or reshaped 2-D tensor
-                    q, s = Q.quantize(st.to_f32(t).reshape(Q.mat(t.shape)), g)
-                    e = _q4g_entry(name, t.shape, q, s, g, entries)
-                else:
-                    e = _raw_entry(name, t.dtype, t.shape, data, entries)
-                e["sha256_out"] = e.pop("sha256")
-                meta_t[name] = e
-        kind = meta_t[name]["kind"]
-        counts[kind] = counts.get(kind, 0) + 1
-        if log:
-            log(f"{name:60s} {kind}" + (f" rank={meta_t[name]['delta_meta']['rank']}"
-                                         if kind == "lowrank" else ""))
+            e = _raw_entry(name, t.dtype, t.shape, data, local)
+        e["sha256_out"] = e.pop("sha256")
+        return name, sdig, e, local, True
+
+    def _commit_delta(i, name, sdig, m, local, do_log):
+        if progress:
+            progress(i, len(names), name)
+        if sdig is not None:
+            source_digests[name] = sdig
+        meta_t[name] = m
+        for k, v in local.items():
+            entries[k] = v
+        if do_log:
+            kind = m["kind"]
+            counts[kind] = counts.get(kind, 0) + 1
+            if log:
+                log(f"{name:60s} {kind}" + (f" rank={m['delta_meta']['rank']}"
+                                             if kind == "lowrank" else ""))
+
+    if workers == 1:
+        for i, name in enumerate(names):
+            _commit_delta(i, *_encode_delta_one(name))
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for i, res in enumerate(pool.map(_encode_delta_one, names)):
+                _commit_delta(i, *res)
     for m in meta_t.values():
         if m["kind"] == "copy":
             m["sha256_out"] = meta_t[m["of"]]["sha256_out"]
     out_digests = {n: m["sha256_out"] for n, m in meta_t.items() if m["kind"] != "deleted"}
-    ft_files = F.collect(finetune_path)
     files_meta, files = delta_files(base, {n: F.sha(b) for n, b in ft_files.items()}, ft_files)
     for key, data in files.items():
         entries[key] = _u8(data)

@@ -176,11 +176,11 @@ def grid_plan(sB: np.ndarray, f32: np.ndarray, group: int, rescale: float | None
     return esc, smap
 
 
-def grid_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, group: int,
-                qF: np.ndarray | None = None, plan=None, codec: str = "lzma") -> dict:
-    """Return compressed streams for ΔQ = codes(F on base grid) − qB.
-    qF/plan: codes chosen by a calibrated encoder on grid_plan's scale map
-    (default: round to nearest)."""
+def grid_encode_with_result(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, group: int,
+                            qF: np.ndarray | None = None, plan=None, codec: str = "lzma",
+                            xz_threads: int | None = None):
+    """Like grid_encode, but also returns (q_out, s_out) in memory so callers do not
+    have to decompress and re-apply the streams just to compute the output digest."""
     esc, smap = plan if plan is not None else grid_plan(sB, f32, group, qB=qB)
     if qF is None:
         qF = np.clip(codes_raw(f32, smap, group), QMIN, QMAX).astype(np.int8)
@@ -195,14 +195,24 @@ def grid_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, group: int,
         esc_q = pack_nibbles(qFg.reshape(-1, group)[esc_idx])
     else:
         esc_s, esc_q = np.zeros(0, "<f2"), b""
-    c = lambda b: z(b, codec)
-    return {
+    c = lambda b: z(b, codec, threads=xz_threads)
+    streams = {
         "mask": c(np.packbits(nz).tobytes()),
         "vals": c(flat[nz].tobytes()),
         "esc_idx": c(esc_idx.tobytes()),
         "esc_scale": c(esc_s.tobytes()),
         "esc_codes": c(esc_q),
     }
+    return streams, qFg.reshape(qB.shape), smap
+
+
+def grid_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, group: int,
+                qF: np.ndarray | None = None, plan=None, codec: str = "lzma") -> dict:
+    """Return compressed streams for ΔQ = codes(F on base grid) − qB.
+    qF/plan: codes chosen by a calibrated encoder on grid_plan's scale map
+    (default: round to nearest)."""
+    streams, _, _ = grid_encode_with_result(qB, sB, f32, group, qF=qF, plan=plan, codec=codec)
+    return streams
 
 
 CODECS = ("zlib", "lzma")
@@ -228,7 +238,7 @@ def _varint(n: int) -> bytes:
     return bytes(out) + bytes([n])
 
 
-def _xz_blocks(b: bytes) -> bytes:
+def _xz_blocks(b: bytes, threads: int | None = None) -> bytes:
     """One xz stream of independently compressed blocks, which any xz reader accepts. The
     bytes depend only on the data, not on the number of cores."""
     filters = [dict(_LZMA_FILTERS[0], dict_size=XZ_BLOCK)]
@@ -249,8 +259,12 @@ def _xz_blocks(b: bytes) -> bytes:
         return c[:12], c[12:block_end], _varint(size) + _varint(len(part)), c[-4:-2]
 
     starts = range(0, len(b), XZ_BLOCK)
-    with ThreadPoolExecutor(min(cores(), XZ_THREADS, len(starts))) as pool:
-        parts = list(pool.map(one, starts))                # lzma works outside Python's lock
+    nw = max(1, min(cores() if threads is None else threads, XZ_THREADS, len(starts)))
+    if nw == 1:
+        parts = [one(s) for s in starts]
+    else:
+        with ThreadPoolExecutor(nw) as pool:
+            parts = list(pool.map(one, starts))            # lzma works outside Python's lock
     crc = lambda x: zlib.crc32(x).to_bytes(4, "little")
     index = b"\0" + _varint(len(parts)) + b"".join(p[2] for p in parts)
     index += bytes(-len(index) % 4)
@@ -259,12 +273,12 @@ def _xz_blocks(b: bytes) -> bytes:
                      crc(tail), tail, b"YZ"])
 
 
-def z(b: bytes, codec: str = "lzma") -> bytes:
+def z(b: bytes, codec: str = "lzma", threads: int | None = None) -> bytes:
     """Compress one stream. Streams are self-identifying (zlib / xz magic)."""
     if codec == "zlib":
         return zlib.compress(b, 9)
     if codec == "lzma" and len(b) > XZ_BLOCK:
-        return _xz_blocks(b)
+        return _xz_blocks(b, threads=threads)
     if codec == "lzma":
         return lzma.compress(b, format=lzma.FORMAT_XZ, check=lzma.CHECK_NONE,
                              filters=_LZMA_FILTERS)
@@ -366,12 +380,10 @@ GRID8_STEP = 1         # code differences are rounded to multiples of this (enco
 GRID8_LIMIT = Q8MAX    # a group escapes when a code would land beyond this (clipped to ±127)
 
 
-def grid8_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, codec: str = "lzma",
-                 step: int | None = None, limit: int | None = None) -> dict:
-    """grid4's 8-bit twin: the fine-tune coded on the base's q8g scales, stored as
-    code differences (int16, compressed). A group escapes, with its own scale and
-    codes, when a code would land beyond ±127, or when it shrank below RESCALE × the
-    base group's range in a tensor that shrank as a whole (as grid4)."""
+def grid8_encode_with_result(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, codec: str = "lzma",
+                             step: int | None = None, limit: int | None = None,
+                             xz_threads: int | None = None):
+    """Like grid8_encode, but also returns (q_out, s_out) in memory without re-decompressing."""
     G = Q8_GROUP
     step = GRID8_STEP if step is None else int(step)
     limit = GRID8_LIMIT if limit is None else int(limit)
@@ -392,15 +404,30 @@ def grid8_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, codec: str = "
         dq = (step * np.rint(dq / step)).astype(np.int16)
         dq = np.clip(gB + dq, -Q8MAX, Q8MAX) - gB
     dq[esc] = 0
+    q_out = (gB + dq).astype(np.int8).reshape(-1, G)
+    s_out = sB.copy()
     esc_idx = np.flatnonzero(esc.reshape(-1)).astype("<i4")
     if esc_idx.size:
         eq, es = quantize8(_groups(f32, G).reshape(-1, G)[esc_idx])
         es = es.reshape(-1).astype("<f2")
+        q_out[esc_idx] = eq
+        s_out.reshape(-1)[esc_idx] = es
     else:
         eq, es = np.zeros((0, G), np.int8), np.zeros(0, "<f2")
-    c = lambda b: z(b, codec)
-    return {"diff": c(dq.astype("<i2").tobytes()), "esc_idx": c(esc_idx.tobytes()),
-            "esc_scale": c(es.tobytes()), "esc_codes": c(eq.tobytes())}
+    c = lambda b: z(b, codec, threads=xz_threads)
+    streams = {"diff": c(dq.astype("<i2").tobytes()), "esc_idx": c(esc_idx.tobytes()),
+               "esc_scale": c(es.tobytes()), "esc_codes": c(eq.tobytes())}
+    return streams, q_out.reshape(qB.shape), s_out
+
+
+def grid8_encode(qB: np.ndarray, sB: np.ndarray, f32: np.ndarray, codec: str = "lzma",
+                 step: int | None = None, limit: int | None = None) -> dict:
+    """grid4's 8-bit twin: the fine-tune coded on the base's q8g scales, stored as
+    code differences (int16, compressed). A group escapes, with its own scale and
+    codes, when a code would land beyond ±127, or when it shrank below RESCALE × the
+    base group's range in a tensor that shrank as a whole (as grid4)."""
+    streams, _, _ = grid8_encode_with_result(qB, sB, f32, codec=codec, step=step, limit=limit)
+    return streams
 
 
 GRID8_KEYS = ("diff", "esc_idx", "esc_scale", "esc_codes")
