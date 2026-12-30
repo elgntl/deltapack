@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import quant as Q
+from . import native, quant as Q
 from .streams import unz, z
 from .work import at, each
 
@@ -249,10 +249,55 @@ def exact(w, q, s, group: int, grid: int):
 
 # --------------------------------------------------------------- streams
 
+def _entropy_bits(syms: np.ndarray) -> float:
+    """Estimated total bits for rANS-coding a symbol sample (entropy + 3-byte table/sym)."""
+    _, counts = np.unique(syms, return_counts=True)
+    p = counts / syms.size
+    return float(-syms.size * np.sum(p * np.log2(p))) + 24.0 * counts.size
+
+
+def _choose_wide(f: np.ndarray) -> bool:
+    """Entropy-aware wide vs narrow decision for v4 rANS symbol streams.
+
+    Because codec='v4' encodes logical symbols directly with 4-way rANS (unused
+    symbols cost 0 bits), wide mode (-127..127, escape at ±128) only pays ~3 bytes
+    per extra active symbol while eliminating 16-bit escapes for residuals in
+    [-127..-8] U [8..127]. Pick wide whenever estimated total bits are smaller.
+    """
+    n = f.size
+    if n == 0:
+        return False
+    step = max(1, n // 65536)
+    sample = f[::step].astype(np.int32)
+    scale = n / sample.size
+    abs_s = np.abs(sample)
+
+    # Narrow symbols: -7..7 (mod 16), 8 = escape (|v| > 7)
+    n_far_mask = abs_s > 7
+    n_syms = np.where(n_far_mask, 8, sample & 0x0F).astype(np.uint8)
+    n_far_bits = 16.0 * int(np.count_nonzero(n_far_mask)) * scale
+    narrow_bits = _entropy_bits(n_syms) * scale + n_far_bits
+
+    # Wide symbols: -127..127 (int8->uint8), 128 = escape (|v| > 127)
+    w_far_mask = abs_s > 127
+    w_syms = np.where(w_far_mask, 128, sample.astype(np.int8).view(np.uint8)).astype(np.uint8)
+    w_far_bits = 16.0 * int(np.count_nonzero(w_far_mask)) * scale
+    wide_bits = _entropy_bits(w_syms) * scale + w_far_bits
+
+    return wide_bits < narrow_bits
+
+
 def pack(j, codec: str = "lzma") -> tuple[dict, dict]:
-    """-> (streams, meta). Two differences in a byte if they are small, else one; the rare ones
-    beyond that apart."""
+    """-> (streams, meta). For codec='v4', encodes differences directly as logical symbols
+    with 4-way interleaved rANS (smaller and much faster to decode). Otherwise packs two
+    differences in a byte if small, else one; the rare ones beyond that apart."""
     f, parts = j.reshape(-1), Q.spans(j.size)
+
+    if codec == "v4" and native.available():
+        wide = _choose_wide(f)
+        at("compressing", 0.9)
+        codes_b, far_b = native.fine_encode_v4_symbols(f, wide)
+        return {"codes": codes_b, "far": far_b}, {"wide": wide, "sym_v4": True}
 
     def count(p):
         return np.count_nonzero(np.abs(f[p].astype(np.int32)) > 7)
@@ -331,6 +376,29 @@ def apply(q, s, group: int, eight: bool, j, grid: int):
 
 
 def decode(q, s, group: int, eight: bool, tm: dict, streams: dict):
-    """(codes, scales) of a stored layer, from its parent's. group: of the parent's 4-bit codes."""
-    j = unpack(streams, bool(tm["wide"]), q.shape)
-    return apply(q, s, G if eight else group, eight, j, int(tm["grid"]))
+    """(codes, scales) of a stored layer, from its parent's. group: of the parent's 4-bit codes.
+    Uses single-pass fused C++ apply when available (zero intermediate j allocation)."""
+    grid = int(tm["grid"])
+    wide = bool(tm["wide"])
+    grp = G if eight else group
+    if native.available():
+        if grid not in (STEPS if eight else TIMES):
+            raise ValueError(f"unknown grid {grid}")
+        if grp % G or q.shape[1] % G:
+            raise ValueError(f"a finer grid needs groups of {G}, not {grp}")
+        t, k = (1, grid) if eight else (grid, 1)
+        n = math.prod(q.shape)
+        far = np.frombuffer(unz(streams["far"], 2 * n), "<i2")
+        if tm.get("sym_v4"):
+            out = native.fine_apply_v4_sym_rans_fused(q, t, k, streams["codes"], wide, far)
+        elif streams["codes"][:4] == b"DP4R":
+            out = native.fine_apply_rans_fused(q, t, k, streams["codes"], wide, far)
+        else:
+            size = n if wide else (n + 1) // 2
+            raw_codes = unz(streams["codes"], size)
+            out = native.fine_apply_fused(q, t, k, raw_codes, wide, far)
+        if out is not None:
+            sc = s if grp == G else np.repeat(s, grp // G, axis=1)
+            return out, (sc.astype(np.float32) / np.float32(t)).astype("<f2")
+    j = unpack(streams, wide, q.shape)
+    return apply(q, s, grp, eight, j, grid)

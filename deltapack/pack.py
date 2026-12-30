@@ -526,6 +526,13 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
     hess: name -> XᵀX/N of the fine-tune's layer inputs (from `deltapack calibrate`);
     when given every method minimizes output error instead of weight error.
     finer: the plan of auto-v3 (autov3.Plan), which calls this to write the pack."""
+    if method == M.V4 and finer is None:
+        for given, x in (("--optimize", optimize), ("--max-error", max_error), ("--calib", hess)):
+            if x is not None:
+                raise ValueError(f"{given} doesn't go with --method auto-v4")
+        from .autov4 import build
+        return build(base_pack, finetune_path, out_path, target_id, parent_id, base_weights,
+                     opt or M.Options(), log, progress, target_size, max_kl, eval_text)
     if method == M.MEASURED and finer is None:
         for given, x in (("--optimize", optimize), ("--max-error", max_error), ("--calib", hess)):
             if x is not None:

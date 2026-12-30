@@ -9,8 +9,10 @@ import numpy as np
 
 from .work import each
 
-CODECS = ("zlib", "lzma")
+CODECS = ("zlib", "lzma", "v4")
 _XZ_MAGIC = b"\xfd7zXZ\x00"
+_DP4R_MAGIC = b"DP4R"
+_DP4S_MAGIC = b"DP4S"
 _XZ_START = bytes.fromhex("fd377a585a000000ff12d941")        # xz without check sums
 _NOTHING = _XZ_START + bytes.fromhex("000000001cdf4421"     # b"" as xz
                                      "06729e7a010000000000595a")
@@ -199,7 +201,14 @@ def _block(b, where: tuple) -> bytes:
 
 def z(b, codec: str = "lzma", kind: str | None = None) -> bytes:
     """Compress one stream. kind: what it holds (KINDS), for the settings that suit it.
-    Streams are self-identifying (zlib / xz magic)."""
+    Streams are self-identifying (zlib / xz / DP4R magic)."""
+    if codec == "v4":
+        from . import native
+        if native.available():
+            if kind in ("diff", "scales") and len(b) >= 64 and (len(b) % 2 == 0):
+                return native.rans_encode_split2(b)
+            return native.rans_encode(b)
+        return zlib.compress(b, 6)
     if codec == "zlib":
         return zlib.compress(b, 9)
     if codec != "lzma":
@@ -218,6 +227,8 @@ def z(b, codec: str = "lzma", kind: str | None = None) -> bytes:
 
 def z_parts(get, total: int, codec: str = "lzma", kind: str | None = None) -> bytes:
     """z() of data that is computed a part at a time: get(start, stop), even numbers."""
+    if codec == "v4":
+        return z(get(0, total), codec, kind)
     if codec == "lzma" and total > BLOCK and BLOCK % 2 == 0 and kind not in ("mask", "codes"):
         return _xz_blocks(get, total, kind)
     if codec != "zlib":
@@ -229,6 +240,16 @@ def z_parts(get, total: int, codec: str = "lzma", kind: str | None = None) -> by
 
 def unz(b: bytes, limit: int) -> bytes:
     """Decompress with an output cap (guards against decompression bombs)."""
+    if b[:4] == _DP4S_MAGIC:
+        from . import native
+        if not native.available():
+            raise ValueError("DP4S stream requires native deltapack v4 library")
+        return native.rans_decode_split2(b, limit)
+    if b[:4] == _DP4R_MAGIC:
+        from . import native
+        if not native.available():
+            raise ValueError("DP4R stream requires native deltapack v4 library")
+        return native.rans_decode(b, limit)
     if b[:6] == _XZ_MAGIC:
         parts = blocks(b)
         if parts:
@@ -263,10 +284,24 @@ class Stream:
 
     def __init__(self, b: bytes):
         self.b, self.at, self.xz = memoryview(b), 0, b[:6] == _XZ_MAGIC
-        self.d = lzma.LZMADecompressor(format=lzma.FORMAT_XZ) if self.xz else zlib.decompressobj()
+        self._dp4r = b[:4] == _DP4R_MAGIC
+        if self._dp4r:
+            from . import native
+            self._buf = memoryview(native.rans_decode(b, 1 << 31))
+            self._pos = 0
+            self.d = None
+        else:
+            self.d = lzma.LZMADecompressor(format=lzma.FORMAT_XZ) if self.xz else zlib.decompressobj()
 
     def read(self, n: int) -> bytes:
         """The next n bytes, or all that are left."""
+        if self._dp4r:
+            if n <= 0 or self._pos >= len(self._buf):
+                return b""
+            end = min(self._pos + n, len(self._buf))
+            part = self._buf[self._pos:end].tobytes()
+            self._pos = end
+            return part
         out = []
         while n > 0 and not self.d.eof:
             if self.xz:

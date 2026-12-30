@@ -5,7 +5,7 @@ import hashlib
 
 import numpy as np
 
-from . import gpu
+from . import gpu, native
 from .st import bytes_of
 from .streams import CODECS, Stream, _block, blocks, unz, z, z_parts  # noqa: F401 (used as Q.unz, ...)
 from .work import at, each
@@ -126,15 +126,19 @@ def codes_raw(w32: np.ndarray, s: np.ndarray, group: int) -> np.ndarray:
 
 
 def quantize(w32: np.ndarray, group: int, rule: str | None = None):
-    q, s = np.empty(w32.shape, np.int8), np.empty((w32.shape[0], w32.shape[1] // group), np.float16)
     rule = _rule(rule)
+    at("rounding", 0.95)
+    if rule == "search" and isinstance(w32, np.ndarray) and w32.dtype == np.float32 and native.available():
+        res = native.quantize_q4g_search(w32, group)
+        if res is not None:
+            return res
+    q, s = np.empty(w32.shape, np.int8), np.empty((w32.shape[0], w32.shape[1] // group), np.float16)
 
     def one(p):
         w = w32[p]
         s[p] = _scales(w, group, rule)
         q[p] = np.clip(codes_raw(w, s[p], group), QMIN, QMAX).reshape(w.shape)
 
-    at("rounding", 0.95)
     if rule == "search":
         _work(one, w32.shape, group, lambda c, p: c.quantize(w32, q, s, group, p))
     else:
@@ -156,6 +160,10 @@ def nearest(w32: np.ndarray, s: np.ndarray, group: int) -> np.ndarray:
 def dequant(q: np.ndarray, s: np.ndarray, group: int) -> np.ndarray:
     # int4 x fp16 is exact in fp32, so the only rounding is the fp16 cast.
     m = mat(q.shape)
+    if native.available():
+        res = native.dequant_q4g(q.reshape(m), s.reshape(m[0], -1), group)
+        if res is not None:
+            return res.reshape(q.shape)
     out, codes, scales = np.empty(m, np.float16), q.reshape(m), s.reshape(m[0], -1)
 
     def one(p):
@@ -536,17 +544,20 @@ def grid_apply(qB: np.ndarray, sB: np.ndarray, streams: dict, group: int):
     vals = np.frombuffer(unz(streams["vals"], sum(count)), np.int8)
     if vals.size != sum(count):
         raise ValueError("value count does not match mask")
-    base, q = qB.reshape(-1), np.empty(n, np.int8)
+    if native.available():
+        q = native.grid4_apply_raw(qB.reshape(-1), mask, vals)
+    else:
+        base, q = qB.reshape(-1), np.empty(n, np.int8)
 
-    def add(p):
-        nz, i = bits(p).view(bool), first[p.start]
-        x = base[p].astype(np.int16)
-        x[nz] += vals[i:i + np.count_nonzero(nz)]
-        if x.min() < QMIN or x.max() > QMAX:
-            raise ValueError("applied code out of range")
-        q[p] = x
+        def add(p):
+            nz, i = bits(p).view(bool), first[p.start]
+            x = base[p].astype(np.int16)
+            x[nz] += vals[i:i + np.count_nonzero(nz)]
+            if x.min() < QMIN or x.max() > QMAX:
+                raise ValueError("applied code out of range")
+            q[p] = x
 
-    each(add, parts)
+        each(add, parts)
     s = sB.copy()
     esc_idx = np.frombuffer(unz(streams["esc_idx"], 4 * ng), "<i4")
     if esc_idx.size:
@@ -573,6 +584,10 @@ Q8MAX = 127
 def quantize8(w32: np.ndarray):
     m, n = w32.shape
     at("rounding", 0.95)
+    if isinstance(w32, np.ndarray) and w32.dtype == np.float32 and native.available():
+        res = native.quantize_q8g(w32, Q8_GROUP)
+        if res is not None:
+            return res
     q, s = np.empty((m, n), np.int8), np.empty((m, n // Q8_GROUP), np.float16)
 
     def one(p):
@@ -709,14 +724,20 @@ def grid8_apply(qB: np.ndarray, sB: np.ndarray, streams: dict):
         q[p] = x
 
     diff = streams["diff"]
-    parts = blocks(diff)
-    if parts and all(w[3] % 2 == w[4] % 2 == 0 for w in parts) and sum(w[4] for w in parts) == 2 * n:
-        each(lambda w: add(slice(w[3] // 2, (w[3] + w[4]) // 2), _block(diff, w)), parts)
+    if diff[:4] in (b"DP4R", b"DP4S") and native.available():
+        raw_diff = np.frombuffer(unz(diff, 2 * n), "<i2")
+        if raw_diff.size != n:
+            raise ValueError("diff stream size mismatch")
+        q = native.grid8_apply_diff(base, raw_diff)
     else:
-        diff = Stream(diff)
-        for p in spans(n):
-            add(p, diff.read(2 * (p.stop - p.start)))
-        diff.end()
+        parts = blocks(diff)
+        if parts and all(w[3] % 2 == w[4] % 2 == 0 for w in parts) and sum(w[4] for w in parts) == 2 * n:
+            each(lambda w: add(slice(w[3] // 2, (w[3] + w[4]) // 2), _block(diff, w)), parts)
+        else:
+            diff = Stream(diff)
+            for p in spans(n):
+                add(p, diff.read(2 * (p.stop - p.start)))
+            diff.end()
     q = q.reshape(-1, G)
     s = sB.copy()
     esc_idx = np.frombuffer(unz(streams["esc_idx"], 4 * ng), "<i4")

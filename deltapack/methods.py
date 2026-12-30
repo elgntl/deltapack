@@ -37,7 +37,8 @@ LOWRANK_PREFERENCE = 8.0
 UNMERGED = ("lowrank", "sign1", *X.RESIDUAL)
 ADVANCED = ("auto-v2", "full", *X.RESIDUAL, *X.INDEXED)
 MEASURED = "auto-v3"                  # autov3.py: runs the fine-tune to see what matters in it
-PACK_METHODS = (*METHODS, "auto-v2", MEASURED, *ADVANCED[1:])
+V4 = "auto-v4"                        # autov4.py: faster/smaller rANS + fused native apply
+PACK_METHODS = (*METHODS, "auto-v2", MEASURED, V4, *ADVANCED[1:])
 
 
 @dataclass

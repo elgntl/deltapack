@@ -109,7 +109,7 @@ def make(base: str, finetune: str, out: str | None = None, *, on: tuple = (),
     itself, measures how much each layer, row and column matters for its answers, and
     spends the bytes there: smaller deltas that are closer to a model that changed a lot.
     It takes target_size and max_kl, too."""
-    measured = method == M.MEASURED
+    measured = method in (M.MEASURED, M.V4)
     adaptive = method in M.ADVANCED or any(v is not None for v in (target_size, max_kl, optimize,
                                                                     max_error))
     steps = (9 if measured else 5 if adaptive                  # it checks every tensor at the end
@@ -138,7 +138,7 @@ def _make(go, base, finetune, out, on, method, base_weights, opt, quiet, calib, 
         from .tlm import load_hessians
         controls.update(hess=load_hessians(calib), calib_path=calib)
     if not gg and lora.is_adapter(ft):
-        if method in (*M.ADVANCED, M.MEASURED) or any(v is not None for v in controls.values()):
+        if method in (*M.ADVANCED, M.MEASURED, M.V4) or any(v is not None for v in controls.values()):
             raise ValueError("adaptive encoding needs a full checkpoint. Merge the LoRA first")
         with builtins.open(os.path.join(ft, "adapter_config.json")) as f:
             cfg = json.load(f)
@@ -164,7 +164,7 @@ def _make(go, base, finetune, out, on, method, base_weights, opt, quiet, calib, 
         say("note: original base weights not found, so using grid4 (pass --base-weights "
             "for smaller deltas)", quiet)
         method = "grid4"
-    elif method in ("auto-v2", M.MEASURED) and not bw:
+    elif method in ("auto-v2", M.MEASURED, M.V4) and not bw:
         say("note: original base weights not found, so small changes may be rounded away "
             "(pass --base-weights for smaller, closer deltas)", quiet)
     if gg and not bw:
@@ -180,7 +180,7 @@ def _make(go, base, finetune, out, on, method, base_weights, opt, quiet, calib, 
         if not gg:
             return ft
         m = GI.on_pack(gg, parent, weights, opt, log)
-        if max_kl is None and method != M.MEASURED:
+        if max_kl is None and method not in (M.MEASURED, M.V4):
             return m
         from .hfout import export_folder             # it is run, so it has to be a folder
         tmp = tmp or tempfile.mkdtemp(prefix=".deltapack-", dir=os.path.dirname(os.path.abspath(out)))
@@ -205,7 +205,7 @@ def _encode(go, parent, model, out, finetune, method, bw_path, found, opt, quiet
         meta = P.pack_delta(parent, ft, out, target_id=_ref(finetune), parent_id=P._label(parent),
                             method=method, base_weights=bw_path, opt=opt, progress=go, **controls)
     except P.SourceMismatch:
-        if not (found and method in ("auto", "auto-v2", M.MEASURED)):
+        if not (found and method in ("auto", "auto-v2", M.MEASURED, M.V4)):
             raise
         # Found by name, not given: the model there changed since the base pack was
         # made (a new upload, a replaced folder). grid4 needs no original weights.
