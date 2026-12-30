@@ -90,8 +90,9 @@ def _as_auto(q, s, w, src, group, eight, some, opt):
     return sum(map(len, x.values())) * rows / len(some), some, Q.dequant(*got, group) - w
 
 
-def _look(plan, parent, ft, src, opt, progress):
-    """Find the layers that changed a lot."""
+def _look(plan, parent, ft, src, opt, progress, every: bool = False):
+    """Find the layers that changed a lot; with every, take all layers with codes in the base,
+    so that the base's own 4-bit error can be bought back too."""
     copies = P.copied_tables(ft, parent)
 
     def one(name, _):
@@ -101,11 +102,13 @@ def _look(plan, parent, ft, src, opt, progress):
         b32 = None
         if name in src and src[name].entries[name][1] == ft[name].entries[name][1]:
             before = src[name].get(name)
-            if before.dtype == t.dtype and st.same_bytes(before, t):
+            if not every and before.dtype == t.dtype and st.same_bytes(before, t):
                 return None
             b32 = st.rows(before)
         q, s = (parent.q8g if eight else parent.q4g)(name)
-        if b32 is None:                              # did it change? its codes tell
+        if every:
+            pass
+        elif b32 is None:                            # did it change? its codes tell
             q2, s2 = Q.quantize8(w) if eight else Q.quantize(w, group)
             if np.array_equal(q, q2) and np.array_equal(s, s2):
                 return None

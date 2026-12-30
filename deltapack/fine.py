@@ -52,11 +52,17 @@ def _bits(hist) -> np.ndarray:
 
 
 def _count(j) -> np.ndarray:
+    h = native.fine_count(j, TOP)
+    if h is not None:
+        return h
     return np.bincount(np.clip(j.ravel(), -TOP, TOP).astype(np.int64) + TOP, minlength=2 * TOP + 1)
 
 
 def _best(y, m, bits, price):
     """Least m·(y − j)² + price·bits(j), for j one of the two whole numbers around y, or 0."""
+    out = native.fine_best(y, m, bits, price, TOP)
+    if out is not None:
+        return out
     best = np.floor(y)
     cost = price * bits[np.clip(best, -TOP, TOP).astype(np.int32) + TOP] + m * np.square(y - best)
     j = best + 1

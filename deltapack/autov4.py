@@ -73,8 +73,28 @@ def _estimate_importance_fast(plan: autov3.Plan, ft, src=None) -> None:
         layer.matters(rows, cols, words=("embed" in name.lower()))
 
 
+STRICT = 0.015          # a KL limit below this is under what 4-bit codes alone usually reach
+
+
 def build(base_pack, ft_path, out, target_id, parent_id, base_weights, opt, log, progress,
           target_size, max_kl, eval_text) -> dict:
+    """With a KL limit, the unchanged layers are refined too if the changed ones alone can't
+    meet it (at once for a strict limit, which saves the tries that would fail)."""
+    args = (base_pack, ft_path, out, target_id, parent_id, base_weights, opt, log, progress,
+            target_size, max_kl, eval_text)
+    if max_kl is None:
+        return _build(*args, every=False)
+    if max_kl > STRICT:
+        try:
+            return _build(*args, every=False)
+        except ConstraintError:
+            if log:
+                log(f"KL {max_kl:g} is out of reach with the changed layers: refining all layers")
+    return _build(*args, every=True)
+
+
+def _build(base_pack, ft_path, out, target_id, parent_id, base_weights, opt, log, progress,
+           target_size, max_kl, eval_text, every: bool) -> dict:
     # Default to v4 rANS codec while honoring an explicit non-default codec if caller asked.
     opt_v4 = dataclasses.replace(opt, codec="v4") if opt.codec in ("lzma", "v4") else opt
     limit = parse_size(target_size)
@@ -90,7 +110,7 @@ def build(base_pack, ft_path, out, target_id, parent_id, base_weights, opt, log,
     judge = _eval_inputs(ft_path, eval_text) if eval_text else None
     first, plan = 1, autov3.Plan()
 
-    autov3._look(plan, parent, ft, src, opt_v4, progress)
+    autov3._look(plan, parent, ft, src, opt_v4, progress, every)
     total = sum(P.weights(ft[n].entries[n][1]) for n in ft)
     used_torch = False
     if plan.layers:
@@ -137,6 +157,7 @@ def build(base_pack, ft_path, out, target_id, parent_id, base_weights, opt, log,
             "layers": len(plan.layers),
             "expected_kl": round(kl, 6),
             "codec": opt_v4.codec,
+            "all_layers": every,
             "torch_matter": used_torch,
         })}
         meta = P.pack_delta(

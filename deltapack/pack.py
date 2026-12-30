@@ -581,14 +581,14 @@ def pack_delta(base_pack: str, finetune_path: str, out_path: str,
         source_digests[name] = _source_digest(t)
         bm = base.tensors.get(name)
         same_shape = bm is not None and tuple(bm["shape"]) == t.shape
+        if finer is not None and name in finer:      # also one that didn't change (strict KL)
+            return finely(name, t, bm, entries)
         if (bw is not None and same_shape and name in bw
                 and bw[name].entries[name][0] == t.dtype
                 and st.same_bytes(bw[name].get(name), t)):
             return {"kind": "same", "sha256_out": bm["sha256"]}
         if name in copies:                           # its hash is known after the loop
             return {"kind": "copy", "of": copies[name], "shape": list(t.shape)}
-        if finer is not None and name in finer:
-            return finely(name, t, bm, entries)
         if same_shape and bm["kind"] == "q8g" and t.dtype in st.FLOAT_DTYPES:
             # the 8-bit output layer: coded on the base's q8g grid, whatever the method
             qB, sB = base.q8g(name)
