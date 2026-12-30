@@ -920,3 +920,36 @@ DP_API int64_t dp_rans_decode_split2(const uint8_t* src, size_t src_len, uint8_t
     }
     return static_cast<int64_t>(raw_sz);
 }
+
+// ---------------------------------------------------------------------------
+// Encoder kernels of the fine grid (fine.py _best and _count). No OpenMP: the
+// callers already run one of these per thread, and ctypes releases the GIL.
+// ---------------------------------------------------------------------------
+
+// For each weight the j (floor(y), floor(y)+1 or 0) of least m*(y-j)^2 + price*bits[j+top].
+DP_API void dp_fine_best(const float* y, const float* m, size_t n, const float* bits,
+                         int top, float price, float* out) {
+    const float lo = static_cast<float>(-top), hi = static_cast<float>(top);
+#pragma GCC ivdep
+    for (size_t i = 0; i < n; ++i) {
+        const float a = std::floor(y[i]), b = a + 1.0f;
+        const int ia = static_cast<int>(std::min(std::max(a, lo), hi)) + top;
+        const int ib = static_cast<int>(std::min(std::max(b, lo), hi)) + top;
+        const float da = y[i] - a, db = y[i] - b;
+        const float ca = price * bits[ia] + m[i] * (da * da);
+        const float cb = price * bits[ib] + m[i] * (db * db);
+        const float best = cb < ca ? b : a;
+        const float cost = std::min(ca, cb);
+        const float zero = m[i] * (y[i] * y[i]) + price * bits[top];
+        out[i] = zero < cost ? 0.0f : best;
+    }
+}
+
+// hist[j+top] = how often the whole number j occurs, with j clipped to -top..top.
+DP_API void dp_fine_count(const float* j, size_t n, int top, int64_t* hist) {
+    std::memset(hist, 0, (2 * static_cast<size_t>(top) + 1) * sizeof(int64_t));
+    const float lo = static_cast<float>(-top), hi = static_cast<float>(top);
+    for (size_t i = 0; i < n; ++i) {
+        hist[static_cast<int>(std::min(std::max(j[i], lo), hi)) + top]++;
+    }
+}

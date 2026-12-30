@@ -10,6 +10,7 @@ import ctypes
 import os
 import platform
 import subprocess
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -21,16 +22,29 @@ _LIB_NAME = "libdeltapack_v4.dylib" if platform.system() == "Darwin" else (
 _LIB_PATH = _HERE / _LIB_NAME
 _lib = None
 _tried = False
+_lock = threading.Lock()
 
 
 def _load_lib():
-    global _lib, _tried
+    """The library, or None. Threads that ask while it loads wait for the answer."""
+    global _tried
     if _tried:
         return _lib
-    _tried = True
+    with _lock:
+        if not _tried:
+            _build_and_load()
+            _tried = True
+    return _lib
+
+
+def _build_and_load():
+    global _lib
     if os.environ.get("DELTAPACK_NO_NATIVE", "") == "1":
         return None
-    if not _LIB_PATH.exists():
+    source = _HERE / "v4core.cpp"
+    stale = (_LIB_PATH.exists() and source.exists()
+             and source.stat().st_mtime > _LIB_PATH.stat().st_mtime)
+    if stale or not _LIB_PATH.exists():
         # Try compiling once on demand if a C++ compiler is available (skip on Windows).
         src = _HERE / "v4core.cpp"
         if src.exists() and platform.system() != "Windows":
@@ -120,6 +134,14 @@ def _load_lib():
 
     lib.dp_quantize_q8g.argtypes = [c_f32p, c_sz, c_sz, c_i8p, c_u16p]
     lib.dp_quantize_q8g.restype = None
+
+    # A library built from an older source has no encoder kernels: use NumPy for those.
+    if hasattr(lib, "dp_fine_best"):
+        lib.dp_fine_best.argtypes = [c_f32p, c_f32p, c_sz, c_f32p, ctypes.c_int,
+                                     ctypes.c_float, c_f32p]
+        lib.dp_fine_best.restype = None
+        lib.dp_fine_count.argtypes = [c_f32p, c_sz, ctypes.c_int, ctypes.POINTER(ctypes.c_int64)]
+        lib.dp_fine_count.restype = None
 
     _lib = lib
     return _lib
@@ -388,3 +410,30 @@ def fine_apply_v4_sym_rans_fused(q_base: np.ndarray, t: int, k: int, sym_rans: b
     if rc != 0:
         raise ValueError(f"fine v4 symbol rANS apply failed (code {rc})")
     return out.reshape(q_base.shape)
+
+
+def _f32p(a: np.ndarray):
+    return a.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+
+
+def fine_best(y, m, bits, price, top: int) -> np.ndarray | None:
+    lib = _load_lib()
+    if lib is None or not hasattr(lib, "dp_fine_best"):
+        return None
+    y, m = np.broadcast_arrays(y, m)
+    y = np.ascontiguousarray(y, np.float32)
+    m = np.ascontiguousarray(m, np.float32)
+    bits = np.ascontiguousarray(bits, np.float32)
+    out = np.empty(y.shape, np.float32)
+    lib.dp_fine_best(_f32p(y), _f32p(m), y.size, _f32p(bits), top, price, _f32p(out))
+    return out
+
+
+def fine_count(j, top: int) -> np.ndarray | None:
+    lib = _load_lib()
+    if lib is None or not hasattr(lib, "dp_fine_count") or j.dtype != np.float32:
+        return None
+    j = np.ascontiguousarray(j)
+    hist = np.empty(2 * top + 1, np.int64)
+    lib.dp_fine_count(_f32p(j), j.size, top, hist.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)))
+    return hist
