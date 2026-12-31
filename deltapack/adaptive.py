@@ -512,6 +512,46 @@ def _evaluate(parent, path, model_dir, text):
             applied.d.close()
 
 
+def _vision(name: str) -> bool:
+    """A tensor of a multimodal model's image part, which text scores don't use."""
+    return any(p in ("visual", "vision_tower", "vision_model", "multi_modal_projector")
+               for p in name.split("."))
+
+
+def _match(tensors: dict, params: dict) -> dict:
+    """{tensor name: parameter} for the text model. A multimodal checkpoint calls its weights
+    model.language_model.x where the text model has model.x. Exact names go first, so no
+    parameter is filled twice; image tensors are left out."""
+    from .matter import _find
+    found = {}
+    for n, e in tensors.items():
+        if n in params:
+            if tuple(params[n].shape) != tuple(e["shape"]):
+                raise ValueError(f"KL model does not match checkpoint at {n}")
+            found[n] = params[n]
+    taken = {id(p) for p in found.values()}
+    for n, e in tensors.items():
+        if n in found or _vision(n):
+            continue
+        p = _find(params, n, e["shape"])
+        if p is None or id(p) in taken:
+            raise ValueError(f"KL model does not match checkpoint at {n}")
+        found[n] = p
+        taken.add(id(p))
+    return found
+
+
+def _judge_device(torch, model) -> str:
+    """The graphics card if it may be used and the model fits, else the CPU."""
+    from . import hw
+    want = hw.wanted_device()
+    if want == "cpu" or hw.card() is None or not torch.cuda.is_available():
+        return "cpu"
+    name = "cuda" if want == "auto" else want
+    need = sum(p.numel() * p.element_size() for p in model.parameters())
+    return name if torch.cuda.mem_get_info(name)[0] > 1.3 * need else "cpu"
+
+
 def _kl(applied, folder, inputs, start=1):
     """Mean KL per scored token, from `start` on. The first token of a prompt isn't scored: with
     no text before it, any 4-bit copy is far off there (about 9 nats against 0.1 for the others
@@ -520,27 +560,27 @@ def _kl(applied, folder, inputs, start=1):
     from .matter import open_model
     tokens = sum(x.numel() - start for x in inputs)
     model = open_model(folder, torch.float32)
+    device = _judge_device(torch, model)
+    model.to(device)
     params = model.state_dict(keep_vars=True)
     covered = set()
     with torch.no_grad():
         # Spool logits so a large vocabulary doesn't multiply memory by prompt count.
         with tempfile.TemporaryFile() as refs:
             for x in inputs:
-                np.save(refs, model(x).logits[0, start:].double().log_softmax(-1).numpy())
+                np.save(refs, model(x.to(device)).logits[0, start:].cpu().double().log_softmax(-1).numpy())
             refs.seek(0)
             from .torch_backend import tensor
-            for n in applied.tensors:
-                if n not in params or tuple(params[n].shape) != tuple(applied.tensors[n]["shape"]):
-                    raise ValueError(f"KL model does not match checkpoint at {n}")
-                params[n].copy_(tensor(applied, n, "cpu", params[n].dtype))
-                covered.add(params[n].data_ptr())
+            for n, p in _match(applied.tensors, params).items():
+                p.copy_(tensor(applied, n, "cpu", p.dtype))
+                covered.add(p.data_ptr())
             missing = [n for n, v in params.items() if v.data_ptr() not in covered]
             if missing:
                 raise ValueError(f"KL model missing tensor {missing[0]}")
             total = 0.
             for x in inputs:
                 ref = torch.from_numpy(np.load(refs, allow_pickle=False)).double()
-                actual = model(x).logits[0, start:].double().log_softmax(-1)
+                actual = model(x.to(device)).logits[0, start:].cpu().double().log_softmax(-1)
                 total += float((ref.exp() * (ref - actual)).sum())
     value = total / tokens
     if not math.isfinite(value):

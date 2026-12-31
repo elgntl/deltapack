@@ -14,7 +14,7 @@ import os
 import numpy as np
 
 from . import fine, matter, methods as M, pack as P, quant as Q, st, status
-from .adaptive import ConstraintError, _eval_inputs, _folder, _kl, parse_size
+from .adaptive import ConstraintError, _eval_inputs, _folder, _kl, _vision, parse_size
 from .work import at, each
 
 PRICE = 0.08            # KL that one more bit for every weight of the model has to be worth
@@ -99,14 +99,15 @@ def _look(plan, parent, ft, src, opt, progress, every: bool = False):
         t, pe = ft[name].get(name), parent.tensors[name]
         eight, w = pe["kind"] == "q8g", st.rows(t)
         group = Q.Q8_GROUP if eight else parent.group
+        all_ = every and not _vision(name)
         b32 = None
         if name in src and src[name].entries[name][1] == ft[name].entries[name][1]:
             before = src[name].get(name)
-            if not every and before.dtype == t.dtype and st.same_bytes(before, t):
+            if not all_ and before.dtype == t.dtype and st.same_bytes(before, t):
                 return None
             b32 = st.rows(before)
         q, s = (parent.q8g if eight else parent.q4g)(name)
-        if every:
+        if all_:
             pass
         elif b32 is None:                            # did it change? its codes tell
             q2, s2 = Q.quantize8(w) if eight else Q.quantize(w, group)
